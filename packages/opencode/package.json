@@ -1,6 +1,6 @@
 {
   "name": "@coool/opencode-adaptive",
-  "version": "1.6.5",
+  "version": "1.6.6",
   "description": "Execution supervisor plugin for OpenCode v2: capability-tier routing, structured-evidence escalation, horizontal failure recovery, and resource health tracking.",
   "type": "module",
   "license": "MIT",

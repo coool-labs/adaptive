@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.6] — 2026-12-05
+
+# opencode-adaptive 1.6.6
+
+A provider whose OAuth session expired no longer strands the session: Adaptive
+quarantines that credential and continues the work on the next resource of the
+same tier.
+
+### Fixed
+
+- "Failed to authenticate: OAuth session expired and could not be refreshed"
+  now counts as a definitive authentication failure. The host reports it as a
+  status-less `provider.unknown` error, which Adaptive classified as unknown,
+  so the dead provider stayed eligible and the session stopped. The OpenCode
+  adapter now recognizes the narrow expired-credential wording, the resource is
+  quarantined, and the unit continues from session state on the next usable
+  rung of the same tier. Capability is never escalated, OBSERVE records the
+  same admission without applying it, and the per-task recovery budget still
+  bounds the ladder. Generic text such as "Unauthorized" still cannot
+  quarantine a resource.
+- The textual last resort now also reads "authenticate" as an authentication
+  failure, so receipts and the status view name the cause instead of showing
+  `unknown`.
+
+### Shared core
+
+- fix: continue on a sibling when an OAuth session expires (7103e6c)
+
 ## [1.6.5] — 2026-11-24
 
 # opencode-adaptive 1.6.5
@@ -367,6 +395,7 @@ Initial release.
 - Capacity awareness from provider response headers (best-effort, never load-bearing).
 - Fail-open on internal plugin failure; privacy and configured-provider restrictions fail closed.
 
+[1.6.6]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.6
 [1.6.5]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.5
 [1.6.4]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.4
 [1.6.3]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.3
