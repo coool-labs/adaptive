@@ -377,6 +377,43 @@ describe("classifyFailure: provider metadata layer", () => {
     expect(c.failoverEligible).toBe(true)
   })
 
+  // Regression (live session): "Failed to authenticate: OAuth session expired
+  // and could not be refreshed" arrives status-less as `provider.unknown`, so
+  // it classified unknown and Adaptive never left the dead provider.
+  it("maps normalized expired credentials to a definitive, non-failover auth failure", () => {
+    const c = classifyFailure({
+      structured: { type: "provider.unknown" },
+      text: "Failed to authenticate: OAuth session expired and could not be refreshed",
+      providerMetadata: { credentialsExpired: true },
+    })
+    expect(c).toMatchObject({
+      category: "auth_failure",
+      layer: "provider-metadata",
+      definitive: true,
+      failoverEligible: false,
+    })
+    expect(c.retry.retryable).toBe(false)
+  })
+
+  it("lets a structured tag or HTTP status outrank expired-credentials metadata", () => {
+    expect(
+      classifyFailure({ status: 503, providerMetadata: { credentialsExpired: true } }),
+    ).toMatchObject({ category: "outage", layer: "status" })
+    expect(
+      classifyFailure({
+        structured: { type: "ModelNotFoundError" },
+        providerMetadata: { credentialsExpired: true },
+      }),
+    ).toMatchObject({ category: "invalid_model", layer: "structured" })
+  })
+
+  it("does not read expired credentials from free text alone", () => {
+    const c = classifyFailure({
+      text: "Failed to authenticate: OAuth session expired and could not be refreshed",
+    })
+    expect(c).toMatchObject({ category: "auth_failure", layer: "textual", definitive: false })
+  })
+
   it("yields to stronger standard-header evidence", () => {
     const c = classifyFailure({
       providerMetadata: { quotaExhausted: true },
@@ -417,6 +454,8 @@ describe("classifyFailure: textual last resort", () => {
     ["Request timed out", "timeout"],
     ["Connection error: ETIMEDOUT", "timeout"],
     ["Invalid API key provided", "auth_failure"],
+    ["Failed to authenticate: OAuth session expired", "auth_failure"],
+    ["Authentication required", "auth_failure"],
     ["The model `gpt-9x` does not exist", "invalid_model"],
     ["Your request was flagged by the safety system", "content_policy"],
     ["Provider finish_reason: content_filter", "content_policy"],
@@ -490,7 +529,11 @@ describe("classifyFailure: total classification", () => {
       { minKeys: 0, maxKeys: 4 },
     )
     const metadataArb = fc.option(
-      fc.record({ quotaExhausted: fc.boolean(), overloaded: fc.boolean() }),
+      fc.record({
+        quotaExhausted: fc.boolean(),
+        overloaded: fc.boolean(),
+        credentialsExpired: fc.boolean(),
+      }),
       { nil: undefined },
     )
     const interruptedArb = fc.option(

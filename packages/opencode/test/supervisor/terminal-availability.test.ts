@@ -36,6 +36,18 @@ const RATE_LIMIT = {
   error: { type: "UnknownError", message: "Rate limit exceeded. Please try again later." },
 } as const
 
+// The live failure that never left the dead provider: a status-less
+// `provider.unknown` whose only evidence is the message.
+const OAUTH_EXPIRED = {
+  kind: "execution-failed",
+  sessionID: "s1",
+  at: 20,
+  error: {
+    type: "provider.unknown",
+    message: "Failed to authenticate: OAuth session expired and could not be refreshed",
+  },
+} as const
+
 async function start(supervisor: Supervisor, model = "a"): Promise<void> {
   await supervisor.handleReport(PROMPT)
   await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 10 })
@@ -102,6 +114,92 @@ describe("terminal availability recovery", () => {
     expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
       kind: "apply",
       model: { providerID: "prov", id: "a" },
+    })
+  })
+
+  it("continues an expired OAuth session on the next rung without another user prompt", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session })
+    await start(supervisor)
+    await supervisor.handleReport(OAUTH_EXPIRED)
+    await flush()
+    expect(session.log).toEqual([
+      "switch:s1:prov/a",
+      "wait:s1",
+      "switch:s1:prov/b",
+      `prompt:s1:${CONTINUATION_PROMPT}`,
+    ])
+    const receipts = parseReceiptsPayload(storedReceipts(storage))
+    expect(receipts.at(-1)?.decision).toMatchObject({
+      kind: "apply",
+      model: { providerID: "prov", id: "b" },
+    })
+    // The failed unit's own receipt names the credential failure, not unknown.
+    expect(receipts.some((r) => r.outcome?.status === "failed")).toBe(true)
+    expect(receipts.find((r) => r.outcome?.status === "failed")?.outcome).toMatchObject({
+      category: "auth_failure",
+    })
+  })
+
+  it("keeps an expired-OAuth resource out of the ladder and parks once every rung failed", async () => {
+    let now = 1000
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session, clock: () => now })
+    await start(supervisor)
+    for (const model of ["a", "b"]) {
+      await supervisor.handleReport({
+        kind: "model-request",
+        sessionID: "s1",
+        model: { providerID: "prov", id: model },
+        requestKind: "primary",
+      })
+      await supervisor.handleReport(OAUTH_EXPIRED)
+      await flush()
+      // Expired credentials have no reset window: time passing never revives them.
+      now += 24 * 60 * 60 * 1000
+      await supervisor.handleReport(PROMPT)
+      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: now })
+    }
+    // One continuation (a → b); the second failure finds no usable rung left.
+    expect(session.log.filter((entry) => entry.startsWith("prompt:"))).toHaveLength(1)
+    expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
+      kind: "park",
+      reason: "all-blocked",
+    })
+  })
+
+  it("does not recover on non-definitive auth text: that evidence cannot quarantine", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session })
+    await start(supervisor)
+    await supervisor.handleReport({
+      ...QUOTA,
+      error: { type: "UnknownError", message: "Unauthorized" },
+    })
+    await flush()
+    expect(session.log).toEqual(["switch:s1:prov/a"])
+    expect(parseParkedPayload(storedParked(storage))).toEqual([])
+  })
+
+  it("OBSERVE records the expired-OAuth fallback without continuing the session", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("observe", { standard: [wireRef("prov", "a"), wireRef("prov", "b")] }),
+    )
+    const supervisor = makeSupervisor({ storage, session })
+    await start(supervisor)
+    await supervisor.handleReport(OAUTH_EXPIRED)
+    await flush()
+    expect(session.log).toEqual([])
+    expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
+      kind: "observe-only",
+      would: { kind: "apply", model: { providerID: "prov", id: "b" } },
     })
   })
 

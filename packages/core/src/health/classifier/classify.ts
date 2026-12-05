@@ -100,7 +100,7 @@ const TEXTUAL_PATTERNS: readonly {
   {
     category: "auth_failure",
     pattern:
-      /unauthorized|invalid (api|access) key|api key (expired|invalid)|authentication|permission denied/i,
+      /unauthorized|invalid (api|access) key|api key (expired|invalid)|authenticat(e|ion)|permission denied/i,
   },
   {
     category: "invalid_model",
@@ -369,6 +369,9 @@ export function classifyFailure(evidence: ErrorEvidence): FailureClassification 
   }
   if (evidence.providerMetadata?.overloaded === true) {
     return finish("overload", "provider-metadata", true, structuredRetryAfterMs)
+  }
+  if (evidence.providerMetadata?.credentialsExpired === true) {
+    return finish("auth_failure", "provider-metadata", true, undefined)
   }
 
   // Layer 5: bounded textual classification, always non-definitive.

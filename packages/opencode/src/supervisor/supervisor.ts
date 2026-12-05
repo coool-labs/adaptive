@@ -118,7 +118,12 @@ import {
   MAX_ESCALATIONS_PER_TASK,
 } from "@coool/adaptive-core/execution/escalation/index"
 import type { RecoveryOption } from "@coool/adaptive-core/execution/index"
-import { listCandidates, sessionOps, storageSeam } from "../adapters/opencode/index.js"
+import {
+  credentialsExpired,
+  listCandidates,
+  sessionOps,
+  storageSeam,
+} from "../adapters/opencode/index.js"
 import type { EventReport } from "../adapters/opencode/index.js"
 import { CodexCapacitySensor } from "@coool/adaptive-core/sensors/codex-capacity/index"
 import { logFailOpen } from "@coool/adaptive-core/log"
@@ -1441,6 +1446,11 @@ export class Supervisor {
       // (content-policy rejections arrive as free text, not error types).
       // The retry hook passes text only to refine a 429's window.
       text: report.error.message,
+      // A lapsed OAuth session arrives as status-less text; the adapter
+      // normalizes it so the credential, not a free-text guess, is quarantined.
+      ...(credentialsExpired(report.error.message)
+        ? { providerMetadata: { credentialsExpired: true } }
+        : {}),
     })
     const countTerminal = this.#countTerminalFailure(unitID, classification.category)
     const closed = this.#tracker.apply({
@@ -1471,15 +1481,19 @@ export class Supervisor {
         this.#reportProbeOutcome(probeTicket, { success: false, category: classification.category })
       }
     }
-    // Quota and rate-limit evidence quarantines the failing resource, so a
-    // terminal failure the host will not retry (billing limits never are) can
-    // continue on another rung of the same tier. Transient failures stay with
-    // the host's native retry: they do not quarantine the resource, so
-    // admission could hand back the model that just failed.
+    // Quota, rate-limit and definitive auth evidence quarantines the failing
+    // resource, so a terminal failure the host will not retry (billing limits
+    // and expired credentials never are) can continue on another rung of the
+    // same tier. Transient failures stay with the host's native retry: they do
+    // not quarantine the resource, so admission could hand back the model that
+    // just failed. Non-definitive auth text only feeds the breaker, which does
+    // not exclude the resource either.
     if (
       unit !== undefined &&
       model !== undefined &&
-      (classification.category === "quota_exhausted" || classification.category === "rate_limited")
+      (classification.category === "quota_exhausted" ||
+        classification.category === "rate_limited" ||
+        (classification.category === "auth_failure" && classification.definitive))
     ) {
       await this.#recoverTerminalAvailability(unit, admissionTier, continuation, settings)
       return

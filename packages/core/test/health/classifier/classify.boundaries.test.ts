@@ -166,7 +166,11 @@ describe("policy properties over arbitrary evidence", () => {
     {
       status: fc.option(fc.integer({ min: 100, max: 599 }), { nil: undefined }),
       headers: headersArb,
-      providerMetadata: fc.record({ quotaExhausted: fc.boolean(), overloaded: fc.boolean() }),
+      providerMetadata: fc.record({
+        quotaExhausted: fc.boolean(),
+        overloaded: fc.boolean(),
+        credentialsExpired: fc.boolean(),
+      }),
       text: textArb,
     },
     { requiredKeys: [] },
@@ -187,7 +191,12 @@ describe("policy properties over arbitrary evidence", () => {
     const prop = fc.property(evidenceArb, (evidence) => {
       const c = classifyFailure(evidence)
       if (c.definitive && (c.category === "auth_failure" || c.category === "invalid_model")) {
-        expect(["structured", "status"]).toContain(c.layer)
+        expect(["structured", "status", "provider-metadata"]).toContain(c.layer)
+        // Only adapter-normalized metadata may stand in for a status or tag.
+        if (c.layer === "provider-metadata") {
+          expect(c.category).toBe("auth_failure")
+          expect(evidence.providerMetadata?.credentialsExpired).toBe(true)
+        }
       }
       if (c.layer === "textual" || c.layer === "headers" || c.layer === "none") {
         expect(c.definitive).toBe(false)

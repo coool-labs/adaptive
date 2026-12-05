@@ -8,6 +8,7 @@ export type {
   IdleReport,
   ModelRequestReport,
 } from "./types.js"
+export { credentialsExpired } from "./credentials.js"
 export { candidateFor, listCandidates, mapModelInfo } from "./inventory.js"
 export type { ModelSource } from "./inventory.js"
 export { sessionOps } from "./session-ops.js"

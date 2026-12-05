@@ -62,6 +62,13 @@ export interface StructuredSignal {
 export interface ProviderMetadata {
   readonly quotaExhausted?: boolean | undefined
   readonly overloaded?: boolean | undefined
+  /**
+   * The provider's own credentials are expired and could not be renewed (an
+   * OAuth session the host failed to refresh). Hosts surface this as a status-
+   * less message, so the adapter normalizes it from narrow, provider-worded
+   * phrases rather than leaving it to the non-definitive textual layer.
+   */
+  readonly credentialsExpired?: boolean | undefined
 }
 
 /**

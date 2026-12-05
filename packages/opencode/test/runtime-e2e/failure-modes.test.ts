@@ -407,6 +407,21 @@ describe("runtime e2e: provider failure modes", () => {
       await settle(3000)
       expect(callCountFor(host, "fake-model")).toBe(2)
 
+      // The failed unit's work does not wait for another user message: the
+      // credential is dead, so the session continues on the tier sibling
+      // (never the advanced tier — a credential is not a capability signal).
+      const continued = await pollReceipts(
+        host,
+        (all) =>
+          all.some((r) => r.sessionID === run.sessionID && r.outcome?.status === "succeeded"),
+        60_000,
+      )
+      expect(
+        continued.some((r) => r.sessionID === run.sessionID && r.outcome?.status === "succeeded"),
+      ).toBe(true)
+      expect(callCountFor(host, "fake-model-2")).toBeGreaterThan(0)
+      expect(callCountFor(host, "fake-model-3")).toBe(0)
+
       // A following turn still works: the quarantined resource is skipped and
       // the tier sibling serves it, with no further calls to the 401 resource
       // and none to the advanced resource.

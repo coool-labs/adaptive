@@ -1972,7 +1972,11 @@ describe("supervisor", () => {
       })
       expect(session.log).toEqual(["switch:s1:prov/a"])
       const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts).toHaveLength(1)
+      expect(receipts).toHaveLength(2)
+      // A credential failure is not capability evidence: the only rung is
+      // quarantined, so the unit parks on its own tier instead of climbing.
+      expect(receipts[1]?.decision).toMatchObject({ kind: "park", reason: "all-blocked" })
+      expect(receipts[1]?.tier).toBe("standard")
     })
 
     it("defers with escalation-no-candidate when the next tier is empty", async () => {
