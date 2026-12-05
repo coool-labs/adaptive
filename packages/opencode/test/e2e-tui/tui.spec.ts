@@ -37,6 +37,7 @@ import { expect, step, test } from "@termwright/test"
 import type { TermwrightFixtures } from "@termwright/test"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { join } from "node:path"
 import { REPO_ROOT, WORKSPACE_ROOT } from "../runtime-e2e/helpers.js"
 
@@ -80,6 +81,37 @@ interface Launched {
   project: string
 }
 
+/** Whether nothing listens on `port` at the loopback address right now. */
+function portIsFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = createServer()
+    probe.once("error", () => {
+      resolve(false)
+    })
+    probe.listen(port, "127.0.0.1", () => {
+      probe.close(() => {
+        resolve(true)
+      })
+    })
+  })
+}
+
+/**
+ * An even port whose odd neighbor is free too: the sidecar takes the even
+ * one, the TUI's background service the odd one. Random choice alone
+ * collided with a server leaked by another suite (EADDRINUSE), and a taken
+ * service port would make `killServiceDaemon` kill a foreign process. The
+ * range stays below the macOS ephemeral range (49152+), where other suites'
+ * `listen(0)` servers and 49374 (the user's own TUI service) live.
+ */
+async function freePortPair(): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const port = 40_000 + 2 * Math.floor(Math.random() * 4_000)
+    if ((await portIsFree(port)) && (await portIsFree(port + 1))) return port
+  }
+  throw new Error("no free loopback port pair in 40000-47999")
+}
+
 /** Launch one fresh TUI against its own fake-provider sidecar. */
 async function launchTui(
   tw: TermwrightFixture,
@@ -114,10 +146,7 @@ async function launchTui(
   )
   expect(bundle.status).toBe(0)
 
-  // Unique per-test even port; the service port is the odd neighbor, so
-  // concurrent tests never collide and 49374 (the user's own TUI) is
-  // never touched.
-  const port = 40_000 + 2 * Math.floor(Math.random() * 9_000)
+  const port = await freePortPair()
   const sidecar = await tw.sidecars.launch({
     command: [
       sidecarNode,

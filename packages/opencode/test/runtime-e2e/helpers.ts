@@ -298,7 +298,7 @@ export async function startHost(
     return { sessionID }
   }
 
-  const close = async (): Promise<void> => {
+  const shutdown = async (): Promise<void> => {
     // The host ignores a bare SIGTERM (observed: orphaned `opencode serve`
     // processes survived it), so give it a short grace period, then SIGKILL
     // and await exit — a leaked server would keep ports and state files held.
@@ -325,6 +325,11 @@ export async function startHost(
     }
     STARTED_HOSTS.splice(STARTED_HOSTS.indexOf(started), 1)
   }
+  // Tests close in their own cleanup and again through the per-file safety
+  // net; a repeated close joins the first instead of splicing index -1, which
+  // would drop an unrelated host from the registry and leak it.
+  let closing: Promise<void> | undefined
+  const close = (): Promise<void> => (closing ??= shutdown())
   const started: StartedHost = {
     client,
     baseUrl,
