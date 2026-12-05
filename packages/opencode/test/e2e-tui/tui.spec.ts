@@ -72,6 +72,15 @@ type Sidecar = Awaited<ReturnType<TermwrightFixture["sidecars"]["launch"]>>
  */
 const MENU_TITLE = /Adaptive \((?:observe|active|off)\)/
 
+/**
+ * The base screen: the Adaptive menu is gone and the host chrome is back. Host
+ * 2.4 shows no composer placeholder after a turn and no onboarding popup, so
+ * the always-present keybind hint stands in for both.
+ */
+const BASE_SCREEN = new RegExp(
+  `^(?![\\s\\S]*${MENU_TITLE.source})[\\s\\S]*(?:Ask anything|Getting started|ctrl\\+p commands)`,
+)
+
 interface Launched {
   app: TerminalApp
   sidecar: Sidecar
@@ -344,10 +353,13 @@ function killServiceDaemon(launched: Launched): void {
   if (pid !== "") spawnSync("kill", [pid])
 }
 
+/** The palette's search prompt: its header text since host 2.4 (a "Commands" title before). */
+const PALETTE_HEADER = "Search commands"
+
 /** Open the command palette and wait for the unfiltered command list. */
 async function openPalette(app: Launched["app"]): Promise<void> {
   await app.press("ctrl+p")
-  await app.waitForText("Commands", { timeout: 15_000 })
+  await app.waitForText(PALETTE_HEADER, { timeout: 15_000 })
   await app.waitForText("Switch model", { timeout: 10_000 })
 }
 
@@ -389,11 +401,13 @@ async function runAdaptiveSlash(app: TerminalApp): Promise<void> {
   // The keymap layer registers seconds after boot; a palette open/close
   // cycle both waits for it and leaves a clean editor for the slash input.
   await app.press("ctrl+p")
-  await app.waitForText("Commands", { timeout: 30_000 })
+  await app.waitForText(PALETTE_HEADER, { timeout: 30_000 })
   await app.press("Escape")
   // The editor placeholder is also visible behind the palette; it alone
   // does not prove Escape has been processed before the slash keystroke.
-  await app.waitForText(/^(?![\s\S]*Commands)[\s\S]*Ask anything/, { timeout: 10_000 })
+  await app.waitForText(new RegExp(`^(?![\\s\\S]*${PALETTE_HEADER})[\\s\\S]*Ask anything`), {
+    timeout: 10_000,
+  })
   await app.press("/")
   await app.waitForText(/\/adaptive\s+Adaptive/, { timeout: 10_000 })
   for (const key of ["a", "d", "a", "p", "t", "i", "v", "e"]) {
@@ -445,19 +459,14 @@ async function pressAll(app: TerminalApp, keys: string[]): Promise<void> {
 }
 
 /**
- * Close the main menu and land on the base screen. After any turn has run,
- * the host shows the one-time "Getting started" onboarding popup there —
- * its ✕ is mouse-only, Escape does not dismiss it — and the composer
- * placeholder is no longer shown, so either popup text or the placeholder
+ * Close the main menu and land on the base screen. After a turn has run the
+ * composer placeholder is gone (older hosts also left a one-time "Getting
+ * started" popup whose ✕ is mouse-only), so the menu title being absent
  * proves the menu layer is closed.
  */
 async function leaveMenuToBase(app: TerminalApp): Promise<void> {
   await app.press("Escape")
-  try {
-    await app.waitForText("Getting started", { timeout: 5_000 })
-  } catch {
-    await app.waitForText("Ask anything", { timeout: 15_000 })
-  }
+  await app.waitForText(BASE_SCREEN, { timeout: 15_000 })
 }
 
 /**
@@ -490,11 +499,7 @@ async function escapeToBase(app: TerminalApp): Promise<void> {
     await app.press("Escape")
     await app.waitForQuiet({ quietMs: 200 })
   }
-  try {
-    await app.waitForText("Ask anything", { timeout: 5_000 })
-  } catch {
-    await app.waitForText("Getting started", { timeout: 5_000 })
-  }
+  await app.waitForText(BASE_SCREEN, { timeout: 10_000 })
 }
 
 /**
