@@ -24,8 +24,16 @@ describe("runtime e2e: Adaptive beside an older release's process state", () => 
 
     const commands = await host.client.command.list()
     expect(commands.data.some((command) => command.name === "web-adaptive")).toBe(true)
-    const plugins = await host.client.plugin.list()
-    expect(plugins.data.some((plugin) => plugin.id === "e2e.stale-ledger")).toBe(true)
+    // startHost's readiness gate is Adaptive's RPC; the sibling plugin loads on
+    // its own schedule and can still be missing from the list at that moment.
+    const deadline = Date.now() + 15_000
+    let listed = false
+    while (!listed && Date.now() < deadline) {
+      const plugins = await host.client.plugin.list()
+      listed = plugins.data.some((plugin) => plugin.id === "e2e.stale-ledger")
+      if (!listed) await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    expect(listed).toBe(true)
     expect(
       await host.client.rpc(adaptiveRpc)["settings.get"](undefined, {
         location: { directory: host.project },
