@@ -11,6 +11,7 @@ import type { ModelSource } from "../../src/adapters/opencode/inventory.js"
 import type {
   GoalSurface,
   ParentNarration,
+  SupervisedSessionInfo,
   SupervisorSessionSource,
 } from "../../src/supervisor/types.js"
 import { processLedger, type ProcessLedger } from "../../src/adapters/opencode/process-ledger.js"
@@ -31,7 +32,10 @@ export class FakeSupervisorSession {
   readonly failGet: boolean
   readonly failWait: boolean
   readonly failPrompt: boolean
+  readonly failList: boolean
   readonly holdWait: boolean
+  /** What `list` returns, newest first (the goal watch reads it). */
+  readonly sessions: SupervisedSessionInfo[] = []
   readonly source: SupervisorSessionSourceFixture & SessionHookSource
   #waitGate: () => void = () => undefined
 
@@ -41,14 +45,20 @@ export class FakeSupervisorSession {
       failGet?: boolean
       failWait?: boolean
       failPrompt?: boolean
+      /** Rejects the session listing (goal-watch fail-open scenarios). */
+      failList?: boolean
       /** Holds every `wait` open until `releaseWait()` — pins a recovery mid-settle. */
       holdWait?: boolean
+      /** Seeds the session listing the goal watch reads. */
+      sessions?: readonly SupervisedSessionInfo[]
     } = {},
   ) {
     this.log = options.log ?? []
+    if (options.sessions !== undefined) this.sessions.push(...options.sessions)
     this.failGet = options.failGet ?? false
     this.failWait = options.failWait ?? false
     this.failPrompt = options.failPrompt ?? false
+    this.failList = options.failList ?? false
     this.holdWait = options.holdWait ?? false
     let counter = 0
     const hook = (name: string, cb: AnyCallback) => {
@@ -68,6 +78,14 @@ export class FakeSupervisorSession {
       get: (input: { sessionID: string }) => {
         if (this.failGet) return Promise.reject(new Error("session not found"))
         return Promise.resolve({ sessionID: input.sessionID })
+      },
+      list: (input: { limit: number; order: "desc" }) => {
+        if (this.failList) return Promise.reject(new Error("list failed"))
+        return Promise.resolve({
+          data: [...this.sessions]
+            .sort((left, right) => right.time.updated - left.time.updated)
+            .slice(0, input.limit),
+        })
       },
       wait: (input: { sessionID: string }) => {
         if (this.failWait) return Promise.reject(new Error("settle failed"))
@@ -112,6 +130,7 @@ export class FakeSupervisorSession {
 /** Structural stand-in for the supervisor's session source. */
 export interface SupervisorSessionSourceFixture {
   get(input: { sessionID: string }): Promise<unknown>
+  list(input: { limit: number; order: "desc" }): Promise<{ data: readonly SupervisedSessionInfo[] }>
   wait(input: { sessionID: string }): Promise<void>
   switchModel(input: { sessionID: string; model: ModelRef }): Promise<void>
   prompt(input: { sessionID: string; text: string }): Promise<unknown>

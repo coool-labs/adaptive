@@ -1,39 +1,31 @@
-# opencode-adaptive 1.6.4
+# opencode-adaptive 1.6.7
 
-Subagents now start on the tier their role asks for, and an interrupted
-episode produces exactly one continuation prompt — even when several failures
-or duplicate plugin instances report at once.
+Goals and their subagents now come back on their own after the host restarts,
+after the host's own goal hook fails, and after a failure whose report never
+reached Adaptive. The long stall this fixes was a full host disk: the host
+could not publish execution events and Adaptive could not persist receipts or
+parked work, so nothing existed to retry.
 
 ### Fixed
 
-- Subagent sessions route their first request by the agent's role tier.
-  Agent selection is read when the session is created or its agent changes,
-  instead of waiting for the first execution report. A subagent that used to
-  start on `standard` and only move to its role tier after one request now
-  starts on the right resource.
-- A failed turn no longer delivers the same "Continue the interrupted work…"
-  prompt several times. Concurrent retry hooks, terminal quota reports, and
-  escalation paths could all pass the per-instance pending check before its
-  marker existed, and the host's duplicate plugin instance kept a separate
-  marker. A synchronous, process-wide, token-scoped recovery lease now admits
-  one recovery per session; the lease is shared with parked-work resume,
-  expires after ten seconds, and is released when the continuation reaches
-  the host. The continuation unit's own failure may still supersede the lease,
-  so nested recovery keeps working.
-- Receipts written by two plugin instances no longer overwrite each other.
-  Receipt load-mutate-persist cycles are serialized across instances, and an
-  instance reloads the ring when another instance has written since its last
-  read, so an admission receipt from each instance survives.
-- OpenAI replies saying no credits remain or are left are classified as
-  quota exhaustion, so Adaptive fails over to the next configured resource
-  instead of retrying the depleted account. This covers both the shared-quota
-  message and the textual `no credits remaining` / `no credits left` forms.
+- A goal the host paused over a machine-written reason is resumed even when no
+  execution report arrives: server restart (`The server restarted while the
+goal was active`), a throwing goal hook (`The goal stopped after an error`),
+  and a reviewer reply outside its verdict grammar (`The goal reviewer gave no
+usable verdict`). A bounded watch checks quiet top-level sessions every five
+  minutes and resumes those goals, so a lost event or a plugin reload no longer
+  leaves the orchestrator and its subagents idle until someone checks.
+- The watch never overrides human decisions: user pauses, user stops, round
+  limits, oversized reviewer requests and "not making progress" pauses stay
+  paused. Each goal spends at most three automatic resumes, refilling one per
+  thirty quiet minutes.
+- Parked work still owns the wake timer; the goal watch only runs when nothing
+  is parked, defers to the instance that hears the host, and skips sessions
+  with an active unit, a pending recovery, or recent activity.
 
 ### Tests
 
-- Real-subagent lifecycle coverage for rate limiting, shared-quota fallback,
-  and an exhausted tier that parks, including the absence of escalation.
-- Regression coverage for concurrent retry hooks on one session, duplicate
-  plugin instances delivering one continuation, stale-lease takeover, and
-  duplicate-instance receipt survival.
-- Classifier and subscription-recovery fixtures for OpenAI no-credits replies.
+- Goal-watch coverage for machine pauses, deliberate pauses, quiet-window and
+  mode filtering, budget exhaustion and refill, parked suppression, live
+  instance deferral, disposal, and fail-open reads and resumes.
+- Core tests for the extended pause policy and the resume budget.

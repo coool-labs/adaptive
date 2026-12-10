@@ -52,7 +52,8 @@ import type {
 import { MAX_ESCALATION_EVIDENCE } from "@coool/adaptive-core/routing/scheduler/types"
 import type { CandidateModel, Demand } from "@coool/adaptive-core/routing/compatibility/types"
 import { checkCompatibility } from "@coool/adaptive-core/routing/compatibility/gate"
-import { shouldResumeGoal } from "@coool/adaptive-core/execution/index"
+import { goalResumeTokens, shouldResumeGoal } from "@coool/adaptive-core/execution/index"
+import type { GoalResumeBudget } from "@coool/adaptive-core/execution/index"
 import {
   classifyFailure,
   CapacityRegistry,
@@ -127,7 +128,12 @@ import {
 import type { EventReport } from "../adapters/opencode/index.js"
 import { CodexCapacitySensor } from "@coool/adaptive-core/sensors/codex-capacity/index"
 import { logFailOpen } from "@coool/adaptive-core/log"
-import type { RetryHookInput, SupervisorOptions } from "./types.js"
+import type {
+  GoalSurface,
+  RetryHookInput,
+  SupervisedSessionInfo,
+  SupervisorOptions,
+} from "./types.js"
 import { CODEX_PROVIDER_ID } from "./types.js"
 
 import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
@@ -169,6 +175,18 @@ export class RecoveryAbortedError extends Error {
  * vetoing forever. Production stacking bursts were <250 ms wide.
  */
 const RECOVERY_SUPERSEDE_MS = 10_000
+
+/**
+ * Goal watch cadence (ADP-028): the eventless half of goal continuity. A goal
+ * paused by a host restart, a reviewer failure, or an event the host could
+ * not deliver produces no report, so the watch reads recent sessions on a
+ * timer. Only a session quiet for GOAL_QUIET_MS is read — a running unit
+ * owns its own goal state, and a user typing must not race the watch.
+ */
+export const GOAL_SWEEP_MS = 5 * 60_000
+export const GOAL_QUIET_MS = 10 * 60_000
+/** Sessions per watch read: goal work is orchestration, near the top of the list. */
+export const GOAL_WATCH_LIMIT = 50
 
 export class Supervisor {
   readonly #options: SupervisorOptions
@@ -338,6 +356,22 @@ export class Supervisor {
   #wake: { readonly cancel: () => void; readonly dueAt: number } | undefined
   /** Consecutive wake sweeps that resumed nothing (backs the timer off). */
   #fruitless = 0
+  /**
+   * When the goal watch next reads supervised sessions (ADP-028). Planned
+   * only while nothing is parked: a parked resume re-reads its goal on the
+   * delivered episode's success, and the single timer must not race it.
+   */
+  #goalDueAt: number | undefined
+  /** The due the scheduled timer serves for parked work (status reads it). */
+  #parkedDueAt: number | undefined
+  /**
+   * Whether that parked due was capped (the timer fires before it by
+   * design). An uncapped fire is due whenever it fires: timers and wall
+   * clocks drift, and a clock stepped back must not skip the sweep.
+   */
+  #parkedCapped = false
+  /** Session → automatic goal resumes left in its current pause spell. */
+  readonly #goalBudgets = new Map<string, GoalResumeBudget>()
   #disposed = false
   /**
    * Whether this instance receives host reports. The host's other plugin
@@ -2276,16 +2310,24 @@ export class Supervisor {
   }
 
   /**
-   * The wake timer's safe boundary. Fires only when no unit of a parked
-   * session can reach idle on its own; it runs the same sweep (same
-   * safeguards) as idle, then re-plans. An early fire (capped delay) only
-   * re-plans: no sweep, no receipts while a long window is still open.
+   * The wake timer's safe boundary. It serves the earlier of the parked-work
+   * resume (ADP-024) and the goal watch (ADP-028); each leg runs only when
+   * its own due has passed. An early fire (capped delay) only re-plans: no
+   * sweep, no receipts while a long window is still open.
    */
-  async #onWake(dueAt: number, capped: boolean): Promise<void> {
+  async #onWake(): Promise<void> {
+    const parkedDueAt = this.#parkedDueAt
+    const parkedCapped = this.#parkedCapped
+    const goalDueAt = this.#goalDueAt
+    this.#parkedDueAt = undefined
+    this.#parkedCapped = false
+    this.#goalDueAt = undefined
     this.#setWake(undefined)
     try {
       const settings = await this.#ensureSettings()
-      if (!this.#disposed && (!capped || this.#options.clock() >= dueAt)) {
+      if (this.#disposed) return
+      const now = this.#options.clock()
+      if (parkedDueAt !== undefined && (!parkedCapped || now >= parkedDueAt)) {
         if (!this.#live && this.#options.ledger.liveElsewhere()) {
           // The instance that hears the host has current health and sees
           // the resumed unit's reports: it resumes, this one backs off.
@@ -2300,6 +2342,8 @@ export class Supervisor {
           if (!(await this.#sweepParked(settings))) this.#fruitless += 1
         }
       }
+      const goal = this.#options.goal
+      if (goal !== undefined && goalDueAt !== undefined) await this.#goalSweep(settings, goal)
     } catch (error) {
       logFailOpen("wake", error)
     }
@@ -2307,8 +2351,9 @@ export class Supervisor {
   }
 
   /**
-   * Plans the one wake timer from the parked work due for resume (ADP-024).
-   * Never throws: a failed plan leaves parked work to the idle boundary.
+   * Plans the one wake timer from the parked work due for resume (ADP-024)
+   * or, while nothing is parked, the next goal watch (ADP-028). Never
+   * throws: a failed plan leaves both to the idle boundary.
    */
   async #armWake(): Promise<void> {
     try {
@@ -2331,14 +2376,26 @@ export class Supervisor {
         .filter((record) => this.#wakeable(record, settings))
         .map((record) => parkedResumeAt(record, settings, usableAt))
       const plan = planWake(targets, now, this.#fruitless)
-      if (plan !== undefined && plan.dueAt === this.#wake?.dueAt) return
+      if (plan === undefined && this.#options.goal !== undefined) {
+        this.#goalDueAt ??= now + GOAL_SWEEP_MS
+      } else {
+        // Parked work owns the session (and its goal) until it resolves; a
+        // second timer could deliver a continuation onto the same boundary.
+        this.#goalDueAt = undefined
+      }
+      const dueAt = plan?.dueAt ?? this.#goalDueAt
+      // The legs describe what the scheduled callback will serve; they must
+      // move with the plan even when the timer itself is already right.
+      this.#parkedDueAt = plan?.dueAt
+      this.#parkedCapped = plan?.capped ?? false
+      if (dueAt !== undefined && dueAt === this.#wake?.dueAt) return
       this.#wake?.cancel()
       this.#setWake(undefined)
-      if (plan === undefined) return
-      const { dueAt, capped } = plan
+      if (dueAt === undefined) return
+      const delayMs = plan?.delayMs ?? Math.max(0, dueAt - now)
       this.#setWake({
         dueAt,
-        cancel: this.#options.schedule(() => void this.#onWake(dueAt, capped), plan.delayMs),
+        cancel: this.#options.schedule(() => void this.#onWake(), delayMs),
       })
     } catch (error) {
       logFailOpen("wake", error)
@@ -2349,6 +2406,64 @@ export class Supervisor {
   #setWake(wake: { readonly cancel: () => void; readonly dueAt: number } | undefined): void {
     this.#wake = wake
     this.#options.ledger.noteWake(wake?.dueAt)
+  }
+
+  /**
+   * The eventless half of goal continuity (ADP-028). A goal paused by a host
+   * restart, by a reviewer whose own provider call failed, or while an event
+   * was lost (host storage failing) produces no report Adaptive can react
+   * to — nothing would ever bring it back. The watch reads recent top-level
+   * sessions, never prompts one, and resumes only the machine-written pauses
+   * `shouldResumeGoal` recognizes. It spends a per-session token budget so a
+   * goal that keeps pausing for an unchanged reason cannot loop; a goal that
+   * is no longer paused resets the budget for its next spell.
+   */
+  async #goalSweep(settings: SettingsV1, goal: GoalSurface): Promise<void> {
+    // The instance that hears the host sees current steering and goals: this
+    // one defers instead of acting on a stale read (same rule as the wake).
+    if (!this.#live && this.#options.ledger.liveElsewhere()) return
+    let sessions: readonly SupervisedSessionInfo[]
+    try {
+      const listing = await this.#options.session.list({
+        limit: GOAL_WATCH_LIMIT,
+        order: "desc",
+      })
+      sessions = listing.data
+    } catch (error) {
+      logFailOpen("goal-watch", error)
+      return
+    }
+    const now = this.#options.clock()
+    const parked = new Set(this.#parked.list().map((record) => record.sessionID))
+    for (const session of sessions) {
+      if (this.#disposed) return
+      // A subagent's goal is not adaptive work (children report to a parent
+      // that owns the task), and an archived session is no longer supervised.
+      if (session.parentID !== undefined || session.time.archived !== undefined) continue
+      // A session still producing work is not at a safe boundary, and an
+      // active, pending, or parked unit owns its own recovery path.
+      if (now - session.time.updated < GOAL_QUIET_MS) continue
+      if (this.#modeFor(session.id, settings) !== "active") continue
+      if (this.#tracker.active(session.id) !== undefined) continue
+      if (this.#recoveryPending.has(session.id)) continue
+      if (this.#goalResumePending.has(session.id)) continue
+      if (parked.has(session.id)) continue
+      try {
+        if (!shouldResumeGoal(await goal.get(session.id))) {
+          this.#goalBudgets.delete(session.id)
+          continue
+        }
+        const budget = goalResumeTokens(this.#goalBudgets.get(session.id), now)
+        if (budget.tokens === 0) {
+          this.#goalBudgets.set(session.id, budget)
+          continue
+        }
+        this.#goalBudgets.set(session.id, { tokens: budget.tokens - 1, at: budget.at })
+        await goal.resume(session.id)
+      } catch (error) {
+        logFailOpen("goal-watch", error)
+      }
+    }
   }
 
   /** A change the user or a new park made: re-plan without backoff. */

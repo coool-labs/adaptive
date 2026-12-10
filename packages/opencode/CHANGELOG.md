@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A goal paused while no report could reach Adaptive now comes back on its
+  own. The host pauses goals by itself on a server restart, on a goal-hook
+  error (the reviewer's own provider call failing), and on an unusable
+  reviewer verdict; when the host's storage was failing (ENOSPC), even the
+  session-failure pause never surfaced as an event, so the goal stayed paused
+  until a human looked — which, for a goal that orchestrates subagents, also
+  left every subagent idle. An eventless goal watch reads quiet top-level
+  sessions on the existing wake timer and resumes only the pauses the host
+  writes on its own, spending a per-session burst of three resumes that
+  refills one per 30 quiet minutes. User pauses, user stops, round limits,
+  too-large reviewer requests, and "not making progress" verdicts stay
+  paused. While wakeable parked work exists it still owns the timer, so the
+  two resume paths never land continuations on the same boundary.
+
 ## [1.6.6] — 2026-12-05
 
 # opencode-adaptive 1.6.6

@@ -11,9 +11,23 @@ import type { ModelSource } from "../adapters/opencode/inventory.js"
 import type { StorageSource } from "../adapters/opencode/storage.js"
 import type { ProcessLedger } from "../adapters/opencode/process-ledger.js"
 
+/** What the supervisor reads from a session listing (structural, host-free). */
+export interface SupervisedSessionInfo {
+  readonly id: string
+  readonly parentID?: string | undefined
+  readonly time: {
+    readonly updated: number
+    readonly archived?: number | undefined
+  }
+}
+
 /** The host session surface the supervisor actually uses. */
 export interface SupervisorSessionSource extends SessionOpsSource {
   get(input: { sessionID: string }): Promise<unknown>
+  /** Recent sessions, newest first; the goal watch looks for idle ones. */
+  list(input: { limit: number; order: "desc" }): Promise<{
+    readonly data: readonly SupervisedSessionInfo[]
+  }>
 }
 
 /**
