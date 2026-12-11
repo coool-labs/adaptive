@@ -136,7 +136,7 @@ import type {
 } from "./types.js"
 import { CODEX_PROVIDER_ID } from "./types.js"
 
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
+import { TIERS, type RequestKind } from "@coool/adaptive-core/routing/tier-policy/types"
 
 /** Which tiers currently have configured resources (ADP-005). */
 function configuredTiers(settings: SettingsV1): TierName[] {
@@ -362,6 +362,15 @@ export class Supervisor {
    * delivered episode's success, and the single timer must not race it.
    */
   #goalDueAt: number | undefined
+  /**
+   * Session → model of its most recent LLM request. An auxiliary compaction
+   * request runs on the host's own compaction model, and its failure is
+   * reported as the session's execution failure; the routed unit model may
+   * not have called the provider at all, so its health must not carry the
+   * evidence (observed in the field: OpenAI's quota errors quarantined
+   * DeepSeek and GLM, parking a tier whose models were never asked).
+   */
+  readonly #lastRequests = new Map<string, { kind: RequestKind; model: ModelRef }>()
   /** The due the scheduled timer serves for parked work (status reads it). */
   #parkedDueAt: number | undefined
   /**
@@ -1054,6 +1063,13 @@ export class Supervisor {
         if (report.agent !== undefined) {
           this.#noteAgent(report.sessionID, report.agent)
         }
+        // Every request kind is kept: a compaction failure must be laid at
+        // the compaction model's door, not the routed unit's (see
+        // #failedModel).
+        this.#lastRequests.set(report.sessionID, {
+          kind: report.requestKind,
+          model: report.model,
+        })
         // Only the agent loop's own request reports the model actually
         // executing the unit's work. An auxiliary request (title, compaction,
         // generate — ADP-027) carries the host's own cheap pick for that side
@@ -1453,6 +1469,9 @@ export class Supervisor {
   ): Promise<void> {
     const unit = this.#tracker.active(report.sessionID)
     const model = unit?.model ?? this.#tracker.lastModel(report.sessionID)?.model
+    // A compaction request the host reports as the session's failure must be
+    // attributed to the model that actually ran it.
+    const failedModel = this.#failedModel(report.sessionID, model)
     const unitID = unit?.id
     // The tier is read before the close clears the per-unit maps.
     const admissionTier = unitID !== undefined ? this.#admissionTiers.get(unitID) : undefined
@@ -1506,8 +1525,8 @@ export class Supervisor {
     if (unit === undefined || !newerContinuationQueued) {
       this.#goalResumePending.delete(report.sessionID)
     }
-    if (model !== undefined && countTerminal) {
-      this.#observeHealth(failureEvent(refKey(model), classification))
+    if (failedModel !== undefined && countTerminal) {
+      this.#observeHealth(failureEvent(refKey(failedModel), classification))
     }
     if (unit !== undefined) {
       await this.#attachOutcome(unit, { status: "failed", category: classification.category })
@@ -1995,7 +2014,8 @@ export class Supervisor {
     if (report.status < 400) return
     const unit = this.#tracker.active(report.sessionID)
     const model = unit?.model ?? this.#tracker.lastModel(report.sessionID)?.model
-    if (model === undefined) return
+    const failedModel = this.#failedModel(report.sessionID, model)
+    if (failedModel === undefined) return
     const classification = classifyFailure({
       status: report.status,
       ...(report.retryAfterHeader !== undefined
@@ -2005,7 +2025,7 @@ export class Supervisor {
     // The retry hook classifies the same request for the host's retry
     // decision; counting both would double every attempt (ADP-019).
     if (this.#countAttemptFailure(unit?.id, "http", classification.category)) {
-      this.#observeHealth(failureEvent(refKey(model), classification))
+      this.#observeHealth(failureEvent(refKey(failedModel), classification))
     }
   }
 
@@ -2025,10 +2045,16 @@ export class Supervisor {
       ...(input.error.status === 429 ? { text: input.error.message } : {}),
     })
     const unitID = this.#tracker.active(input.sessionID)?.id
+    // A compaction retry belongs to the compaction model the hook resolved,
+    // unless the newest request was a compaction Adaptive observed itself.
+    const failedModel = this.#failedModel(input.sessionID, input.model)
     // The pumped http-response event describes the same failed request;
     // counting both would double every attempt (ADP-019).
-    if (this.#countAttemptFailure(unitID, "retry", classification.category)) {
-      this.#observeHealth(failureEvent(refKey(input.model), classification))
+    if (
+      failedModel !== undefined &&
+      this.#countAttemptFailure(unitID, "retry", classification.category)
+    ) {
+      this.#observeHealth(failureEvent(refKey(failedModel), classification))
     }
 
     // A pending owned recovery already continues this session's work. Veto
@@ -2559,6 +2585,7 @@ export class Supervisor {
       if (!isAlive) {
         this.#continuationTiers.delete(sessionID)
         this.#promptAdmission.delete(sessionID)
+        this.#lastRequests.delete(sessionID)
         this.#continuationPending.delete(sessionID)
         this.#escalations.delete(sessionID)
         this.#terminalRecoveriesRemaining.delete(sessionID)
@@ -2602,6 +2629,7 @@ export class Supervisor {
     if (this.#recoveryPending.has(sessionID)) this.#recoveryInterrupted.add(sessionID)
     this.#resumeCycles.delete(sessionID)
     this.#goalResumePending.delete(sessionID)
+    this.#lastRequests.delete(sessionID)
     const parkedHere = (): ParkedRecord[] =>
       this.#parked.list().filter((record) => record.sessionID === sessionID)
     // A session that never parked costs no storage read (OFF stays free).
@@ -2897,6 +2925,17 @@ export class Supervisor {
     } catch (error) {
       logFailOpen("receipts", error)
     }
+  }
+
+  /**
+   * The model a failure belongs to: an observed compaction request ran on the
+   * host's own compaction model (not the routed unit's), and its failure
+   * surfaces as the session's execution failure. Other request kinds keep the
+   * unit/last-model attribution.
+   */
+  #failedModel(sessionID: string, fallback: ModelRef | undefined): ModelRef | undefined {
+    const last = this.#lastRequests.get(sessionID)
+    return last?.kind === "compaction" ? last.model : fallback
   }
 
   #observeHealth(event: HealthEvent): void {

@@ -1,31 +1,26 @@
-# opencode-adaptive 1.6.7
+# opencode-adaptive 1.6.8
 
-Goals and their subagents now come back on their own after the host restarts,
-after the host's own goal hook fails, and after a failure whose report never
-reached Adaptive. The long stall this fixes was a full host disk: the host
-could not publish execution events and Adaptive could not persist receipts or
-parked work, so nothing existed to retry.
+A background compaction failure no longer quarantines the model the session was
+routed to. After the host's compaction hit the OpenAI quota, Adaptive blamed the
+models it had routed to next, marked DeepSeek and GLM exhausted in turn, and
+parked an advanced tier whose models had never been called. The failure now
+lands on the compaction model, so the session keeps a provider that still has
+quota and recovers on its own.
 
 ### Fixed
 
-- A goal the host paused over a machine-written reason is resumed even when no
-  execution report arrives: server restart (`The server restarted while the
-goal was active`), a throwing goal hook (`The goal stopped after an error`),
-  and a reviewer reply outside its verdict grammar (`The goal reviewer gave no
-usable verdict`). A bounded watch checks quiet top-level sessions every five
-  minutes and resumes those goals, so a lost event or a plugin reload no longer
-  leaves the orchestrator and its subagents idle until someone checks.
-- The watch never overrides human decisions: user pauses, user stops, round
-  limits, oversized reviewer requests and "not making progress" pauses stay
-  paused. Each goal spends at most three automatic resumes, refilling one per
-  thirty quiet minutes.
-- Parked work still owns the wake timer; the goal watch only runs when nothing
-  is parked, defers to the instance that hears the host, and skips sessions
-  with an active unit, a pending recovery, or recent activity.
+- A failed auxiliary request is attributed to the model that actually ran it,
+  not to the session's routed unit model. The host reports a background
+  compaction failure as the session's execution failure without naming a
+  model; Adaptive reads the model from the `model.request` hook's `compaction`
+  request instead.
+- HTTP-response and retry-hook evidence follows the same attribution, so a
+  compaction rate limit quarantines only the compaction model. Primary-request
+  failures still quarantine and fail over the routed unit as before.
 
 ### Tests
 
-- Goal-watch coverage for machine pauses, deliberate pauses, quiet-window and
-  mode filtering, budget exhaustion and refill, parked suppression, live
-  instance deferral, disposal, and fail-open reads and resumes.
-- Core tests for the extended pause policy and the resume budget.
+- Compaction-attribution coverage: a compaction failing on another model
+  leaves the routed model healthy and the session on its provider, repeated
+  rounds never park the tier, primary failures still switch, and a 429 on the
+  compaction request marks only that model rate-limited.
