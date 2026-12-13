@@ -1588,6 +1588,46 @@ describe("supervisor", () => {
       expect(receipts[1]?.decision).toMatchObject({ model: ref("prov", "a") })
     })
 
+    it("attributes the host's unresolved model route to that model as an outage", async () => {
+      const session = new FakeSupervisorSession()
+      const storage = activeStorage()
+      const supervisor = makeSupervisor({ storage, session })
+      await supervisor.handleReport(STARTED)
+      // The host reports `provider.no-route` when it cannot resolve a route
+      // for the selected model. Each unit failure must degrade that model and
+      // count toward its breaker; once both candidates are open the tier is
+      // parked instead of re-admitting a model the host cannot route.
+      for (const model of [ref("prov", "a"), ref("prov", "b")]) {
+        await supervisor.handleReport({
+          kind: "model-request",
+          sessionID: "s1",
+          model,
+          requestKind: "primary",
+        })
+        for (let failure = 0; failure < 5; failure += 1) {
+          await supervisor.handleReport({
+            kind: "execution-failed",
+            sessionID: "s1",
+            at: 20 + failure,
+            error: { type: "provider.no-route", message: `Model unavailable: ${model.id}` },
+          })
+          await supervisor.handleReport({
+            kind: "execution-started",
+            sessionID: "s1",
+            at: 30 + failure,
+          })
+        }
+      }
+      const receipts = parseReceiptsPayload(storedReceipts(storage))
+      expect(receipts.at(-1)?.decision).toEqual({
+        kind: "park",
+        reason: "all-blocked",
+        detail: "breaker-open,breaker-open",
+      })
+      // An availability fault is never a capability escalation.
+      expect(session.log.some((line) => line.startsWith("switch:s1:prov/c"))).toBe(false)
+    })
+
     it("carries the hook error's retryAfterMs into classification", async () => {
       const errors = spyErrors()
       const session = new FakeSupervisorSession()

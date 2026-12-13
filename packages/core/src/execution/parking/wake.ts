@@ -27,6 +27,20 @@ export const MAX_WAKE_MS = 30 * 60_000
 export const FRUITLESS_BASE_MS = 5_000
 
 /**
+ * Delay a parked record waits after a failed resume before another attempt.
+ * The wake timer already backs off per fruitless sweep; idle is a safe
+ * boundary too, and without this gate an idle arriving right after the failed
+ * prompt would restart the continuation immediately. A host that cannot route
+ * the resumed model rejects in milliseconds, so that would turn the backoff
+ * into a prompt → fail → idle loop (ADP-011, ADP-024).
+ */
+export function resumeBackoffMs(attempts: number | undefined): number {
+  const failures = attempts ?? 0
+  if (failures === 0) return 0
+  return Math.min(MAX_WAKE_MS, FRUITLESS_BASE_MS * 2 ** (failures - 1))
+}
+
+/**
  * When one health record stops blocking admission: windowed states lift at
  * their window end, an open breaker at its reopen time. Unavailable (no
  * window, permanent until reset) and half-open (a probe decides) are unknown.

@@ -111,6 +111,7 @@ import {
   planContinuation,
   planWake,
   resourceUsableAt,
+  resumeBackoffMs,
   selectResumable,
 } from "@coool/adaptive-core/execution/index"
 import {
@@ -2331,7 +2332,12 @@ export class Supervisor {
   // ---------- parked-work resume (safe boundaries: idle, wake) ----------
 
   async #onIdle(settings: SettingsV1): Promise<void> {
-    await this.#sweepParked(settings)
+    // Idle is a safe boundary, but the host also reports it right after a
+    // failed continuation prompt. A record that already failed to resume
+    // must wait out its backoff first, or the sweep restarts the same
+    // continuation immediately (a prompt/fail loop when the model cannot be
+    // routed; ADP-011).
+    await this.#sweepParked(settings, true)
     await this.#armWake()
   }
 
@@ -2515,7 +2521,7 @@ export class Supervisor {
    * taken for resume. Reloads parked work first: the host's other plugin
    * instance may have parked or resumed records since this one last looked.
    */
-  async #sweepParked(settings: SettingsV1): Promise<boolean> {
+  async #sweepParked(settings: SettingsV1, respectBackoff = false): Promise<boolean> {
     await this.#parked.refresh()
     const records = this.#parked.list()
     for (const record of records) this.#options.ledger.noteParked(record.sessionID)
@@ -2572,12 +2578,19 @@ export class Supervisor {
     // a safe boundary), and several back-to-back continuation prompts could
     // redo work an earlier one already completed (ADP-023).
     const attempted = new Set<string>()
+    const now = this.#options.clock()
     let resumed = false
     for (const record of plan.attempt) {
       if (this.#disposed) break
       if (this.#modeFor(record.sessionID, settings) === "off") continue
       if (this.#tracker.active(record.sessionID) !== undefined) continue
       if (attempted.has(record.sessionID)) continue
+      // A wake that failed to continue already re-parked the record with the
+      // next backoff. Idle is a safe boundary too, but it must not undercut
+      // that delay: the host reports idle right after the failed prompt, and a
+      // model the host cannot route fails in milliseconds — sweeping here
+      // would restart the continuation immediately (a prompt/fail loop).
+      if (respectBackoff && now < record.parkedAt + resumeBackoffMs(record.attempts)) continue
       attempted.add(record.sessionID)
       if (await this.#resumeAttempt(record, settings)) resumed = true
     }

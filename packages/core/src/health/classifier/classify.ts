@@ -51,10 +51,10 @@ const CATEGORY_POLICY: Readonly<
 
 /**
  * Error tags from the documented @opencode/protocol vocabulary that map
- * directly to a failure category. Tags absent here (`ProviderRequestError`,
- * `UnknownError`, anything unrecognized) are structured but not
- * category-specific: they never guess, and classification falls through to
- * the refining layers.
+ * directly to a failure category, plus the host-local tags Adaptive must
+ * attribute. Tags absent here (`ProviderRequestError`, `UnknownError`,
+ * anything unrecognized) are structured but not category-specific: they never
+ * guess, and classification falls through to the refining layers.
  */
 const STRUCTURED_TYPES = new Map<string, FailureCategory>([
   ["UnauthorizedError", "auth_failure"],
@@ -62,6 +62,13 @@ const STRUCTURED_TYPES = new Map<string, FailureCategory>([
   ["ModelNotFoundError", "invalid_model"],
   ["UnsupportedModelError", "invalid_model"],
   ["ServiceUnavailableError", "outage"],
+  // The host failed to resolve a route to the model before any provider call
+  // (its catalog could not reach the provider). That is an availability fault
+  // of this model in this host, not proof the model no longer exists: degrade
+  // it and let the breaker bound retries. `invalid_model` would quarantine it
+  // with no expiry even after the host's catalog recovers, and capability
+  // escalation is never the remedy for an infrastructure failure.
+  ["provider.no-route", "outage"],
 ])
 
 /**

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- An idle sweep no longer restarts a continuation whose previous attempt just
+  failed. The host reports idle for the failed turn right after the prompt
+  rejects, and the idle sweep ignored the re-parked record's backoff, so a
+  model the host could not route (`provider.no-route`, which fails in
+  milliseconds) was re-admitted and prompted again about once per second — a
+  CPU-spinning prompt/fail loop bounded only by the 96-attempt budget and
+  multiplied across plugin instances. Idle sweeps now wait out the same
+  exponential backoff the wake timer uses; the first resume after a park is
+  still immediate.
+- The host's `provider.no-route` failure is classified as an outage of the
+  model that could not be routed, so it degrades that model and counts toward
+  its breaker instead of leaving it healthy. It stays an availability fault:
+  horizontal failover, never capability escalation, and the breaker lets the
+  model back in once the host's catalog recovers.
+
 ## [1.6.8] — 2026-12-11
 
 # opencode-adaptive 1.6.8

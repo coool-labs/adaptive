@@ -14,6 +14,7 @@ import {
   MIN_WAKE_MS,
   planWake,
   resourceUsableAt,
+  resumeBackoffMs,
   UNKNOWN_WAKE_MS,
   WAKE_GRACE_MS,
 } from "../../../src/execution/parking/wake.js"
@@ -174,5 +175,22 @@ describe("planWake", () => {
         },
       ),
     )
+  })
+})
+
+describe("resumeBackoffMs", () => {
+  it("does not delay the first resume after a park", () => {
+    expect(resumeBackoffMs(undefined)).toBe(0)
+    expect(resumeBackoffMs(0)).toBe(0)
+  })
+
+  it("backs off exponentially from the fruitless base after failed resumes", () => {
+    expect(resumeBackoffMs(1)).toBe(FRUITLESS_BASE_MS)
+    expect(resumeBackoffMs(2)).toBe(FRUITLESS_BASE_MS * 2)
+    expect(resumeBackoffMs(3)).toBe(FRUITLESS_BASE_MS * 4)
+  })
+
+  it("caps the backoff at the maximum wake interval", () => {
+    expect(resumeBackoffMs(100)).toBe(MAX_WAKE_MS)
   })
 })

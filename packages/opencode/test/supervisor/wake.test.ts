@@ -731,6 +731,33 @@ describe("parked-work wake", () => {
     }
   })
 
+  it("the idle after a failed resume does not bypass its backoff", async () => {
+    // Regression: the host reports the failed continuation's idle right after
+    // the prompt rejects; the idle sweep resumed the re-parked record at once.
+    // A host that cannot route the resumed model fails in milliseconds, so the
+    // backoff collapsed into a prompt → fail → idle loop that pegged a core.
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const h = await seededHarness({ session: new FakeSupervisorSession({ failPrompt: true }) })
+      await wake(h)
+      const prompts = (): number =>
+        h.session.log.filter((entry) => entry.startsWith("prompt:")).length
+      expect(prompts()).toBe(1)
+
+      await h.supervisor.handleReport({ kind: "idle", sessionID: "s1" })
+      expect(prompts()).toBe(1)
+      expect(parseParkedPayload(storedParked(h.storage))).toMatchObject([{ attempts: 1 }])
+      expect(h.scheduler.pending().map((timer) => timer.delayMs)).toEqual([FRUITLESS_BASE_MS])
+
+      // Only the backoff elapsing may start another attempt.
+      h.clock.now += FRUITLESS_BASE_MS
+      await h.scheduler.fire()
+      expect(prompts()).toBe(2)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it("a supervisor disposed mid-sweep resumes nothing", async () => {
     const h = await seededHarness()
     const get = h.session.source.get.bind(h.session.source)

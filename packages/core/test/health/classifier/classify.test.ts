@@ -132,12 +132,29 @@ describe("classifyFailure: structured metadata layer", () => {
     ["ModelNotFoundError", "invalid_model"],
     ["UnsupportedModelError", "invalid_model"],
     ["ServiceUnavailableError", "outage"],
+    ["provider.no-route", "outage"],
   ] as const)("maps %s to %s", (type, category) => {
     const c = classifyFailure({ structured: { type }, status: 500, text: "rate limit exceeded" })
     expect(c.category).toBe(category)
     expect(c.layer).toBe("structured")
     expect(c.definitive).toBe(true)
     expectConsistentPolicy(c)
+  })
+
+  it("treats the host's unresolved model route as the failing model's outage", () => {
+    // The host reports "provider.no-route" when it cannot resolve a route to
+    // the selected model (e.g. a provider catalog that failed to initialize).
+    // That is an availability fault of that model: horizontal failover and
+    // the breaker, never a capability escalation.
+    const c = classifyFailure({
+      structured: { type: "provider.no-route" },
+      text: "Model unavailable: open-design-go/deepseek-v4.1-flash",
+    })
+    expect(c.category).toBe("outage")
+    expect(c.layer).toBe("structured")
+    expect(c.definitive).toBe(true)
+    expect(c.failoverEligible).toBe(true)
+    expect(c.retry).toEqual({ retryable: true })
   })
 
   it("carries the structured retryAfterMs into a retryable category", () => {
