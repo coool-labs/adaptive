@@ -1,26 +1,30 @@
-# opencode-adaptive 1.6.8
+# opencode-adaptive 1.6.9
 
-A background compaction failure no longer quarantines the model the session was
-routed to. After the host's compaction hit the OpenAI quota, Adaptive blamed the
-models it had routed to next, marked DeepSeek and GLM exhausted in turn, and
-parked an advanced tier whose models had never been called. The failure now
-lands on the compaction model, so the session keeps a provider that still has
-quota and recovers on its own.
+Waiting for quota no longer spins the CPU. When every model was out of quota
+and the next resumed model could not be routed by the host, Adaptive
+re-prompted the session about once per second — park, resume, fail, idle,
+resume — until its 96-attempt budget ran out, with every plugin instance
+rewriting receipts and health on each pass. Waiting now stays quiet: a resume
+that fails backs off before the next attempt, and a model the host cannot
+route stops being re-admitted.
 
 ### Fixed
 
-- A failed auxiliary request is attributed to the model that actually ran it,
-  not to the session's routed unit model. The host reports a background
-  compaction failure as the session's execution failure without naming a
-  model; Adaptive reads the model from the `model.request` hook's `compaction`
-  request instead.
-- HTTP-response and retry-hook evidence follows the same attribution, so a
-  compaction rate limit quarantines only the compaction model. Primary-request
-  failures still quarantine and fail over the routed unit as before.
+- An idle sweep respects the backoff of a resume that just failed. The host
+  reports idle for the failed turn immediately after the prompt rejects, and
+  the idle sweep used to re-prompt the re-parked record at once. Idle now waits
+  out the same exponential backoff the wake timer uses; the first resume after
+  a park is still immediate.
+- The host's `provider.no-route` failure is classified as an outage of the
+  model that could not be routed, so that model degrades and counts toward
+  its breaker instead of staying healthy and being selected again. It remains
+  an availability fault: horizontal failover, never capability escalation, and
+  the breaker admits the model again once the host's catalog recovers.
 
 ### Tests
 
-- Compaction-attribution coverage: a compaction failing on another model
-  leaves the routed model healthy and the session on its provider, repeated
-  rounds never park the tier, primary failures still switch, and a 429 on the
-  compaction request marks only that model rate-limited.
+- Idle-after-failed-resume coverage: the idle arriving after a rejected
+  continuation prompts nothing until the backoff elapses, then resumes once.
+- No-route coverage: the classification maps to a definitive outage, and a
+  session whose models keep failing to route trips both breakers and parks
+  instead of re-admitting a model the host cannot route.
