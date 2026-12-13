@@ -24,7 +24,7 @@ it("activates Adaptive selections but never takes a manually chosen model", () =
   expect(sessionModeOverride([entry({ version: 1, tier: "quick" })])).toBeNull()
 })
 
-it("resolves dialog and agent tier requests chronologically and supports clearing/forks", () => {
+it("keeps only the user's session tier as the sticky request", () => {
   const agent = (tier: unknown): BranchEntry => ({
     type: "message",
     message: { role: "toolResult", toolName: "adaptive_tier", details: { tier } },
@@ -35,9 +35,10 @@ it("resolves dialog and agent tier requests chronologically and supports clearin
     agent("standard"),
     entry({ version: 1, tier: null }),
   ]
-  expect(requestedTier(branch.slice(0, 1))).toBe("quick")
+  // Agent declarations never surface as a standing session request.
+  expect(requestedTier(branch.slice(0, 1))).toBeNull()
   expect(requestedTier(branch.slice(0, 2))).toBe("advanced")
-  expect(requestedTier(branch.slice(0, 3))).toBe("standard")
+  expect(requestedTier(branch.slice(0, 3))).toBe("advanced")
   expect(requestedTier(branch)).toBeNull()
   expect(
     requestedTier([

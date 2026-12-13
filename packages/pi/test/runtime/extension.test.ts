@@ -338,7 +338,7 @@ it("steers new tasks with adaptive_tier and bounds escalation per task", async (
       fauxAssistantMessage("Noted"),
     ])
     await session.prompt("Routine edits ahead")
-    // The request applies from the next user prompt; the current task stays put.
+    // The request applies to the next user prompt only; the current task stays put.
     expect(assistants(session).map((message) => message.model)).toEqual(["standard", "standard"])
     const failure = fauxAssistantMessage("", { stopReason: "error", errorMessage: OVERFLOW })
     faux.setResponses([failure, failure, failure, fauxAssistantMessage("never reached")])
@@ -353,6 +353,11 @@ it("steers new tasks with adaptive_tier and bounds escalation per task", async (
       ["advanced", "error"],
     ])
     expect(faux.state.callCount).toBe(5)
+    // The declaration was spent on that task; a later prompt follows the
+    // ladder again instead of staying in the agent's tier.
+    faux.setResponses([fauxAssistantMessage("Fresh task")])
+    await session.prompt("Unrelated task")
+    expect(assistants(session).at(-1)?.model).toBe("standard")
   })
 })
 

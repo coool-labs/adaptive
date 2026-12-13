@@ -6,11 +6,11 @@ import {
   escalationAfterRun,
   parseTaskState,
   pendingRecovery,
+  pendingTierRequest,
   planRoute,
   restartAfterRun,
   parkingAfterRun,
   servedTask,
-  tierRequest,
   unitEvidence,
   type BranchEntry,
   type TaskState,
@@ -128,17 +128,39 @@ it("reads the latest router state of the matching virtual model only", () => {
   expect(branchState([], "auto")).toBeUndefined()
 })
 
-it("keeps the latest valid tier request on the branch", () => {
-  expect(tierRequest([])).toBeUndefined()
+it("keeps an agent tier request only for the task that follows it", () => {
+  expect(pendingTierRequest([])).toBeUndefined()
+  // Recorded during the latest task: pending for the next prompt.
+  expect(pendingTierRequest([user, toolResult("adaptive_tier", { tier: "advanced" })])).toBe(
+    "advanced",
+  )
+  // The latest valid declaration wins; junk results are ignored.
   expect(
-    tierRequest([
-      toolResult("adaptive_tier", { tier: "advanced" }),
+    pendingTierRequest([
+      user,
+      toolResult("adaptive_tier", { tier: "quick" }),
       toolResult("adaptive_tier", { tier: "ultra" }),
       toolResult("adaptive_tier", {}),
-      toolResult("other", { tier: "quick" }),
+      toolResult("other", { tier: "standard" }),
       { type: "message", message: { role: "assistant", details: { tier: "quick" } } },
     ]),
-  ).toBe("advanced")
+  ).toBe("quick")
+  // A later user prompt starts a new task: the declaration is spent once
+  // another task boundary follows the prompt it was meant to steer.
+  expect(
+    pendingTierRequest([
+      user,
+      toolResult("adaptive_tier", { tier: "advanced" }),
+      user,
+      routerState("auto", state),
+      user,
+    ]),
+  ).toBeUndefined()
+  // The incoming prompt may already be on the branch when it is routed: the
+  // declaration still applies to it.
+  expect(pendingTierRequest([user, toolResult("adaptive_tier", { tier: "advanced" }), user])).toBe(
+    "advanced",
+  )
 })
 
 it("accepts only our latest unconsumed continuation for the current task", () => {
@@ -191,6 +213,33 @@ it("plans user prompts as new tasks with the base tier", () => {
   expect(
     planRoute({ id: "auto", reason: "user", state: undefined, branch: steered, newId: ids() }).tier,
   ).toBe("advanced")
+  // The user's sticky request outranks the agent's one-shot declaration.
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: steered,
+      requestedTier: "quick",
+      newId: ids(),
+    }).tier,
+  ).toBe("quick")
+  // A declaration recorded before the latest prompt is spent, not sticky.
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: [
+        user,
+        toolResult("adaptive_tier", { tier: "advanced" }),
+        user,
+        routerState("auto", state),
+        user,
+      ],
+      newId: ids(),
+    }).tier,
+  ).toBe("standard")
   // A pinned virtual model is a user pin: tier requests never override it.
   expect(
     planRoute({ id: "quick", reason: "user", state: undefined, branch: steered, newId: ids() })

@@ -6,9 +6,9 @@ export type TierRequestRecorder = (sessionID: string, tier: TierName) => boolean
 /**
  * The agent-declared tier tool: a typed sibling of adaptive_escalate. The
  * agent declares the tier of the task it is starting ("this task is quick")
- * and the declaration steers the session's next admissions until cleared —
- * one tier per task, not per unit. Plain JSON Schema: the host converts it,
- * and a Standard Schema vendor is silently dropped on 2.2.5.
+ * and the declaration steers the session's next admission, once — it never
+ * becomes a session pin. Plain JSON Schema: the host converts it, and a
+ * Standard Schema vendor is silently dropped on 2.2.5.
  */
 export function tierTool(record: TierRequestRecorder) {
   return {
@@ -17,9 +17,9 @@ export function tierTool(record: TierRequestRecorder) {
       "Declare the capability tier of the task you are starting: quick " +
       "(routine edits, mechanical steps), standard (the default), or " +
       "advanced (multi-step design, broad refactors, hard debugging). " +
-      "The declaration stays in force for this session until you declare " +
-      "a different tier. Only declare when the task's tier differs from " +
-      "the default; never use this to work around unavailability.",
+      "The declaration applies to this session's next admission only; it " +
+      "does not pin the session. Only declare when the task's tier differs " +
+      "from the default; never use this to work around unavailability.",
     input: {
       $schema: "https://json-schema.org/draft/2020-12/schema",
       type: "object",
@@ -63,7 +63,7 @@ export function tierTool(record: TierRequestRecorder) {
         content: [
           {
             type: "text" as const,
-            text: `Tier request recorded: ${tier}. It steers this session's next admissions until cleared.`,
+            text: `Tier request recorded: ${tier}. It applies to this session's next admission; it does not pin the session.`,
           },
         ],
       })

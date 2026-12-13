@@ -204,7 +204,7 @@ test(
     })
     expect(first).toBeDefined()
 
-    // The sticky tier request is evaluated at the next admission: a second
+    // The one-shot tier request is evaluated at the next admission: a second
     // turn in the same session meets the unconfigured quick tier and defers.
     const second = await host.run({ text: "continue", sessionID: first.sessionID })
     expect(second).toBeDefined()

@@ -227,14 +227,21 @@ export class Supervisor {
   /** Orchestrators that already carry the standing subagent note. */
   readonly #instructedParents = new Set<string>()
   /**
-   * Per-session tier requests (agent-declared via the adaptive_tier tool):
-   * the request is STICKY — it steers the session's next and following
-   * admissions until cleared or the session dies — because an agent works
-   * across many units in one task. Persisted like the session-mode
-   * overrides: the host's double plugin instance (hooks vs RPC) must not
-   * strand a request on the instance that never routes.
+   * The user's sticky per-session tier request (control surface): it steers
+   * the session's next and following admissions until cleared or the session
+   * dies. Persisted like the session-mode overrides: the host's double plugin
+   * instance (hooks vs RPC) must not strand a request on the instance that
+   * never routes.
    */
   readonly #tierRequests: TierRequestStore
+  /**
+   * Agent-declared tier requests (the adaptive_tier tool): one-shot, in
+   * memory only. A declaration applies to the session's next new-unit
+   * admission and is consumed there — it must never become the pin the agent
+   * cannot set. Bounded like the other per-session maps; a restart drops it.
+   */
+  static readonly MAX_AGENT_TIER_REQUESTS = 256
+  readonly #agentTierRequests = new Map<string, TierName>()
   /**
    * Sessions whose last model change was the user's own pick
    * (`selected-external`): prompt admission does not re-route them —
@@ -677,29 +684,31 @@ export class Supervisor {
 
   /**
    * Record an agent-declared tier request for the session (the adaptive_tier
-   * tool). STICKY: it steers the session's next and following admissions
-   * until cleared — an agent works across many units in one task. Returns
-   * false on an unknown tier (the tool re-validates before calling).
-   *
-   * Fire-and-forget persistence: the recorder signature is sync on both the
-   * tool and the RPC source interfaces, so the write is enqueued without
-   * awaiting it. Readers (routing, getTierRequest, the idle sweep) flush the
-   * store's queue before reading, which makes the record visible
-   * deterministically; a write failure drops the record fail-open (the tool
-   * told the agent "recorded", the persisted mirror simply never sees it —
-   * the same degradation the in-memory map had on restart).
+   * tool). ONE-SHOT: it applies to the session's next new-unit admission and
+   * is consumed there; it is never persisted, so it cannot act as a pin and a
+   * restart drops it. Returns false on an unknown tier (the tool re-validates
+   * before calling).
    */
   noteTierRequest(sessionID: string, tier: string): boolean {
     if (!isTierName(tier)) return false
-    void this.#options.ledger
-      .steeringOperation(() => this.#tierRequests.set(sessionID, tier))
-      .then(() => {
-        this.#options.ledger.noteSteeringWrite()
-      })
-      .catch(() => undefined)
-    // The user/agent explicitly asked Adaptive to route again (ADP-028).
-    this.#manualSelections.delete(sessionID)
+    if (
+      !this.#agentTierRequests.has(sessionID) &&
+      this.#agentTierRequests.size >= Supervisor.MAX_AGENT_TIER_REQUESTS
+    ) {
+      // Non-empty by the size check; the assertion avoids a branch the
+      // coverage gate would reject as unreachable.
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      this.#agentTierRequests.delete(this.#agentTierRequests.keys().next().value!)
+    }
+    this.#agentTierRequests.set(sessionID, tier)
     return true
+  }
+
+  /** Consume the session's pending agent tier request, if any. */
+  #takeAgentTierRequest(sessionID: string): TierName | undefined {
+    const tier = this.#agentTierRequests.get(sessionID)
+    this.#agentTierRequests.delete(sessionID)
+    return tier
   }
 
   /** The session's tier request, or `null` when it follows the routing ladder. */
@@ -711,13 +720,18 @@ export class Supervisor {
     return this.#tierRequests.get(sessionID)
   }
 
-  /** Clear one session's tier request (`null` is the only valid input). */
+  /**
+   * Set or clear the session's sticky tier request (the user control
+   * surface). A non-null tier persists like a session-mode override; `null`
+   * clears it. Either way the user's explicit steering clears a pending agent
+   * one-shot.
+   */
   async setTierRequest(sessionID: string, tier: TierName | null): Promise<void> {
     await this.#ready
-    if (tier !== null) throw new Error("only null clears a tier request")
-    await this.#options.ledger.steeringOperation(() => this.#tierRequests.set(sessionID, null))
+    await this.#options.ledger.steeringOperation(() => this.#tierRequests.set(sessionID, tier))
     this.#options.ledger.noteSteeringWrite()
-    // Clearing through the control surface is the user asking Adaptive back.
+    this.#agentTierRequests.delete(sessionID)
+    // Steering through the control surface is the user asking Adaptive back.
     this.#manualSelections.delete(sessionID)
   }
 
@@ -825,8 +839,10 @@ export class Supervisor {
     if (result.ok) this.#options.ledger.noteSteeringWrite()
     if (result.ok && patch.mode !== undefined) {
       // A global mode change is the user steering Adaptive explicitly
-      // (ADP-028): manual-selection suppression lifts for every session.
+      // (ADP-028): manual-selection suppression and pending agent one-shots
+      // lift for every session.
       this.#manualSelections.clear()
+      this.#agentTierRequests.clear()
     }
     // Mode and tier changes move which parked work is due and when.
     if (result.ok) await this.#rearmWake()
@@ -851,6 +867,7 @@ export class Supervisor {
     this.#options.ledger.noteSteeringWrite()
     // A mode change is the user steering Adaptive explicitly (ADP-028).
     this.#manualSelections.delete(sessionID)
+    this.#agentTierRequests.delete(sessionID)
     await this.#rearmWake()
   }
 
@@ -1145,6 +1162,9 @@ export class Supervisor {
     this.#promptAdmission.delete(sessionID)
     this.#escalations.delete(sessionID)
     this.#terminalRecoveriesRemaining.delete(sessionID)
+    // Consume the agent's one-shot declaration before takeover clears it: this
+    // fresh prompt is the boundary it was recorded for.
+    const agentTier = this.#takeAgentTierRequest(sessionID)
     await this.#takeOver(sessionID)
     // A pending probe ticket from an earlier prompt admission (or a failed
     // recovery) can only be carried by the unit the ORIGINAL prompt opens;
@@ -1168,7 +1188,7 @@ export class Supervisor {
     }
     let probeTicket: ProbeTicket | undefined
     try {
-      const admission = await this.#admit(settings, sessionID)
+      const admission = await this.#admit(settings, sessionID, undefined, agentTier)
       probeTicket = admission.probeTicket
       const wrapped = schedulerForMode(admission.decision, mode)
       if (wrapped.kind === "apply") {
@@ -1268,14 +1288,14 @@ export class Supervisor {
     settings: SettingsV1,
     sessionID: string,
     requiredTier?: TierName,
+    agentTier?: TierName,
   ): Promise<{
     routing: RoutingDecision
     decision: ReturnType<typeof admit>
     probeTicket?: ProbeTicket
   }> {
-    // The agent-declared tier request (adaptive_tier tool) outranks the
-    // role hints but stays below the pin (ADP-002 ladder). The note is
-    // recorded fire-and-forget, so flush the store's queue before reading.
+    // The user's sticky tier request outranks the agent's one-shot request and
+    // the role hints but stays below the pin (ADP-002 ladder).
     await this.#tierRequests.flush()
     const tierRequest = this.#tierRequests.get(sessionID)
     let routedTier: TierRequest | undefined
@@ -1283,6 +1303,8 @@ export class Supervisor {
       routedTier = { tier: requiredTier, via: "manual-command" as const }
     } else if (tierRequest !== null) {
       routedTier = { tier: tierRequest, via: "manual-command" as const }
+    } else if (agentTier !== undefined) {
+      routedTier = { tier: agentTier, via: "agent-tool" as const }
     }
     const routing = resolveRouting({
       ...(settings.pin !== null ? { pin: settings.pin } : {}),
@@ -1351,6 +1373,10 @@ export class Supervisor {
     settings: SettingsV1,
     mode: OperatingMode,
   ): Promise<void> {
+    // A pending agent request belongs to this boundary even when the user's
+    // own steering suppresses the re-route: consume it either way so it cannot
+    // surface later against an unrelated unit.
+    const agentTier = this.#takeAgentTierRequest(unit.sessionID)
     if (this.#manualSuppressionHolds(unit.sessionID, settings)) {
       // ADP-028: the session runs on the user's own pick (yielded to health
       // if the picked resource is quarantined) — no re-route.
@@ -1361,7 +1387,12 @@ export class Supervisor {
       })
       return
     }
-    const { routing, decision, probeTicket } = await this.#admit(settings, unit.sessionID)
+    const { routing, decision, probeTicket } = await this.#admit(
+      settings,
+      unit.sessionID,
+      undefined,
+      agentTier,
+    )
     // The tier the unit was admitted under is escalation context (ADP-015);
     // recorded for every tiered routing outcome (including a defer, which
     // still names the tier it could not honor).
@@ -2530,7 +2561,13 @@ export class Supervisor {
     // gone), in the same sweep that clears the other per-session maps.
     const overrideIDs = this.#sessionModes.snapshot().map((record) => record.sessionID)
     const tierRequestIDs = this.#tierRequests.snapshot().map((record) => record.sessionID)
-    if (records.length === 0 && overrideIDs.length === 0 && tierRequestIDs.length === 0) {
+    const agentTierIDs = [...this.#agentTierRequests.keys()]
+    if (
+      records.length === 0 &&
+      overrideIDs.length === 0 &&
+      tierRequestIDs.length === 0 &&
+      agentTierIDs.length === 0
+    ) {
       return false
     }
     // OFF sessions are not supervised: their parked records are neither
@@ -2541,7 +2578,7 @@ export class Supervisor {
         .filter((sessionID) => this.#modeFor(sessionID, settings) !== "off"),
     )
     const alive = new Map<string, boolean>()
-    for (const sessionID of new Set([...supervised, ...overrideIDs])) {
+    for (const sessionID of new Set([...supervised, ...overrideIDs, ...agentTierIDs])) {
       alive.set(sessionID, await this.#isSessionAlive(sessionID))
     }
     // Tier-request holders join the alive sweep too: a dead session's sticky
@@ -2572,6 +2609,11 @@ export class Supervisor {
           logFailOpen("tier-requests", error)
         }
       }
+    }
+    // Pending agent one-shots are in-memory only; a dead session's request is
+    // simply dropped here.
+    for (const sessionID of agentTierIDs) {
+      if (alive.get(sessionID) === false) this.#agentTierRequests.delete(sessionID)
     }
     // At most ONE continuation per session per sweep: prompting a session
     // with an active unit would supersede the user's in-flight episode (not
@@ -2643,6 +2685,7 @@ export class Supervisor {
     this.#resumeCycles.delete(sessionID)
     this.#goalResumePending.delete(sessionID)
     this.#lastRequests.delete(sessionID)
+    this.#agentTierRequests.delete(sessionID)
     const parkedHere = (): ParkedRecord[] =>
       this.#parked.list().filter((record) => record.sessionID === sessionID)
     // A session that never parked costs no storage read (OFF stays free).

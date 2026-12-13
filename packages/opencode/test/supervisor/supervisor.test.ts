@@ -940,7 +940,7 @@ describe("supervisor", () => {
       // The user asking Adaptive back re-enables routing for later units too
       // (the fallback switch already cleared the manual mark — adaptive
       // routing continues, so the prompt re-admits onto a).
-      supervisor.noteTierRequest("s1", "standard")
+      await supervisor.setTierRequest("s1", "standard")
       await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 40 })
       await supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
       expect(session.log).toEqual([
@@ -1815,7 +1815,7 @@ describe("supervisor", () => {
         session,
         infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
       })
-      supervisor.noteTierRequest("s1", "quick")
+      await supervisor.setTierRequest("s1", "quick")
       // Each failing episode opens a new unit: the user's prompt, then the
       // owned continuation the first escalation delivered.
       const fail = async (model: string, at: number): Promise<void> => {
@@ -4079,7 +4079,8 @@ describe("manual model selection (ADP-028: Adaptive never fights manual model ch
     })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual([])
-    supervisor.noteTierRequest("s1", "standard")
+    // The user's control-surface request lifts the manual-selection hold.
+    await supervisor.setTierRequest("s1", "standard")
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
@@ -4669,7 +4670,7 @@ describe("per-session mode overrides (ADP-054)", () => {
       clock: () => 1000,
       ...inertWake(),
     })
-    supervisor.noteTierRequest("s1", "quick")
+    await supervisor.setTierRequest("s1", "quick")
     await supervisor.handleReport({ kind: "idle", sessionID: "s2" })
     // The parked record was not destroyed (observe mode leaves it parked and
     // the transient error left the session "alive"), and neither were the
@@ -4732,7 +4733,7 @@ describe("tier requests (ADP-055)", () => {
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
     expect(await supervisor.getTierRequest("s1")).toBeNull()
-    expect(supervisor.noteTierRequest("s1", "standard")).toBe(true)
+    await supervisor.setTierRequest("s1", "standard")
     expect(await supervisor.getTierRequest("s1")).toBe("standard")
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
@@ -4742,6 +4743,168 @@ describe("tier requests (ADP-055)", () => {
     expect(receipts[0]?.decision).toMatchObject({ kind: "apply", model: ref("prov", "a") })
     // Sticky: the request survives the admission until explicitly cleared.
     expect(await supervisor.getTierRequest("s1")).toBe("standard")
+  })
+
+  it("an agent tier request applies to exactly one admission and is not persisted", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a")],
+        advanced: [wireRef("prov", "b")],
+      }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
+    })
+    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    // One-shot means the control surface never sees it.
+    expect(await supervisor.getTierRequest("s1")).toBeNull()
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/q"])
+    expect(parseReceiptsPayload(storedReceipts(storage))[0]?.tier).toBe("quick")
+    // The next admission follows the ladder again (standard).
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/q", "switch:s1:prov/a"])
+    expect(await supervisor.getTierRequest("s1")).toBeNull()
+  })
+
+  it("an agent tier request steers a unit that opens without a prompt", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a")],
+      }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a")],
+    })
+    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 10 })
+    expect(session.log).toEqual(["switch:s1:prov/q"])
+    await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 11 })
+    await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 12 })
+    expect(session.log).toEqual(["switch:s1:prov/q", "switch:s1:prov/a"])
+  })
+
+  it("an agent tier request never overrides the user's manual model pick", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session })
+    await supervisor.handleReport({
+      kind: "model-selected",
+      sessionID: "s1",
+      at: 5,
+      model: ref("prov", "b"),
+    })
+    expect(supervisor.noteTierRequest("s1", "advanced")).toBe(true)
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual([])
+    expect(parseReceiptsPayload(storedReceipts(storage))[0]?.decision).toEqual({
+      kind: "defer",
+      reason: "routing-defer",
+      detail: "manual-selection",
+    })
+  })
+
+  it("a user sticky tier request outranks the agent's one-shot request", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a")],
+        advanced: [wireRef("prov", "b")],
+      }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
+    })
+    await supervisor.setTierRequest("s1", "standard")
+    expect(supervisor.noteTierRequest("s1", "advanced")).toBe(true)
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/a"])
+    // The user's record survives; the agent's one-shot is gone either way.
+    expect(await supervisor.getTierRequest("s1")).toBe("standard")
+  })
+
+  it("a pending agent tier request is dropped by a restart", async () => {
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a")],
+      }),
+    )
+    const infos = [makeInfo("prov", "q"), makeInfo("prov", "a")]
+    const first = makeSupervisor({ storage, session: new FakeSupervisorSession(), infos })
+    expect(first.noteTierRequest("s1", "quick")).toBe(true)
+    expect(await first.getTierRequest("s1")).toBeNull()
+    const session = new FakeSupervisorSession()
+    const second = makeSupervisor({ storage, session, infos })
+    await second.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/a"])
+  })
+
+  it("evicts the oldest agent tier request past the bounded capacity", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a")],
+      }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a")],
+    })
+    for (let i = 0; i < Supervisor.MAX_AGENT_TIER_REQUESTS; i++) {
+      supervisor.noteTierRequest(`s${String(i)}`, "quick")
+    }
+    expect(supervisor.noteTierRequest("s-new", "quick")).toBe(true)
+    // s0 was evicted and follows the ladder; the newest still steers quick.
+    await supervisor.handleReport({ kind: "prompt", sessionID: "s0" })
+    expect(session.log).toEqual(["switch:s0:prov/a"])
+    await supervisor.handleReport({ kind: "prompt", sessionID: "s-new" })
+    expect(session.log).toEqual(["switch:s0:prov/a", "switch:s-new:prov/q"])
+  })
+
+  it("keeps a live session's agent tier and drops a dead session's at the sweep", async () => {
+    const storage = activeStorage()
+    const { supervisor, session } = supervisorWithDeadSession(storage, "s2")
+    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    expect(supervisor.noteTierRequest("s2", "advanced")).toBe(true)
+    await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
+    // quick is not configured here: the surviving s1 request defers instead
+    // of falling back to the standard ladder (proving it was not dropped).
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual([])
+    expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toEqual({
+      kind: "defer",
+      reason: "routing-defer",
+      detail: "tier-not-configured",
+    })
   })
 
   it("an unknown tier name is refused without touching routing", async () => {
@@ -4790,16 +4953,14 @@ describe("tier requests (ADP-055)", () => {
     })
   })
 
-  it("clears a tier request with null and refuses any other input", async () => {
+  it("sets and clears a tier request through the control surface", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
-    supervisor.noteTierRequest("s1", "quick")
+    await supervisor.setTierRequest("s1", "quick")
+    expect(await supervisor.getTierRequest("s1")).toBe("quick")
     await supervisor.setTierRequest("s1", null)
     expect(await supervisor.getTierRequest("s1")).toBeNull()
-    await expect(supervisor.setTierRequest("s1", "quick")).rejects.toThrow(
-      "only null clears a tier request",
-    )
     // Clearing an absent request is a no-op.
     await supervisor.setTierRequest("s2", null)
     expect(await supervisor.getTierRequest("s2")).toBeNull()
@@ -4813,10 +4974,10 @@ describe("tier requests (ADP-055)", () => {
     let now = 0
     const supervisor = makeSupervisor({ storage, session, clock: () => ++now })
     for (let i = 0; i < MAX_TIER_REQUEST_RECORDS; i++) {
-      supervisor.noteTierRequest(`s${String(i)}`, "standard")
+      await supervisor.setTierRequest(`s${String(i)}`, "standard")
     }
     // One more pushes the oldest (s0) out; the newest still rides.
-    supervisor.noteTierRequest("s-new", "quick")
+    await supervisor.setTierRequest("s-new", "quick")
     expect(await supervisor.getTierRequest("s0")).toBeNull()
     expect(await supervisor.getTierRequest("s1")).toBe("standard")
     expect(await supervisor.getTierRequest("s-new")).toBe("quick")
@@ -4824,15 +4985,14 @@ describe("tier requests (ADP-055)", () => {
     expect(persisted).toHaveLength(MAX_TIER_REQUEST_RECORDS)
   })
 
-  it("a tier request noted before load is dropped fail-open when its write fails", async () => {
+  it("a failed tier-request write rejects without wedging routing", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage(TIER_REQUESTS_KEY)
     seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
     const supervisor = makeSupervisor({ storage, session })
-    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    await expect(supervisor.setTierRequest("s1", "quick")).rejects.toThrow()
     expect(await supervisor.getTierRequest("s1")).toBeNull()
-    // The prompt admits normally (the lost record is the in-memory era's
-    // restart degradation, never a crash).
+    // The prompt admits normally: a failed steering write is fail-open.
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
   })
@@ -4844,7 +5004,7 @@ describe("tier requests (ADP-055)", () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const recorder = makeSupervisor({ storage, session })
-    expect(recorder.noteTierRequest("s1", "quick")).toBe(true)
+    await recorder.setTierRequest("s1", "quick")
     // Flush the recorder's queue so the persisted write has committed before
     // the second instance hydrates.
     expect(await recorder.getTierRequest("s1")).toBe("quick")
@@ -4881,7 +5041,7 @@ describe("tier requests (ADP-055)", () => {
     })
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
-    supervisor.noteTierRequest("s1", "quick")
+    await supervisor.setTierRequest("s1", "quick")
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
     // The parked holder joined the sweep first; the tier-request pass saw it
     // already probed and kept the live session's request.
@@ -4891,8 +5051,8 @@ describe("tier requests (ADP-055)", () => {
   it("prunes a dead session's tier request at the idle sweep, keeps a live one", async () => {
     const storage = activeStorage()
     const { supervisor } = supervisorWithDeadSession(storage, "s2")
-    supervisor.noteTierRequest("s1", "quick")
-    supervisor.noteTierRequest("s2", "advanced")
+    await supervisor.setTierRequest("s1", "quick")
+    await supervisor.setTierRequest("s2", "advanced")
     expect(await supervisor.getTierRequest("s2")).toBe("advanced")
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
     expect(await supervisor.getTierRequest("s1")).toBe("quick")

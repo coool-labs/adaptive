@@ -352,8 +352,8 @@ Size targets: no file over about 300 lines. The OpenCode `supervisor.ts` (2,322 
 
 1. Resolve the tier (ADP-002 order):
    1. **base tier** = the pinned tier from the virtual model id (a user pin) ?? the
-      session's sticky `adaptive_tier` request (ADP-055; only with `adaptive/auto`) ??
-      `standard`;
+      user's sticky session tier (ADP-055; only with `adaptive/auto`) ?? the agent's
+      one-shot `adaptive_tier` declaration for this task ?? `standard`;
       A new user prompt clears pending recovery and never inherits an escalation: the
       budgets and the raised tier belong to the task that earned them.
 
@@ -530,9 +530,9 @@ The ADP catalogue gets applicability tags (monorepo plan, step 6). Proposed tags
 
 - **`[both]`, same rule:** ADP-002, 004–007, 009–013, 015–023, 026–030, 032, 037–039,
   045–047, 051–053.
-  - ADP-002: a pinned `adaptive/<tier>` model ranks as the user pin, above the
-    `adaptive_tier` request. A subagent started with `--model adaptive/quick` is pinned
-    the same way.
+  - ADP-002: a pinned `adaptive/<tier>` model ranks as the user pin, above the user's
+    sticky Tier and the agent's one-shot `adaptive_tier` declaration. A subagent started
+    with `--model adaptive/quick` is pinned the same way.
   - ADP-029: modes map as off = no Adaptive model and observe off; observe = a manual
     model with observe on; active = an Adaptive model selected.
 - **`[both]`, reworded to be host-neutral:**
@@ -548,8 +548,9 @@ The ADP catalogue gets applicability tags (monorepo plan, step 6). Proposed tags
   - ADP-050: the release gate is `npm run verify` (per package).
   - ADP-054: per-session mode through the host's own mechanism (typed RPC in OpenCode,
     the selected model in Pi).
-  - ADP-055: `adaptive_tier` stays sticky per session and ranks between the user pin
-    and the default; in Pi it only has an effect under `adaptive/auto`.
+  - ADP-055: `adaptive_tier` applies once to the task its next prompt starts and never
+    pins the session; the user's session Tier is the sticky request and ranks just below
+    the user pin. In Pi the tool only has an effect under `adaptive/auto`.
   - ADP-056: capacity visible on each host's status surface (`status.get`/TUI in
     OpenCode, `/adaptive status` and the status line in Pi).
 - **`[opencode]` only:** ADP-025 (`/goal`), 033–036, 040–044 (OpenCode TUI/GUI/Web/RPC

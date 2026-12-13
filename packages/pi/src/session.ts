@@ -3,7 +3,7 @@ import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import { isTierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import { object } from "./settings.js"
 import { VIRTUAL_IDS } from "./router.js"
-import { TIER_TOOL, type BranchEntry } from "./task.js"
+import type { BranchEntry } from "./task.js"
 
 export const SESSION_ENTRY = "adaptive.session"
 export interface SessionPatch {
@@ -54,20 +54,17 @@ export function effectiveMode(
   return (override ?? global) === "off" ? "off" : "observe"
 }
 
-/** User dialogs and tool declarations share one chronological, branch-aware request. */
+/**
+ * The user's sticky, branch-aware tier request from the session dialog. Only
+ * the user sets this: the agent's `adaptive_tier` declaration is one-shot and
+ * read by `planRoute` for the next task, never as a standing request.
+ */
 export function requestedTier(branch: readonly BranchEntry[]): TierName | null {
   let tier: TierName | null = null
   for (const entry of branch) {
     if (entry.type === "custom" && entry.customType === SESSION_ENTRY) {
       const patch = parse(entry.data)
       if (patch.tier !== undefined) tier = patch.tier
-    }
-    if (entry.message?.role === "toolResult" && entry.message.toolName === TIER_TOOL) {
-      const details = entry.message.details
-      if (object(details)) {
-        const next = details["tier"]
-        if (next === null || (typeof next === "string" && isTierName(next))) tier = next
-      }
     }
   }
   return tier

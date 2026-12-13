@@ -72,8 +72,8 @@ describe("steering converges across duplicate instances", () => {
     const { first, second, secondSession } = twoInstances()
     await Promise.all([first.settings(), second.settings()])
 
-    first.noteTierRequest("s1", "advanced")
-    // Flush the fire-and-forget note before the other instance admits.
+    await first.setTierRequest("s1", "advanced")
+    // The sticky record is persisted before the other instance admits.
     await first.getTierRequest("s1")
 
     await start(second)
@@ -105,7 +105,7 @@ describe("steering converges across duplicate instances", () => {
     const { first, second } = twoInstances()
     await Promise.all([first.settings(), second.settings()])
 
-    first.noteTierRequest("s1", "advanced")
+    await first.setTierRequest("s1", "advanced")
     await first.getTierRequest("s1")
     expect(await second.getTierRequest("s1")).toBe("advanced")
 

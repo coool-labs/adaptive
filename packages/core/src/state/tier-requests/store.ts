@@ -83,9 +83,10 @@ export class TierRequestStore {
 
   /**
    * Resolve only after every operation queued before this call has committed.
-   * The `adaptive_tier` tool records its request fire-and-forget (the tool
-   * handler is sync on the RPC surface), so readers — routing and the control
-   * surfaces — flush before reading to observe it deterministically.
+   * Control-surface writes are awaited by their callers, but readers still
+   * flush first so a write queued through the storage seam is observed
+   * deterministically (the host may serve RPC and routing from two plugin
+   * instances).
    */
   flush(): Promise<void> {
     return this.#serialize(() => Promise.resolve())

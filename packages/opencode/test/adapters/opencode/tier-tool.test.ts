@@ -22,7 +22,8 @@ describe("tier tool", () => {
     expect(tool.name).toBe("adaptive_tier")
     expect(tool.description).toContain("quick")
     expect(tool.description).toContain("advanced")
-    expect(tool.description).toContain("stays in force")
+    expect(tool.description).toContain("next admission")
+    expect(tool.description).toContain("does not pin the session")
     expect(tool.description).toContain("never use this to work around unavailability")
   })
 
@@ -51,7 +52,7 @@ describe("tier tool", () => {
       content: [
         {
           type: "text",
-          text: "Tier request recorded: quick. It steers this session's next admissions until cleared.",
+          text: "Tier request recorded: quick. It applies to this session's next admission; it does not pin the session.",
         },
       ],
     })
@@ -65,7 +66,7 @@ describe("tier tool", () => {
         content: [
           {
             type: "text",
-            text: `Tier request recorded: ${tier}. It steers this session's next admissions until cleared.`,
+            text: `Tier request recorded: ${tier}. It applies to this session's next admission; it does not pin the session.`,
           },
         ],
       })

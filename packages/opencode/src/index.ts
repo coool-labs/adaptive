@@ -109,8 +109,8 @@ export default Plugin.define({
     })
     // The typed escalation tool (T-18, ADP-015): the agent's self-report
     // surface for stronger capability, applied at the next safe boundary.
-    // The tier tool (ADP-055): the agent declares the task's tier; the
-    // declaration steers the session's next admissions until cleared.
+    // The tier tool (ADP-055): the agent declares the task's tier for the next
+    // admission; the declaration is one-shot and never pins the session.
     // Typed RPC (ADP-034/036): the only channel to the control surfaces.
     // The settings-changed emitter resolves the registration lazily: handlers
     // only run after `register` resolves, so the holder is always populated.

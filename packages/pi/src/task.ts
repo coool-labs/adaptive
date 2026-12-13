@@ -199,12 +199,27 @@ function toolResults(branch: readonly BranchEntry[], name: string): unknown[] {
   )
 }
 
-/** The latest recorded `adaptive_tier` request (sticky for the session branch). */
-export function tierRequest(branch: readonly BranchEntry[]): TierName | undefined {
-  const recorded = toolResults(branch, TIER_TOOL)
-    .map((details) => field(details, "tier"))
-    .findLast((value) => typeof value === "string" && isTierName(value))
-  return typeof recorded === "string" && isTierName(recorded) ? recorded : undefined
+/**
+ * The agent's pending one-shot `adaptive_tier` declaration, if any. It is
+ * recorded during the previous task's turn and applies once, to the prompt
+ * that starts the next task. The host may append the incoming prompt before
+ * asking for a route, so a declaration is pending while it follows the
+ * second-to-last task boundary; once that next prompt starts a task, the
+ * declaration no longer reaches the route. Never persisted or read as a
+ * standing request — the agent cannot pin a tier.
+ */
+export function pendingTierRequest(branch: readonly BranchEntry[]): TierName | undefined {
+  const userIndices = branch.flatMap((entry, index) =>
+    entry.message?.role === "user" ? [index] : [],
+  )
+  const boundary = userIndices.at(-2) ?? -1
+  let pending: TierName | undefined
+  for (const entry of branch.slice(boundary + 1)) {
+    if (entry.message?.role !== "toolResult" || entry.message.toolName !== TIER_TOOL) continue
+    const tier = field(entry.message.details, "tier")
+    if (typeof tier === "string" && isTierName(tier)) pending = tier
+  }
+  return pending
 }
 
 function isUnitStart(entry: BranchEntry): boolean {
@@ -253,7 +268,7 @@ export interface PlanRouteInput {
   readonly reason: "user" | "continuation" | "retry" | "direct"
   readonly state: TaskState | undefined
   readonly branch: readonly BranchEntry[]
-  /** ADP-055: sticky session-tier requests rank under a user pin, above the default. */
+  /** ADP-055: sticky user session-tier requests rank under a user pin, above the default. */
   readonly requestedTier?: TierName | null | undefined
   readonly failed?: FailedRequest | undefined
   readonly newId: () => string
@@ -285,7 +300,7 @@ export function planRoute(input: PlanRouteInput): RoutePlan {
   if (input.reason === "user") {
     const base =
       input.id === "auto"
-        ? (input.requestedTier ?? tierRequest(input.branch) ?? selected)
+        ? (input.requestedTier ?? pendingTierRequest(input.branch) ?? selected)
         : selected
     return {
       tier: base,

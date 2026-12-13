@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An agent's `adaptive_tier` declaration now applies once, to the prompt that starts the
+  next task, and is then spent; it is no longer read as a sticky session request. Only
+  the user's session Tier (or a pinned virtual model) sets a standing tier, so the agent
+  can ask for a tier but cannot pin one. The declaration is spent at the next task and
+  never outranks a user pin.
+
 ## [1.0.4] — 2026-11-24
 
 # pi-adaptive 1.0.4

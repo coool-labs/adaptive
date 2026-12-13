@@ -1,30 +1,27 @@
-# opencode-adaptive 1.6.9
+# opencode-adaptive 1.6.10
 
-Waiting for quota no longer spins the CPU. When every model was out of quota
-and the next resumed model could not be routed by the host, Adaptive
-re-prompted the session about once per second — park, resume, fail, idle,
-resume — until its 96-attempt budget ran out, with every plugin instance
-rewriting receipts and health on each pass. Waiting now stays quiet: a resume
-that fails backs off before the next attempt, and a model the host cannot
-route stops being re-admitted.
+An agent can still declare the tier of the task it is starting, but the
+declaration no longer pins the session. `adaptive_tier` used to persist a
+sticky per-session request that outlived the turn: during a long autonomous run
+it could hold a session on advanced until someone cleared it, and clearing a
+model pin in the UI did not undo it. The declaration now applies to exactly the
+next admission and is then spent.
 
 ### Fixed
 
-- An idle sweep respects the backoff of a resume that just failed. The host
-  reports idle for the failed turn immediately after the prompt rejects, and
-  the idle sweep used to re-prompt the re-parked record at once. Idle now waits
-  out the same exponential backoff the wake timer uses; the first resume after
-  a park is still immediate.
-- The host's `provider.no-route` failure is classified as an outage of the
-  model that could not be routed, so that model degrades and counts toward
-  its breaker instead of staying healthy and being selected again. It remains
-  an availability fault: horizontal failover, never capability escalation, and
-  the breaker admits the model again once the host's catalog recovers.
+- The agent's `adaptive_tier` request is one-shot and kept in memory only: it
+  steers the session's next new-unit admission, then disappears. It is never
+  written to the tier-request store, so a restart drops it and it cannot act as
+  a pin.
+- A pinned model, your own sticky tier request (`/adaptive` → **Tier**), and a
+  manual model pick still win: an agent declaration never overrides them.
+- Taking the session over, changing its mode, or the session ending clears any
+  pending agent declaration.
 
 ### Tests
 
-- Idle-after-failed-resume coverage: the idle arriving after a rejected
-  continuation prompts nothing until the backoff elapses, then resumes once.
-- No-route coverage: the classification maps to a definitive outage, and a
-  session whose models keep failing to route trips both breakers and parks
-  instead of re-admitting a model the host cannot route.
+- One-shot coverage: the declaration routes exactly one admission, the next
+  admission follows the routing ladder again, and a restart drops it.
+- Precedence coverage: a user tier request and a manual model pick outrank the
+  agent's declaration, and a live session keeps a pending declaration while a
+  dead session's is swept.

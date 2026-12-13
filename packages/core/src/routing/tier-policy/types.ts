@@ -41,6 +41,7 @@ export const DEFAULT_TIER: TierName = "standard"
 export const TIER_REQUEST_VIAS = [
   "manual-command",
   "session-setting",
+  "agent-tool",
 ] as const satisfies readonly string[]
 
 export type TierRequestVia = (typeof TIER_REQUEST_VIAS)[number]

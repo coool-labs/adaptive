@@ -35,7 +35,6 @@ export interface AdaptiveRpcSource {
   getSessionMode(sessionID: string): Promise<OperatingMode | null>
   setSessionMode(sessionID: string, mode: OperatingMode | null): Promise<void>
   getTierRequest(sessionID: string): Promise<TierName | null>
-  noteTierRequest(sessionID: string, tier: string): boolean
   setTierRequest(sessionID: string, tier: TierName | null): Promise<void>
 }
 
@@ -69,18 +68,20 @@ function sessionModeSetError(input: {
   return undefined
 }
 
-/** Same contract for a tier-request patch (ADP-055): vocabulary-gated tier. */
-function tierRequestSetError(input: {
+/** Parse a tier-request patch (ADP-055): vocabulary-gated tier, `null` clears. */
+function readTierRequestSet(input: {
   sessionID: string
   tier: string | null
-}): string | undefined {
+}): { ok: true; tier: TierName | null } | { ok: false; error: string } {
   if (!isValidSessionID(input.sessionID)) {
-    return "sessionID must be a non-empty string of at most 128 characters"
+    return { ok: false, error: "sessionID must be a non-empty string of at most 128 characters" }
   }
-  if (input.tier !== null && !(TIERS as readonly string[]).includes(input.tier)) {
-    return `tier must be one of ${TIERS.join(", ")} or null`
+  if (input.tier === null) return { ok: true, tier: null }
+  const tier = TIERS.find((candidate) => candidate === input.tier)
+  if (tier === undefined) {
+    return { ok: false, error: `tier must be one of ${TIERS.join(", ")} or null` }
   }
-  return undefined
+  return { ok: true, tier }
 }
 
 type Methods = AdaptiveRpc["methods"]
@@ -204,22 +205,15 @@ export function adaptiveRpcHandlers(
           context.error("internal", String(error).slice(0, LOG_ERROR_LENGTH)),
         ),
     "tier-request.set": async (input) => {
-      const invalid = tierRequestSetError(input)
-      if (invalid !== undefined) return { ok: false, errors: [invalid] }
-      if (input.tier !== null) {
-        // A non-null tier is a sticky record: noteTierRequest re-validates the
-        // vocabulary (post-gate this cannot fail, so treat `false` as internal).
-        if (!source.noteTierRequest(input.sessionID, input.tier)) {
-          logFailOpen("rpc-set", new Error("tier request rejected"))
-          return { ok: false, errors: ["internal error"] }
-        }
-      } else {
-        try {
-          await source.setTierRequest(input.sessionID, null)
-        } catch (error) {
-          logFailOpen("rpc-set", error)
-          return { ok: false, errors: ["internal error"] }
-        }
+      const gate = readTierRequestSet(input)
+      if (!gate.ok) return { ok: false, errors: [gate.error] }
+      // This is the user's control surface: a non-null tier is a sticky
+      // session request, unlike the agent's one-shot adaptive_tier tool.
+      try {
+        await source.setTierRequest(input.sessionID, gate.tier)
+      } catch (error) {
+        logFailOpen("rpc-set", error)
+        return { ok: false, errors: ["internal error"] }
       }
       if (emit !== undefined) {
         try {

@@ -52,7 +52,7 @@ it("records valid tier requests only while Adaptive Auto routes", async () => {
     content: [
       {
         type: "text",
-        text: "Tier request recorded: advanced. It applies from the next user prompt.",
+        text: "Tier request recorded: advanced. It applies to the next user prompt; it does not pin the session.",
       },
     ],
     details: { tier: "advanced" },
@@ -63,7 +63,7 @@ it("records valid tier requests only while Adaptive Auto routes", async () => {
     context(auto),
   )
   expect(observing.content[0].text).toBe(
-    "Tier request recorded: quick. It applies from the next user prompt.",
+    "Tier request recorded: quick. It applies to the next user prompt; it does not pin the session.",
   )
   expect(observing.details).toEqual({ tier: "quick" })
 })

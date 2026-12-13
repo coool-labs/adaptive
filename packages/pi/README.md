@@ -43,7 +43,8 @@ recover without touching your manually selected model.
    models — confirm or edit them, nothing is saved until you do.
 2. Pick an Adaptive entry in the model picker — `adaptive/auto` for tier routing, or pin
    `adaptive/quick`, `adaptive/standard`, `adaptive/advanced`. You can also let the agent
-   request a tier itself with its `adaptive_tier` tool.
+   declare a tier for its next task with `adaptive_tier`; only your own pick or session
+   Tier sets a standing request.
 3. Work. When something fails, watch the transcript: recovery, parking, and resumes show
    up as one-line notes. `/adaptive status` and `/adaptive why` explain any decision.
 

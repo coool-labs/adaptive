@@ -20,7 +20,7 @@ It is set up entirely from the `/adaptive` menu in OpenCode. There are no config
 ## Features
 
 - **Menu setup.** Models, order and mode are set in `/adaptive` with model search. No config files.
-- **Tiers.** Quick, standard and advanced work each get their own list, and a failure stays inside the tier the work needs. The agent can ask for a tier with the `adaptive_tier` tool. Routing follows fixed rules, not a prompt the model may or may not obey.
+- **Tiers.** Quick, standard and advanced work each get their own list, and a failure stays inside the tier the work needs. The agent can ask for a tier for its next task with the `adaptive_tier` tool; only your own pick pins a tier or model. Routing follows fixed rules, not a prompt the model may or may not obey.
 - **Quota awareness.** It reads usage from provider response headers. When a subscription is nearly used up (about 10% left), new tasks go to the next ready model in the tier, and it is used again after the reset time when the provider reports one.
 - **Recovery that survives a restart.** If work is interrupted and cannot continue right away because no model in its tier is ready, it is saved and resumes by itself when the first one returns (for example when a quota resets), without a new prompt and without repeating finished tool calls — even after an OpenCode restart. Meanwhile the footer shows `Adaptive · waiting · resumes 18:42`.
 - **Dry run.** In `observe` mode it records what it would have done, with the reason, before it changes anything. A session can have its own mode.
@@ -81,9 +81,10 @@ A model can be in more than one tier.
 The tier for a task is the first of these that applies:
 
 1. A pinned model (`/adaptive` → **Pin**).
-2. A tier request for the session: the agent can declare one with the `adaptive_tier` tool, or you set it inside a session with `/adaptive` → **Tier**.
-3. A per-agent tier from the `agentTiers` setting (RPC only).
-4. `standard`.
+2. A tier request for the session: you set it inside a session with `/adaptive` → **Tier**, and it stays until you clear it.
+3. The agent declaring a tier for its next task with the `adaptive_tier` tool. That request applies to one admission and is then spent; it never pins the session.
+4. A per-agent tier from the `agentTiers` setting (RPC only).
+5. `standard`.
 
 Background requests such as titles and summaries are observed but not routed separately in v1 — they keep OpenCode's own model.
 

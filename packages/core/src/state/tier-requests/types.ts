@@ -1,11 +1,13 @@
 /**
- * Persisted per-session tier requests (ADP-055). The agent declares the tier
- * of the task it is starting through the `adaptive_tier` tool and the request
- * steers the session's admissions until cleared. The host's TUI-mode plugin
+ * Persisted per-session tier requests (ADP-055): the user's sticky request
+ * from the control surface (`/adaptive` → Tier, typed RPC). The agent's
+ * `adaptive_tier` declaration is deliberately not stored here — it is a
+ * one-shot, in-memory request the next admission consumes, so it can never
+ * become a session pin or survive a restart. The host's TUI-mode plugin
  * reconciliation can serve RPC from an instance whose routing hooks live on
- * another instance, and a restart must not silently drop the agent's explicit
- * declaration — the records persist through the storage seam like every other
- * state (mirroring the session-mode overrides, ADP-054).
+ * another instance, so the user's explicit request persists through the
+ * storage seam like every other state (mirroring the session-mode overrides,
+ * ADP-054).
  */
 import type { TierName } from "../../routing/tier-policy/types.js"
 

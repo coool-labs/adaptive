@@ -63,7 +63,7 @@ export function tierTool(settings: () => Promise<SettingsV1>) {
     name: TIER_TOOL,
     label: "Adaptive tier",
     description:
-      "Declare the capability tier of the task you are starting: quick (routine edits, mechanical steps), standard (the default), or advanced (multi-step design, broad refactors, hard debugging). The declaration applies from the next user prompt and stays in force for this session until you declare a different tier. Only declare when the task's tier differs from the default; never use this to work around unavailability.",
+      "Declare the capability tier of the task you are starting: quick (routine edits, mechanical steps), standard (the default), or advanced (multi-step design, broad refactors, hard debugging). The declaration applies to the next user prompt, once; it does not pin the session. Only declare when the task's tier differs from the default; never use this to work around unavailability.",
     parameters: {
       type: "object",
       properties: {
@@ -90,9 +90,10 @@ export function tierTool(settings: () => Promise<SettingsV1>) {
       const route = routing(current, ctx.model, false)
       if ("ignored" in route) return reply(`${route.ignored} The tier request was not recorded.`)
       // A selected virtual model is active regardless of the global default.
-      return reply(`Tier request recorded: ${requested}. It applies from the next user prompt.`, {
-        tier: requested,
-      })
+      return reply(
+        `Tier request recorded: ${requested}. It applies to the next user prompt; it does not pin the session.`,
+        { tier: requested },
+      )
     },
   }
 }

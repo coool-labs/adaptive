@@ -95,7 +95,7 @@ describe("parked continuation admission", () => {
     })
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
-    supervisor.noteTierRequest("s1", "quick")
+    await supervisor.setTierRequest("s1", "quick")
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
     expect(session.log).toContain("switch:s1:prov/b")
     expect((await supervisor.receipts())[0]?.decision).toMatchObject({
