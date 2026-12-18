@@ -1110,7 +1110,7 @@ export class Supervisor {
         await this.#onIdle(settings)
         return
       case "prompt":
-        await this.#onPrompt(report.sessionID, settings)
+        await this.#onPrompt(report.sessionID, report.messageID, settings)
         return
     }
   }
@@ -1125,7 +1125,25 @@ export class Supervisor {
    * 2.2.5). OBSERVE never switches, so it needs no prompt-time decision and
    * stays on the pump entirely.
    */
-  async #onPrompt(sessionID: string, settings: SettingsV1): Promise<void> {
+  async #onPrompt(
+    sessionID: string,
+    messageID: string | undefined,
+    settings: SettingsV1,
+  ): Promise<void> {
+    // The host loads the plugin once per location and invokes every instance's
+    // prompt hook, so without a process-wide claim all five instances admit
+    // and switch the same session for the same prompt.
+    if (
+      messageID !== undefined &&
+      !this.#options.ledger.claimPrompt(sessionID, messageID, this.#options.clock())
+    ) {
+      // The winning instance handles the host prompt; this instance's own
+      // continuation intent must not survive as a phantom owner for the next
+      // fresh user prompt.
+      this.#continuationPending.delete(sessionID)
+      this.#continuationTiers.delete(sessionID)
+      return
+    }
     const mode = this.#modeFor(sessionID, settings)
     const own = this.#continuationPending.delete(sessionID)
     // The host's other plugin instance (ADP-056) may have sent it.
@@ -1137,6 +1155,7 @@ export class Supervisor {
       // there still supersedes its parked work: turning Adaptive back on
       // must not replay a continuation the user has moved past.
       if (!own && foreign === undefined) await this.#takeOver(sessionID)
+      this.#options.ledger.notePromptAdmission(sessionID, {}, this.#options.clock())
       return
     }
     if (own || foreign !== undefined) {
@@ -1146,10 +1165,12 @@ export class Supervisor {
       // (continuation-unaware) admission.
       const tier = own ? this.#continuationTiers.get(sessionID) : foreign?.tier
       if (foreign?.cycles !== undefined) this.#resumeCycles.set(sessionID, foreign.cycles)
-      this.#promptAdmission.set(sessionID, {
+      const admission = {
         ...(tier !== undefined ? { tier } : {}),
-        continuation: true,
-      })
+        continuation: true as const,
+      }
+      this.#promptAdmission.set(sessionID, admission)
+      this.#options.ledger.notePromptAdmission(sessionID, admission, this.#options.clock())
       return
     }
     // Prompt hooks also admit steering messages into an active episode. They
@@ -1184,6 +1205,7 @@ export class Supervisor {
         sessionID,
         decision: { kind: "defer", reason: "routing-defer", detail: "manual-selection" },
       })
+      this.#options.ledger.notePromptAdmission(sessionID, {}, this.#options.clock())
       return
     }
     let probeTicket: ProbeTicket | undefined
@@ -1201,7 +1223,9 @@ export class Supervisor {
         ...(tier !== undefined ? { tier } : {}),
         decision: wrapped,
       })
-      this.#promptAdmission.set(sessionID, { ...(tier !== undefined ? { tier } : {}) })
+      const marker = { ...(tier !== undefined ? { tier } : {}) }
+      this.#promptAdmission.set(sessionID, marker)
+      this.#options.ledger.notePromptAdmission(sessionID, marker, this.#options.clock())
       // The prompt-admitted probe episode is the turn that follows.
       if (wrapped.kind === "apply" && probeTicket !== undefined) {
         this.#sessionProbeTickets.set(sessionID, probeTicket)
@@ -1212,12 +1236,15 @@ export class Supervisor {
       if (probeTicket !== undefined) {
         this.#health.releaseProbe(probeTicket)
       }
-      // Fail-open: no marker → execution-started re-routes the unit itself.
+      // Fail-open: no local marker → execution-started re-routes the unit
+      // itself. The shared marker still keeps the other instances from
+      // routing the same unit beside it.
       logFailOpen("admission", error)
       await this.#recordReceipt({
         sessionID,
         decision: { kind: "defer", reason: "routing-defer", detail: "internal error" },
       })
+      this.#options.ledger.notePromptAdmission(sessionID, {}, this.#options.clock())
     }
   }
 
@@ -1234,7 +1261,14 @@ export class Supervisor {
     // The prompt-hook marker belongs to the unit this report OPENS, so read
     // it before the close cleanup: a superseding start would otherwise
     // discard it and re-route an already-admitted turn.
-    const admitted = this.#promptAdmission.get(report.sessionID)
+    const localAdmission = this.#promptAdmission.get(report.sessionID)
+    // Another instance already admitted this unit in its prompt hook: skip
+    // routing here while still keeping this instance's tracker aligned.
+    const foreignAdmission =
+      localAdmission === undefined
+        ? this.#options.ledger.takePromptAdmission(report.sessionID, this.#options.clock())
+        : undefined
+    const admitted = localAdmission ?? foreignAdmission
     // A run Adaptive did not continue — the user's shell or slash command
     // skips the prompt hook — moves the session past any resume waiting to
     // settle on it.
@@ -1244,11 +1278,11 @@ export class Supervisor {
     this.#afterUnitClose(opened)
     // The prompt hook already admitted and applied for this unit — carry the
     // tier into escalation context and skip re-routing.
-    if (admitted !== undefined) {
+    if (localAdmission !== undefined) {
       this.#promptAdmission.delete(report.sessionID)
       this.#continuationTiers.delete(report.sessionID)
-      if (admitted.tier !== undefined) this.#admissionTiers.set(unit.id, admitted.tier)
-      if (admitted.continuation === true) this.#continuationUnits.add(unit.id)
+      if (localAdmission.tier !== undefined) this.#admissionTiers.set(unit.id, localAdmission.tier)
+      if (localAdmission.continuation === true) this.#continuationUnits.add(unit.id)
       // The prompt-time admission receipt was recorded before this unit
       // existed; adopt it so outcomes attach to it like any unit receipt.
       try {
@@ -1261,6 +1295,13 @@ export class Supervisor {
         this.#sessionProbeTickets.delete(report.sessionID)
         this.#probeTickets.set(unit.id, sessionTicket)
       }
+      return
+    }
+    if (foreignAdmission !== undefined) {
+      this.#continuationTiers.delete(report.sessionID)
+      if (foreignAdmission.tier !== undefined)
+        this.#admissionTiers.set(unit.id, foreignAdmission.tier)
+      if (foreignAdmission.continuation === true) this.#continuationUnits.add(unit.id)
       return
     }
     // A probe admitted while computing a veto's recovery belongs to the
@@ -1373,6 +1414,12 @@ export class Supervisor {
     settings: SettingsV1,
     mode: OperatingMode,
   ): Promise<void> {
+    // Every loaded instance pumps the same execution-started event. Elect one
+    // router before any admission work (prompt-admitted units already skip
+    // this path through the shared admission marker).
+    if (!this.#options.ledger.claimUnitAdmission(unit.sessionID, unit.id, this.#options.clock())) {
+      return
+    }
     // A pending agent request belongs to this boundary even when the user's
     // own steering suppresses the re-route: consume it either way so it cannot
     // surface later against an unrelated unit.

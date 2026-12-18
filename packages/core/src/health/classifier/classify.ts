@@ -7,10 +7,20 @@ import type { ErrorEvidence, FailureCategory, FailureClassification, RetryAdvice
  */
 const TEXT_BOUND = 512
 
+// A subscription window can be named ("session", "weekly") or sized
+// ("5-hour", "7-day"): providers word their rolling or fixed allowance
+// windows differently, so sized windows stay open-ended rather than listing
+// one provider's current number.
+const DURATION_WINDOW = String.raw`\b(?:[a-z]+|\d+)[ -](?:second|minute|hour|day|week|month)s?`
+const QUOTA_WINDOW = String.raw`(?:session|usage|message|plan|hourly|daily|weekly|monthly|${DURATION_WINDOW})`
+const QUOTA_LIMIT = String.raw`(?:free[ _-]+)?${QUOTA_WINDOW}(?:[ _-]+(?:usage|request|message))?[ _-]?limit`
+
 // These messages describe the subscription's shared allowance or balance,
 // unlike a generic quota error or a named model-family limit (ADP-007).
-const SHARED_QUOTA_PATTERN =
-  /\byou['’]ve hit your (?:session|usage|weekly) limit(?=\s*(?:$|[·.,;(:]|resets?\b))|\b(?:out of credits|insufficient credits|credit balance|no credits (?:remaining|left))\b/i
+const SHARED_QUOTA_PATTERN = new RegExp(
+  String.raw`\byou['’]ve hit your ${QUOTA_LIMIT}(?=\s*(?:$|[·.,;(:]|resets?\b))|\b(?:out of credits|insufficient credits|credit balance|no credits (?:remaining|left))\b`,
+  "i",
+)
 
 // A 429 whose message says the quota itself is spent ("You exceeded your
 // current quota, please check your plan and billing details") is quota
@@ -99,8 +109,10 @@ const TEXTUAL_PATTERNS: readonly {
     // credits remaining"). Qualifiers stay required
     // so "token limit reached" (context overflow) never matches quota.
     category: "quota_exhausted",
-    pattern:
-      /\bquota\b|credit balance|(?:session|usage|free usage|message|plan|monthly|weekly|daily)[ _-]?limit|usage exceeded|out of credits|insufficient credits|no credits (?:remaining|left)/i,
+    pattern: new RegExp(
+      String.raw`\bquota\b|credit balance|${QUOTA_LIMIT}|usage exceeded|out of credits|insufficient credits|no credits (?:remaining|left)`,
+      "i",
+    ),
   },
   { category: "rate_limited", pattern: /rate ?limit/i },
   { category: "timeout", pattern: /\btimeout\b|timed? ?out|deadline exceeded|etimedout/i },

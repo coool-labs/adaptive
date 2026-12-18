@@ -236,6 +236,38 @@ describe("process ledger", () => {
     expect(two.takeContinuation("s1", 12)).toBeUndefined()
   })
 
+  it("elects one instance per prompt message and expires a repeated id after the TTL", () => {
+    const [one, two] = pair()
+    expect(one.claimPrompt("s1", "msg_1", 100)).toBe(true)
+    expect(two.claimPrompt("s1", "msg_1", 101)).toBe(false)
+    // A different message id is a fresh prompt.
+    expect(two.claimPrompt("s1", "msg_2", 102)).toBe(true)
+    // After the TTL the same id can be claimed again (host replay/new epoch).
+    expect(two.claimPrompt("s1", "msg_1", 100 + MARK_TTL_MS + 1)).toBe(true)
+    // Unit event-pump elections share the same bounded election map under a
+    // distinct key.
+    expect(one.claimUnitAdmission("s1", "s1#1", 100)).toBe(true)
+    expect(two.claimUnitAdmission("s1", "s1#1", 101)).toBe(false)
+    expect(one.claimPrompt("s1", "s1#1", 102)).toBe(true)
+  })
+
+  it("hands another instance's prompt admission over once, carrying its tier and continuation", () => {
+    const holder = {}
+    const [one, two, three] = [processLedger(holder), processLedger(holder), processLedger(holder)]
+    one.notePromptAdmission("s1", { tier: "standard" }, 10)
+    expect(one.takePromptAdmission("s1", 10)).toBeUndefined()
+    expect(two.takePromptAdmission("s1", 11)).toEqual({ tier: "standard" })
+    expect(two.takePromptAdmission("s1", 12)).toBeUndefined()
+    // Every other instance sees the same admission once.
+    expect(three.takePromptAdmission("s1", 12)).toEqual({ tier: "standard" })
+
+    one.notePromptAdmission("s2", { continuation: true }, 20)
+    expect(two.takePromptAdmission("s2", 21)).toEqual({ continuation: true })
+    // Stale admissions expire like switches and continuations.
+    one.notePromptAdmission("s3", { tier: "quick" }, 0)
+    expect(two.takePromptAdmission("s3", MARK_TTL_MS + 1)).toBeUndefined()
+  })
+
   it("keeps a bounded number of sessions, evicting the oldest", () => {
     const [one, two] = pair()
     for (let index = 0; index <= MAX_LEDGER_SESSIONS; index += 1) {

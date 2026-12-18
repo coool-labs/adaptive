@@ -23,6 +23,12 @@ export interface OwnedContinuation {
   readonly cycles?: number
 }
 
+/** Prompt admission this instance applied for the unit that follows. */
+export interface PromptAdmission {
+  readonly tier?: TierName
+  readonly continuation?: true
+}
+
 /** One instance's view of the process-wide ledger. */
 export interface ProcessLedger {
   /** This instance receives host reports (inert once it left). */
@@ -62,6 +68,25 @@ export interface ProcessLedger {
   takeContinuation(sessionID: string, now: number): OwnedContinuation | undefined
   /** Drops this instance's continuation mark (the prompt never arrived). */
   withdrawContinuation(sessionID: string): void
+  /**
+   * Elects one instance to admit one host prompt. The host invokes the prompt
+   * hook on every loaded instance; only the winner may switch and record the
+   * admission, or five identical switches land on the same session.
+   */
+  claimPrompt(sessionID: string, messageID: string, at: number): boolean
+  /**
+   * Elects one instance to route one work unit whose execution-started event
+   * reached every loaded instance (slash commands and shell runs have no
+   * prompt hook to carry the shared admission marker).
+   */
+  claimUnitAdmission(sessionID: string, unitID: string, at: number): boolean
+  /** Publishes this instance's prompt-time admission for the other instances. */
+  notePromptAdmission(sessionID: string, admission: PromptAdmission, at: number): void
+  /**
+   * Another instance already admitted the unit starting now; the receiver
+   * skips its own execution-started routing (read once per instance).
+   */
+  takePromptAdmission(sessionID: string, now: number): PromptAdmission | undefined
   /** Publishes when this instance's wake is due (`undefined`: none armed). */
   noteWake(dueAt: number | undefined): void
   /** The earliest wake another live instance has armed. */
@@ -122,6 +147,8 @@ interface Shared {
   readonly takeovers: Map<string, number>
   readonly switches: Map<string, Mark<ModelRef>>
   readonly continuations: Map<string, Mark<OwnedContinuation>>
+  readonly prompts: Map<string, number>
+  readonly promptAdmissions: Map<string, Mark<PromptAdmission>>
   readonly wakes: Map<symbol, number>
   readonly parked: Set<string>
   healthQueue: Promise<void>
@@ -141,7 +168,7 @@ interface Shared {
  * loaded beside a newer one); the shape version in the key keeps copies that
  * disagree about it from sharing one. Bump it whenever `Shared` changes.
  */
-const LEDGER = Symbol.for("coool.adaptive/process-ledger/6")
+const LEDGER = Symbol.for("coool.adaptive/process-ledger/7")
 
 type LedgerHolder = Record<symbol, Shared | undefined>
 
@@ -165,6 +192,14 @@ function setBounded<V>(
 
 function withdraw<T>(marks: Map<string, Mark<T>>, sessionID: string, owner: symbol): void {
   if (marks.get(sessionID)?.owner === owner) marks.delete(sessionID)
+}
+
+/** Claims a bounded, TTL-lived admission election key once. */
+function claimOnce(claims: Map<string, number>, key: string, at: number): boolean {
+  const seenAt = claims.get(key)
+  if (seenAt !== undefined && at - seenAt <= MARK_TTL_MS) return false
+  setBounded(claims, key, at)
+  return true
 }
 
 /**
@@ -201,6 +236,8 @@ export function processLedger(holder: object = globalThis): ProcessLedger {
     takeovers: new Map<string, number>(),
     switches: new Map<string, Mark<ModelRef>>(),
     continuations: new Map<string, Mark<OwnedContinuation>>(),
+    prompts: new Map<string, number>(),
+    promptAdmissions: new Map<string, Mark<PromptAdmission>>(),
     wakes: new Map<symbol, number>(),
     parked: new Set<string>(),
     healthQueue: Promise.resolve(),
@@ -270,6 +307,18 @@ export function processLedger(holder: object = globalThis): ProcessLedger {
     },
     withdrawContinuation(sessionID) {
       withdraw(shared.continuations, sessionID, owner)
+    },
+    claimPrompt(sessionID, messageID, at) {
+      return claimOnce(shared.prompts, `${sessionID}\u0000${messageID}`, at)
+    },
+    claimUnitAdmission(sessionID, unitID, at) {
+      return claimOnce(shared.prompts, `${sessionID}\u0000unit\u0000${unitID}`, at)
+    },
+    notePromptAdmission(sessionID, admission, at) {
+      setBounded(shared.promptAdmissions, sessionID, mark(admission, at))
+    },
+    takePromptAdmission(sessionID, now) {
+      return take(shared.promptAdmissions, sessionID, owner, now, shared.departed)
     },
     noteWake(dueAt) {
       if (dueAt === undefined) shared.wakes.delete(owner)

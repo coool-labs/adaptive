@@ -26,6 +26,11 @@ export interface SessionHookHandlers {
   readonly onPrompt: (report: PromptReport) => Promise<void> | void
 }
 
+/** Widens the host's required id so fixture inputs without one stay reportable. */
+function optionalMessageID(value: string): string | undefined {
+  return value
+}
+
 /** Optional hook behavior supplied by the wiring. */
 export interface SessionHookOptions {
   /**
@@ -63,9 +68,14 @@ export async function registerSessionHooks(
       ),
     )
     acquired.push(
-      await session.hook("prompt", (input) =>
-        handlers.onPrompt({ kind: "prompt", sessionID: input.sessionID }),
-      ),
+      await session.hook("prompt", (input) => {
+        const messageID = optionalMessageID(input.messageID)
+        return handlers.onPrompt({
+          kind: "prompt",
+          sessionID: input.sessionID,
+          ...(messageID !== undefined ? { messageID } : {}),
+        })
+      }),
     )
     return acquired
   } catch (error) {

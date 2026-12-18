@@ -96,6 +96,8 @@ export interface IdleReport {
 export interface PromptReport {
   kind: "prompt"
   sessionID: string
+  /** Host prompt identity, shared by every loaded plugin instance. */
+  messageID?: string | undefined
 }
 
 /** Everything the adapter forwards to the supervisor. */

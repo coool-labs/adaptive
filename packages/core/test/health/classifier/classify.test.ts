@@ -63,6 +63,15 @@ describe("classifyFailure: quota scope", () => {
     "You've hit your session limit · resets 6:10pm (Europe/Budapest)",
     "You've hit your weekly limit",
     "You've hit your usage limit",
+    // Regression (live daemon): subscription windows are not limited to the
+    // named session/weekly forms — claude-agent's rolling-window wording
+    // ("5-hour") did not match, so it classified unknown and kept re-picking
+    // the same exhausted resource.
+    "You've hit your 5-hour limit · resets 9:40pm (Europe/Budapest) Resets at 12/18/2026, 9:40:00 PM GMT+1.",
+    "You've hit your 7-day limit",
+    "You've hit your 24 hour limit",
+    "You've hit your monthly usage limit",
+    "You've hit your hourly limit",
     "Insufficient credits",
     "Out of credits",
     "Credit balance is too low",
@@ -458,6 +467,14 @@ describe("classifyFailure: textual last resort", () => {
       "quota_exhausted",
     ],
     ["You've hit your usage limit. Your limit will reset at 5pm", "quota_exhausted"],
+    [
+      "You've hit your 5-hour limit · resets 9:40pm (Europe/Budapest) Resets at 12/18/2026, 9:40:00 PM GMT+1.",
+      "quota_exhausted",
+    ],
+    ["You've hit your 5 hour limit", "quota_exhausted"],
+    ["You've hit your five-hour limit", "quota_exhausted"],
+    ["You've hit your 7-day limit", "quota_exhausted"],
+    ["You've hit your monthly usage limit", "quota_exhausted"],
     // Real-world phrasings sibling fallback plugins missed (their issue
     // trackers): Anthropic's snake-cased limit, OpenCode Zen's free-usage
     // wording, and credit exhaustion without "balance".

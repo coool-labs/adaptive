@@ -199,4 +199,20 @@ describe("prompt hook", () => {
     await session.call("prompt", { sessionID: "s1" })
     expect(reports).toEqual([{ kind: "prompt", sessionID: "s1" }])
   })
+
+  it("forwards the prompt message id used to deduplicate plugin instances", async () => {
+    const session = new FakeHookSession()
+    const reports: unknown[] = []
+    await registerSessionHooks(session.source, {
+      onRetry: () => undefined,
+      onModelRequest: () => undefined,
+      onHttpResponse: () => undefined,
+      onIdle: () => undefined,
+      onPrompt: (report) => {
+        reports.push(report)
+      },
+    })
+    await session.call("prompt", { sessionID: "s1", messageID: "msg_1" })
+    expect(reports).toEqual([{ kind: "prompt", sessionID: "s1", messageID: "msg_1" }])
+  })
 })

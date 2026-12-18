@@ -6,7 +6,7 @@ import { parseParkedPayload } from "@coool/adaptive-core/state/parked-work/index
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/index"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
 import { processLedger } from "../../src/adapters/opencode/process-ledger.js"
-import { wireRef } from "../adapters/opencode/helpers.js"
+import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
 import {
   activeStorage,
   FakeSupervisorSession,
@@ -34,6 +34,19 @@ const RATE_LIMIT = {
   sessionID: "s1",
   at: 20,
   error: { type: "UnknownError", message: "Rate limit exceeded. Please try again later." },
+} as const
+
+// The live failure that left no switch: claude-agent's rolling 5-hour window
+// wording was absent from the shared-quota patterns, so it classified unknown.
+const FIVE_HOUR_LIMIT = {
+  kind: "execution-failed",
+  sessionID: "s1",
+  at: 20,
+  error: {
+    type: "UnknownError",
+    message:
+      "You've hit your 5-hour limit · resets 9:40pm (Europe/Budapest) Resets at 12/18/2026, 9:40:00 PM GMT+1.",
+  },
 } as const
 
 // The live failure that never left the dead provider: a status-less
@@ -109,6 +122,38 @@ describe("terminal availability recovery", () => {
     await supervisor.handleReport(PROMPT)
     await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 10 })
     await supervisor.handleReport(RATE_LIMIT)
+    await flush()
+    expect(session.log).toEqual(["wait:s1", "switch:s1:prov/a", `prompt:s1:${CONTINUATION_PROMPT}`])
+    expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
+      kind: "apply",
+      model: { providerID: "prov", id: "a" },
+    })
+  })
+
+  it("continues a 5-hour subscription limit on the next provider without another user prompt", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    // A provider-wide subscription limit quarantines every model on that
+    // provider; the next rung must come from another provider.
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", { standard: [wireRef("prov", "a"), wireRef("other", "b")] }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "a"), makeInfo("other", "b")],
+    })
+    await supervisor.handleReport({
+      kind: "model-selected",
+      sessionID: "s1",
+      at: 5,
+      model: { providerID: "other", id: "b" },
+    })
+    await supervisor.handleReport(PROMPT)
+    await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 10 })
+    await supervisor.handleReport(FIVE_HOUR_LIMIT)
     await flush()
     expect(session.log).toEqual(["wait:s1", "switch:s1:prov/a", `prompt:s1:${CONTINUATION_PROMPT}`])
     expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
