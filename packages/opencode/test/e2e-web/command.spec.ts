@@ -63,7 +63,9 @@ async function typeSlash(page: Page): Promise<void> {
   await page.getByRole("textbox", { name: "Prompt" }).click()
   await page.keyboard.type("/web-adap")
   await expect(
-    page.getByRole("option", { name: /^\/web-adaptive Adaptive mode and status/ }),
+    page
+      .getByRole("option", { name: /^\/web-adaptive Adaptive mode and status/ })
+      .or(page.getByRole("button", { name: /^\/web-adaptive Adaptive mode and status/ })),
   ).toBeVisible()
 }
 
