@@ -1,43 +1,65 @@
-# opencode-adaptive 1.6.11
+# opencode-adaptive 1.7.0
 
-Subscription quota limits now fail over reliably, and duplicate plugin
-instances no longer re-apply the same switch for one prompt. Both issues
-showed up together in the same turn: when a subscription reported a recurring
-window the classifier did not recognize, the resource stayed eligible and kept
-being chosen; when the host loaded the plugin once per location, every
-instance admitted the prompt and wrote its own switch.
+OpenCode Desktop 2.6.4+ now loads Adaptive's native GUI through the
+Psychoscript plugin API. Desktop gets the **OpenCode Adaptive** settings page,
+the `/adaptive` dialog flow from the command palette or composer slash menu, a
+composer-toolbar chip matching the TUI footer, and the waiting pill for parked
+sessions. The legacy CommonJS GUI bundle that OpenCode 2.6.4 no longer loads is
+replaced by a packaged `plugin.toml` manifest and window entry.
+
+### Added
+
+- OpenCode Desktop 2.6.4+ support: the package exports a Psychoscript
+  `./gui-experimental` manifest (`dist/gui/plugin.toml` + `init.js`) with
+  `server-rpc` permission. Desktop shows the native settings page, the
+  `/adaptive` command, a footer status chip (`Adaptive · observe`, `active`,
+  `off`, waiting, or set-up hint) and the waiting pill for parked sessions.
+  Click the footer chip to open the dialog flow.
+- Real Desktop end-to-end suite (`npm run e2e:desktop`): launches the actual
+  OpenCode Desktop app against an isolated host with the built plugin loaded,
+  and drives its native window through Rune's inspect JSON-RPC protocol. It
+  verifies opening the modal, content-sized layout and bounded scrolling,
+  nested screens and Back/Cancel, Escape dismissal, closing and reopening with
+  working handlers, wheel scrolling, and returning from table screens to the
+  menu.
+- Desktop installation instructions covering plugin enablement
+  (Settings → Plugins, `server-rpc`) and restart/update troubleshooting.
 
 ### Fixed
 
-- Subscription-limit errors with sized allowance windows — such as Claude's
-  "You've hit your 5-hour limit", "7-day limit", or "monthly usage limit" —
-  are classified as provider-wide quota exhaustion instead of unknown. A
-  provider-declared ISO reset instant is still carried as the health window's
-  deadline. Named windows (session, usage, hourly, daily, weekly, monthly) and
-  arbitrary duration windows (<N>-hour/day/week/month) share one classifier
-  rule, so other subscription windows do not need a hardcoded list.
-- Duplicate plugin instances no longer admit and switch the same session once
-  per loaded location. The host prompt hook now forwards the prompt's message
-  id, the shared process ledger elects one instance to handle that prompt, and
-  the winning admission is published so the other instances' event pumps skip
-  re-routing the same unit. Units without a prompt hook (slash commands and
-  shell runs) elect one routing instance at execution-started as well.
-- A plugin instance that loses a duplicate prompt election drops any local
-  continuation intent for that prompt, so the next fresh user prompt is not
-  mistaken for a continuation.
-- The shared process ledger shape version is bumped to `/7` so older plugin
-  copies loaded beside this one do not share an incompatible ledger.
+- Closing and reopening the Desktop dialog no longer leaves dead menu items.
+  The modal now advances its flow version before every open or screen update,
+  so Desktop's versioned `view.Memo` cache rebuilds fresh click handlers.
+- Status, Doctor and other table screens render inside the same persistent
+  flow modal as menus. **Back** returns to the previous screen and **Cancel**
+  closes the whole flow; there is no separate Close button or close/reopen
+  race.
+- The flow modal uses a content-sized tall layout with bounded scroll
+  containers for the option list and tables, so every menu item remains
+  reachable without overflowing the window.
+- Confirmation dialogs name the primary action by intent — **Continue** for
+  first-run setup and **Remove** for removing a model — instead of a generic
+  button.
+
+### Changed
+
+- The Desktop adapter is a thin Psychoscript window half over the same shared
+  `/adaptive` flow controller as the TUI: typed RPC transport, structural host
+  mirrors, and pure view models. The server remains the single source of
+  truth.
+- The browser-served OpenCode 2.6.6 web UI mounts the same **OpenCode
+  Adaptive** settings page after the plugin-enable prompt, and
+  `/web-adaptive` remains its in-composer control surface. The web E2E
+  journeys now drive the OpenCode 2.6.6 Rune canvas through real pointer
+  coordinates and keyboard input, handle the plugin-enable prompt, and match
+  the host's current settings and empty-state copy.
 
 ### Tests
 
-- Classification coverage for the live 5-hour error, 7-day, 24-hour, monthly
-  usage, and hourly subscription windows, plus the non-qualifying named-model
-  forms that must stay model-scoped.
-- Terminal recovery coverage: a 5-hour subscription limit quarantines the
-  provider and continues the work on another provider without another user
-  prompt.
-- Duplicate-instance admission coverage across five plugin instances: one
-  prompt hook switches and records once, the others skip event-pump routing
-  (active and observe modes), and a unit with no prompt hook is routed once.
-- Ledger coverage for prompt-message election, TTL expiry, unit routing
-  election, and read-once prompt admission delivery.
+- Simulated GUI E2E stand-in mirrors the persistent signal-driven dialog and
+  versioned `view.Memo` cache; a regression journey would fail if reopening
+  reused stale menu handlers.
+- Unit and GUI coverage updated for persistent modal screens, Back/Cancel
+  actions, table scrolling, confirm labels, and prop validation.
+- Real Desktop E2E and the existing GUI E2E remain under the coverage and
+  traceability gates.
