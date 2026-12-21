@@ -9,16 +9,17 @@ import { adaptiveRpc } from "../../src/rpc.js"
 import type { StatusSnapshot } from "../../src/rpc.js"
 import { rpc, startHost } from "../runtime-e2e/helpers.js"
 import type { StartedHost } from "../runtime-e2e/helpers.js"
-import { StandIn, interceptRpc, loadBuiltBundle, mountPage } from "./standin.js"
+import { StandIn, interceptRpc, loadBuiltBundle, loadSourcePlugin, mountPage } from "./standin.js"
 import type { GuiPlugin, Shown } from "./standin.js"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
+import { WAITING_POLL_MS } from "@coool/adaptive-core/flow/waiting"
 
 const MODELS = { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Two" } }
 const FAKE = { providerID: "fake", id: "fake-model" }
 const FAKE_TWO = { providerID: "fake", id: "fake-model-2" }
 
 const variants: [string, () => Promise<GuiPlugin>][] = [
-  ["source", async () => (await import("../../src/gui.js")).default],
+  ["source", () => Promise.resolve(loadSourcePlugin())],
   ["built bundle", loadBuiltBundle],
 ]
 
@@ -48,12 +49,6 @@ const fail = (reason: unknown): Promise<never> =>
   })
 
 const INVALID = { ok: false, errors: ["bad one", "bad two"] }
-
-function modeSelect(container: HTMLElement): HTMLSelectElement {
-  const element = container.querySelector<HTMLSelectElement>("select.adaptive-mode-select")
-  if (element === null) throw new Error("mode select not rendered")
-  return element
-}
 
 const EMPTY_TIERS = { quick: [], standard: [], advanced: [] }
 
@@ -229,11 +224,37 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
     return { gui, ...gui.install(plugin) }
   }
 
-  it("registers /adaptive and the settings page", () => {
-    const { command, page } = installOn(main)
-    expect(command.slash).toEqual({ name: "adaptive" })
-    expect(command.suggested).toBe(true)
-    expect(page.id).toBe("adaptive")
+  it("registers /adaptive, the settings page, flow dialog, waiting pill and footer", () => {
+    const { command, page, pill, flowDialog, slot } = installOn(main)
+    expect(command).toMatchObject({
+      id: "open",
+      title: "OpenCode Adaptive",
+      description: "Execution tier routing, operating mode and resource health",
+      group: "Adaptive",
+      suggested: true,
+      slash: { name: "adaptive" },
+    })
+    expect(page).toMatchObject({
+      id: "adaptive",
+      title: "OpenCode Adaptive",
+      description: "Execution tier routing, operating mode and resource health",
+      icon: "sliders",
+      entries: [
+        {
+          id: "adaptive-mode",
+          title: "OpenCode Adaptive",
+          description: "Execution tier routing, operating mode and resource health",
+        },
+      ],
+    })
+    expect(pill.id).toBe("waiting")
+    expect(slot).toMatchObject({ id: "adaptive-footer", at: "composer.toolbar" })
+    expect(flowDialog).toMatchObject({
+      id: "flow",
+      title: "OpenCode Adaptive",
+      size: "tall",
+      layer: "standard",
+    })
   })
 
   describe("first run", () => {
@@ -244,7 +265,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const invite = await gui.next("OpenCode Adaptive")
       expect(invite.kind).toBe("confirm")
       expect(invite.description).toContain("Observe mode")
-      invite.answer(true)
+      invite.press("Continue")
       const pick = await gui.next("OpenCode Adaptive")
       expect(titles(pick)).toEqual(["Open the menu now", "Later"])
       pick.choose("Open the menu now")
@@ -270,7 +291,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       await rpc(fresh).settings.set({ inviteDismissed: false })
       const { gui, command } = installOn(fresh)
       gui.open(command)
-      ;(await gui.next("OpenCode Adaptive")).dismiss()
+      ;(await gui.next("OpenCode Adaptive")).press("Continue")
       ;(await gui.next("OpenCode Adaptive")).choose("Later")
       await gui.finished()
       expect(await rpc(fresh).settings.get()).toMatchObject({ inviteDismissed: true })
@@ -280,6 +301,19 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await again.gui.next("Adaptive (observe)")).dismiss()
       await again.gui.finished()
       expect(again.gui.toasts).toEqual([])
+    })
+
+    it("closes the invite confirm with Cancel without remembering dismissal", async () => {
+      await rpc(fresh).settings.set({ inviteDismissed: false })
+      try {
+        const { gui, command } = installOn(fresh)
+        gui.open(command)
+        ;(await gui.next("OpenCode Adaptive")).press("Cancel")
+        await gui.finished()
+        expect(await rpc(fresh).settings.get()).toMatchObject({ inviteDismissed: false })
+      } finally {
+        await rpc(fresh).settings.set({ inviteDismissed: true })
+      }
     })
   })
 
@@ -382,12 +416,12 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const keep = await gui.next("Remove resource")
       expect(keep.kind).toBe("confirm")
       expect(keep.description).toMatch(/^Remove .+ from quick\?$/)
-      keep.answer(false)
+      keep.press("Back")
       page = await gui.next("Tier: quick")
       expect(titles(page)).toHaveLength(4)
       page.choose(titles(page)[1] ?? "")
       ;(await gui.next(/^Resource: /)).choose("Remove")
-      ;(await gui.next("Remove resource")).answer(true)
+      ;(await gui.next("Remove resource")).press("Remove")
       page = await gui.next("Tier: quick")
       expect(titles(page)).toHaveLength(3)
 
@@ -417,6 +451,27 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       await gui.finished()
       expect(await rpc(main).settings.get()).toMatchObject({ tiers: EMPTY_TIERS })
       expect(gui.toasts).toEqual([])
+    })
+
+    it("filters the model picker and shows when nothing matches", async () => {
+      const { gui, command } = installOn(main)
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Tier: standard")).choose("Add model…")
+      const picker = await gui.next("Add model")
+      expect(titles(picker)).toContain("fake/fake-model")
+      picker.search("fake-model-2")
+      expect(titles(picker)).toEqual(["fake/fake-model-2"])
+      picker.search("does-not-exist")
+      expect(titles(picker)).toEqual([])
+      picker.search("")
+      expect(titles(picker)).toContain("fake/fake-model")
+      picker.press("Back")
+      ;(await gui.next("Tier: standard")).press("Back")
+      ;(await gui.next("Tier")).press("Back")
+      ;(await gui.next("Adaptive (observe)")).press("Cancel")
+      await gui.finished()
     })
 
     it("backs out of a resource menu without changing the order", async () => {
@@ -449,13 +504,26 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(table.kind).toBe("custom")
       expect(table.text()).toContain("fake/fake-model")
       expect(table.text()).toContain("fake/fake-model-2")
-      table.press("Close")
+      table.press("Back")
       menu = await gui.next("Adaptive (observe)")
       menu.choose("Status")
       table = await gui.next("Status")
       table.escape()
-      ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
+    })
+  })
+
+  describe("flow dialog render", () => {
+    it("renders nothing without an active flow screen", () => {
+      const { flowDialog } = installOn(main)
+      const render = flowDialog["render"] as (
+        view: unknown,
+        props: { readonly data?: unknown },
+      ) => unknown
+      const view = {
+        Memo: (_key: string, _version: unknown, build: () => unknown) => build() ?? null,
+      }
+      expect(render(view, { data: undefined })).toBeNull()
     })
   })
 
@@ -683,32 +751,81 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
   })
 
   describe("settings page", () => {
+    it("lays out status, mode and receipts in Desktop settings rows", async () => {
+      const { page } = installOn(main)
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        const nodes = mounted.nodes()
+        const root = nodes[0]
+        expect(root?.kind).toBe("col")
+        expect(root?.props).toMatchObject({ key: "adaptive-page", w: "full", gap: 16 })
+        const lists = nodes.filter((node) => node.kind === "settingsList")
+        expect(lists.map((list) => list.props["title"])).toEqual(["Status", "Recent receipts"])
+        const receipts = nodes.filter(
+          (node) =>
+            node.kind === "settingsRow" &&
+            typeof node.props["key"] === "string" &&
+            node.props["key"].startsWith("adaptive-receipt-"),
+        )
+        expect(receipts.length).toBeGreaterThan(0)
+        expect(receipts.length).toBeLessThanOrEqual(5)
+        const mode = nodes.find(
+          (node) => node.kind === "settingsRow" && node.props["key"] === "adaptive-row-mode",
+        )
+        expect(mode?.props).toMatchObject({
+          id: "adaptive-mode",
+          title: "Mode",
+          description: "Global operating mode",
+        })
+        expect(mounted.select()?.props).toMatchObject({
+          key: "adaptive-mode-select",
+          value: "observe",
+        })
+        expect(nodes.some((node) => node.props["key"] === "adaptive-saved")).toBe(false)
+      } finally {
+        mounted.dispose()
+      }
+    })
+
     it("shows status, changes the mode through the server and lists receipts", async () => {
       const { page } = installOn(main)
-      const { container, dispose } = mountPage(page)
+      const mounted = mountPage(page)
       try {
-        const select = await vi.waitFor(() => {
-          const element = modeSelect(container)
-          expect(element.disabled).toBe(false)
-          return element
-        })
-        expect(container.querySelectorAll(".adaptive-receipt-line").length).toBeGreaterThan(0)
-        expect(select.value).toBe("observe")
-        select.value = "active"
-        select.dispatchEvent(new Event("change", { bubbles: true }))
         await vi.waitFor(() => {
-          expect(container.querySelector(".adaptive-saved")?.textContent).toBe("Saved")
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        expect(mounted.select()).toBeDefined()
+        expect(mounted.receiptLines().length).toBeGreaterThan(0)
+        mounted.setMode("active")
+        await vi.waitFor(() => {
+          expect(mounted.text()).toContain("Saved")
         })
         expect(await rpc(main).settings.get()).toMatchObject({ mode: "active" })
         // A change made elsewhere reaches the open page through the event stream.
         await rpc(main).settings.set({ mode: "off" })
         await vi.waitFor(() => {
-          expect(
-            container.querySelector<HTMLSelectElement>("select.adaptive-mode-select")?.value,
-          ).toBe("off")
+          expect(mounted.modeValue()).toBe("off")
         })
       } finally {
-        dispose()
+        mounted.dispose()
+      }
+    })
+  })
+
+  describe("settings page on an empty host", () => {
+    it("shows the empty receipt preview", async () => {
+      const { page } = installOn(fresh)
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        expect(mounted.text()).toContain("No decisions recorded yet.")
+      } finally {
+        mounted.dispose()
       }
     })
   })
@@ -716,14 +833,120 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
   describe("settings page in a session", () => {
     it("reads the server through the session's location", async () => {
       const { page } = installOn(main, { session: { id: sessionID } })
-      const { container, dispose } = mountPage(page)
+      const mounted = mountPage(page)
       try {
         await vi.waitFor(() => {
-          expect(modeSelect(container).disabled).toBe(false)
+          expect(mounted.modeValue()).toBe("observe")
         })
-        expect(container.querySelectorAll(".adaptive-receipt-line").length).toBeGreaterThan(0)
+        expect(mounted.receiptLines().length).toBeGreaterThan(0)
       } finally {
-        dispose()
+        mounted.dispose()
+      }
+    })
+  })
+
+  describe("settings page polling and ownership", () => {
+    it("refreshes and switches command context when the routed session changes", async () => {
+      let statusReads = 0
+      let receiptReads = 0
+      const client = interceptRpc(main.client, (method, call) => {
+        if (method === "status.get") statusReads += 1
+        if (method === "receipts.list") receiptReads += 1
+        return call()
+      })
+      const { gui, command, page } = installOn(main, { client })
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        const beforeStatus = statusReads
+        const beforeReceipts = receiptReads
+        gui.show({ id: sessionID })
+        await vi.waitFor(() => {
+          expect(statusReads).toBeGreaterThan(beforeStatus)
+          expect(receiptReads).toBeGreaterThan(beforeReceipts)
+        })
+        gui.open(command)
+        ;(await gui.next("Adaptive (observe)")).choose("Mode")
+        ;(await gui.next("Operating mode")).choose("This session…")
+        const sessionMode = await gui.next("This session's mode")
+        expect(titles(sessionMode)).toContain("Follow global (observe)")
+        sessionMode.dismiss()
+        ;(await gui.next("Adaptive (observe)")).dismiss()
+        await gui.finished()
+      } finally {
+        mounted.dispose()
+      }
+    })
+
+    it("works from a session without a workspace directory", async () => {
+      const { gui, command, page } = installOn(main, {
+        session: { id: sessionID, located: false },
+      })
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        gui.open(command)
+        ;(await gui.next("Adaptive (observe)")).choose("Tier")
+        ;(await gui.next("This session's tier")).dismiss()
+        ;(await gui.next("Adaptive (observe)")).dismiss()
+        await gui.finished()
+      } finally {
+        mounted.dispose()
+      }
+    })
+
+    it("polls the server on the waiting interval and stops after dispose", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+      try {
+        let statusReads = 0
+        const client = interceptRpc(main.client, (method, call) => {
+          if (method === "status.get") statusReads += 1
+          return call()
+        })
+        const { gui } = installOn(main, { client })
+        const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 150))
+        await settle()
+        expect(statusReads).toBeGreaterThanOrEqual(2)
+        const before = statusReads
+        await vi.advanceTimersByTimeAsync(WAITING_POLL_MS)
+        await settle()
+        expect(statusReads).toBeGreaterThanOrEqual(before + 1)
+        gui.dispose()
+        const stopped = statusReads
+        await vi.advanceTimersByTimeAsync(WAITING_POLL_MS)
+        await settle()
+        expect(statusReads).toBe(stopped)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("ignores a routed session owned by another server", async () => {
+      const calls: string[] = []
+      const client = interceptRpc(main.client, (method, call) => {
+        calls.push(method)
+        return call()
+      })
+      const { gui, command, page } = installOn(main, {
+        client,
+        session: { id: sessionID, builtin: false },
+      })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+      expect(calls).not.toContain("session-mode.get")
+      expect(calls).not.toContain("tier-request.get")
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+      } finally {
+        mounted.dispose()
       }
     })
   })
@@ -933,6 +1156,52 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       await gui.finished()
     })
 
+    it("falls back to the window catalog when the catalog read is malformed", async () => {
+      const { gui, command } = installOn(main, { catalogPayload: { data: null } })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Tier: standard")).choose("Add model…")
+      const picker = await gui.next("Add model")
+      expect(titles(picker)).toContain("fake/fake-model")
+      picker.dismiss()
+      ;(await gui.next("Tier: standard")).dismiss()
+      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+    })
+
+    it("skips malformed catalog entries and keeps valid models with variants", async () => {
+      const catalogPayload = {
+        data: [
+          null,
+          { providerID: "incomplete" },
+          {
+            providerID: "fake",
+            modelID: "fake-model",
+            name: "Fake Model",
+            variants: [null, { id: 5 }, { id: "low" }],
+          },
+          { providerID: "fake", modelID: "fake-model-2", name: "Fake Two" },
+        ],
+      }
+      const { gui, command } = installOn(main, { catalogPayload })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Tier: standard")).choose("Add model…")
+      const picker = await gui.next("Add model")
+      expect(titles(picker)).toEqual(["fake/fake-model", "fake/fake-model-2"])
+      picker.choose("fake/fake-model")
+      const variant = await gui.next("Variant: fake/fake-model")
+      expect(titles(variant)).toEqual(["(model default)", "@low"])
+      variant.dismiss()
+      ;(await gui.next("Tier: standard")).dismiss()
+      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+    })
+
     it("toasts when the flow itself breaks", async () => {
       let armed = false
       const client = new Proxy(main.client, {
@@ -1009,7 +1278,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(text).toMatch(/resets \d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
       expect(text).toContain("probing")
       expect(text).toContain("(pinned)")
-      table.press("Close")
+      table.press("Back")
       menu = await gui.next("Adaptive (observe)")
       menu.choose("Models")
       ;(await gui.next("Tier")).choose("quick (3)")
@@ -1024,74 +1293,134 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
 
-      const { container, dispose } = mountPage(page)
+      const mounted = mountPage(page)
       try {
         await vi.waitFor(() => {
-          expect(container.textContent).toContain("fake/fake-model [rate_limited, windowed]")
+          expect(mounted.text()).toContain("fake/fake-model [rate_limited, windowed]")
         })
-        const rows = [...container.querySelectorAll(".adaptive-row")].map((row) => row.textContent)
-        expect(rows).toContain("Pinfake/fake-model")
+        const rows = mounted.rows().map((row) => {
+          const title = typeof row.props["title"] === "string" ? row.props["title"] : ""
+          const description =
+            typeof row.props["description"] === "string" ? row.props["description"] : ""
+          return `${title} ${description}`
+        })
+        expect(rows).toContain("Pin fake/fake-model")
         expect(rows.join("\n")).toContain("opencode/big-pickle [half-open]")
       } finally {
-        dispose()
+        mounted.dispose()
       }
     })
   })
 
   describe("settings page under failure", () => {
-    it("shows the disconnected row when the server stops answering", async () => {
+    it("shows the disconnected row when the server stops answering and recovers on reconnect", async () => {
       let gone = false
       const client = interceptRpc(main.client, (method, call) =>
         gone && (method === "status.get" || method === "receipts.list")
           ? fail(new Error("gone"))
           : call(),
       )
-      const { page } = installOn(main, { client })
-      const { container, dispose } = mountPage(page)
+      const { gui, page } = installOn(main, { client })
+      const mounted = mountPage(page)
       try {
         await vi.waitFor(() => {
-          expect(container.querySelectorAll(".adaptive-receipt-line").length).toBeGreaterThan(0)
+          expect(mounted.receiptLines().length).toBeGreaterThan(0)
         })
         gone = true
         await rpc(main).settings.set({ mode: "active" })
         await vi.waitFor(() => {
-          expect(container.querySelector(".adaptive-row-value")?.textContent).toBe("disconnected")
-          expect(container.querySelectorAll(".adaptive-receipt-line")).toHaveLength(0)
+          expect(mounted.text()).toContain("disconnected")
+          expect(mounted.receiptLines()).toHaveLength(0)
         })
+        gone = false
+        gui.reconnect()
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("active")
+          expect(mounted.receiptLines().length).toBeGreaterThan(0)
+          expect(mounted.text()).not.toContain("disconnected")
+        })
+        expect(mounted.rows().some((row) => row.control?.kind === "badge")).toBe(false)
       } finally {
-        dispose()
+        mounted.dispose()
       }
     })
 
-    it("does not claim a save that failed and ignores a value it cannot parse", async () => {
+    it("does not claim a save that failed and saves once the server accepts it", async () => {
+      let refuse = true
       let statusReads = 0
       const client = interceptRpc(main.client, (method, call) => {
-        if (method === "settings.set") return fail({ message: "refused" })
+        if (method === "settings.set" && refuse) return fail({ message: "refused" })
         if (method === "status.get") statusReads += 1
         return call()
       })
       const { page } = installOn(main, { client })
-      const { container, dispose } = mountPage(page)
+      const mounted = mountPage(page)
       try {
-        const select = await vi.waitFor(() => {
-          const element = modeSelect(container)
-          expect(element.disabled).toBe(false)
-          return element
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
         })
         // The page and the waiting pill both read status; count from here on.
         const before = statusReads
-        select.value = "bogus"
-        select.dispatchEvent(new Event("change", { bubbles: true }))
+        mounted.setMode("bogus")
         expect(statusReads).toBe(before)
-        select.value = "active"
-        select.dispatchEvent(new Event("change", { bubbles: true }))
+        mounted.setMode("active")
         await vi.waitFor(() => {
           expect(statusReads).toBe(before + 1)
         })
-        expect(container.querySelector(".adaptive-saved")).toBeNull()
-        expect(select.value).toBe("observe")
+        expect(mounted.text()).not.toContain("Saved")
+        expect(mounted.modeValue()).toBe("observe")
+        refuse = false
+        mounted.setMode("active")
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("active")
+          expect(mounted.text()).toContain("Saved")
+        })
+        expect(await rpc(main).settings.get()).toMatchObject({ mode: "active" })
       } finally {
-        dispose()
+        mounted.dispose()
+      }
+    })
+  })
+
+  describe("settings page writes after dispose", () => {
+    it("ignores a mode save that completes after dispose", async () => {
+      let release: ((value: unknown) => void) | undefined
+      const client = interceptRpc(main.client, (method, call) =>
+        method === "settings.set"
+          ? new Promise((resolve) => {
+              release = resolve
+            })
+          : call(),
+      )
+      const { gui, page } = installOn(main, { client })
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        mounted.setMode("active")
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        if (release === undefined) throw new Error("settings.set was not called")
+        gui.dispose()
+        release(INVALID)
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        expect(await rpc(main).settings.get()).toMatchObject({ mode: "observe" })
+      } finally {
+        mounted.dispose()
+      }
+    })
+
+    it("ignores a missing select value", async () => {
+      const { page } = installOn(main)
+      const mounted = mountPage(page)
+      try {
+        await vi.waitFor(() => {
+          expect(mounted.modeValue()).toBe("observe")
+        })
+        mounted.setMode(undefined)
+        expect(mounted.modeValue()).toBe("observe")
+      } finally {
+        mounted.dispose()
       }
     })
   })
@@ -1159,7 +1488,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
           { timeout: 60_000, interval: 250 },
         )
 
-        const { pill } = installOn(host, { session: { id: session.id } })
+        const { gui, pill } = installOn(host, { session: { id: session.id } })
         expect(pill.id).toBe("waiting")
         expect(pill.show({ session: { id: "elsewhere" } })).toBeUndefined()
         // Three calendar days out: the weekday names the day it resumes.
@@ -1169,6 +1498,14 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
           return view
         })
         expect(shown).toMatchObject({ tone: "warning", icon: "status" })
+        const footer = gui.mountFooter({ sessionId: session.id })
+        await vi.waitFor(
+          () => {
+            expect(footer.text()).toMatch(/^Adaptive · waiting/)
+            expect(footer.tree()?.props["tone"]).toBe("warning")
+          },
+          { timeout: 15_000, interval: 100 },
+        )
         expect(shown?.title).toContain("continues this session automatically")
 
         // The GUI's clock, not the server's, decides how the label reads.
@@ -1227,6 +1564,183 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
     })
   })
 
+  describe("flow actions and footer", () => {
+    it("keeps one flow modal mounted across menu navigation and opens fresh after it closes", async () => {
+      const { gui, command } = installOn(main)
+      const before = gui.dialogOpens.filter((id) => id === "flow").length
+      gui.open(command)
+      let menu = await gui.next("Adaptive (observe)")
+      menu.choose("Mode")
+      ;(await gui.next("Operating mode")).press("Back")
+      menu = await gui.next("Adaptive (observe)")
+      menu.choose("Models")
+      ;(await gui.next("Tier")).press("Back")
+      menu = await gui.next("Adaptive (observe)")
+      expect(gui.dialogOpens.filter((id) => id === "flow")).toHaveLength(before + 1)
+      menu.press("Cancel")
+      await gui.finished()
+      expect(gui.dialogOpens.filter((id) => id === "flow")).toHaveLength(before + 1)
+
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).press("Cancel")
+      await gui.finished()
+      expect(gui.dialogOpens.filter((id) => id === "flow")).toHaveLength(before + 2)
+    })
+
+    it("reopens the flow with working menus after closing it", async () => {
+      const { gui, command } = installOn(main)
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Mode")
+      ;(await gui.next("Operating mode")).press("Back")
+      ;(await gui.next("Adaptive (observe)")).press("Cancel")
+      await gui.finished()
+
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Tier")).press("Back")
+      ;(await gui.next("Adaptive (observe)")).press("Cancel")
+      await gui.finished()
+    })
+
+    it("offers Back one step, Cancel/Escape close the whole flow, and alert Close returns", async () => {
+      const { gui, command } = installOn(main)
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Mode")
+      ;(await gui.next("Operating mode")).press("Back")
+      ;(await gui.next("Adaptive (observe)")).choose("Mode")
+      ;(await gui.next("Operating mode")).press("Cancel")
+      await gui.finished()
+
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).escape()
+      await gui.finished()
+
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Receipts")
+      const list = await gui.next(/^Receipts /)
+      const newest = list.options[0]?.title ?? ""
+      expect(newest).toMatch(/^#\d+ /)
+      list.choose(newest)
+      const detail = await gui.next(/^Receipt #\d+$/)
+      expect(detail.kind).toBe("alert")
+      detail.press("Close")
+      ;(await gui.next(/^Receipts /)).press("Back")
+      ;(await gui.next("Adaptive (observe)")).press("Cancel")
+      await gui.finished()
+    })
+
+    it("shows the TUI-style mode, override and setup footer in the composer toolbar", async () => {
+      await rpc(main).settings.set({
+        mode: "observe",
+        tiers: { ...EMPTY_TIERS, standard: [FAKE] },
+        pin: null,
+        inviteDismissed: true,
+      })
+      const { gui } = installOn(main, { session: { id: sessionID } })
+      const footer = gui.mountFooter({ sessionId: sessionID })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · observe")
+      })
+      expect(footer.tree()?.kind).toBe("pill")
+      expect(footer.tree()?.props).toMatchObject({
+        key: "adaptive-footer-chip",
+        text: "Adaptive · observe",
+      })
+      expect(footer.tree()?.props).not.toHaveProperty("tone")
+
+      await rpc(main).settings.set({ mode: "active" })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · active")
+        expect(footer.tree()?.props["tone"]).toBe("success")
+      })
+      footer.press()
+      ;(await gui.next("Adaptive (active)")).press("Cancel")
+      await gui.finished()
+
+      await located(main).setMode(sessionID, "off")
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · off")
+        expect(footer.tree()?.props["tone"]).toBe("danger")
+      })
+      await located(main).setMode(sessionID, null)
+
+      await rpc(main).settings.set({ mode: "observe", tiers: EMPTY_TIERS, pin: null })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · run /adaptive to set up")
+        expect(footer.tree()?.props["tone"]).toBe("warning")
+      })
+      const homeFooter = gui.mountFooter()
+      expect(homeFooter.tree()?.props).toMatchObject({
+        text: "Adaptive · run /adaptive to set up",
+        tone: "warning",
+      })
+    })
+
+    it("follows the global mode for an unknown override reply", async () => {
+      await rpc(main).settings.set({
+        mode: "active",
+        tiers: { ...EMPTY_TIERS, standard: [FAKE] },
+        pin: null,
+        inviteDismissed: true,
+      })
+      const bogus = interceptRpc(main.client, (method, call) =>
+        method === "session-mode.get" ? Promise.resolve({ mode: "bogus" }) : call(),
+      )
+      const { gui } = installOn(main, { client: bogus, session: { id: sessionID } })
+      const footer = gui.mountFooter({ sessionId: sessionID })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · active")
+      })
+      expect(footer.tree()?.props["tone"]).toBe("success")
+    })
+
+    it("keeps the global footer on override read failures and ignores late replies after dispose", async () => {
+      await rpc(main).settings.set({
+        mode: "active",
+        tiers: { ...EMPTY_TIERS, standard: [FAKE] },
+        pin: null,
+        inviteDismissed: true,
+      })
+      let failedCalls = 0
+      const failing = interceptRpc(main.client, (method, call) => {
+        if (method === "session-mode.get") {
+          failedCalls += 1
+          return Promise.reject(new Error("offline"))
+        }
+        return call()
+      })
+      const offline = installOn(main, { client: failing, session: { id: sessionID } })
+      const footer = offline.gui.mountFooter({ sessionId: sessionID })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · active")
+        expect(failedCalls).toBeGreaterThan(0)
+      })
+      footer.text()
+      await vi.waitFor(() => {
+        expect(failedCalls).toBeGreaterThan(1)
+      })
+
+      let release: ((value: unknown) => void) | undefined
+      const pending = interceptRpc(main.client, (method, call) =>
+        method === "session-mode.get"
+          ? new Promise((resolve) => {
+              release = resolve
+            })
+          : call(),
+      )
+      const late = installOn(main, { client: pending, session: { id: sessionID } })
+      const lateFooter = late.gui.mountFooter({ sessionId: sessionID })
+      lateFooter.text()
+      await vi.waitFor(() => {
+        expect(release).toBeDefined()
+      })
+      late.gui.dispose()
+      release?.({ mode: "off" })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(late.gui.toasts).toEqual([])
+    })
+  })
+
   describe("failures", () => {
     it("toasts and ends when the settings cannot be read", async () => {
       const client = interceptRpc(main.client, (method, call) =>
@@ -1238,6 +1752,53 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(gui.toasts).toHaveLength(1)
       expect(gui.toasts[0]).toMatchObject({ variant: "error" })
       expect(gui.toasts[0]?.title).toContain("boom")
+    })
+  })
+
+  describe("wire failures", () => {
+    it("toasts and ends when a dialog cannot open", async () => {
+      const { gui, command } = installOn(main, { selectFails: true })
+      gui.open(command)
+      await gui.finished()
+      expect(gui.toasts).toEqual([{ title: "dialog broke", variant: "error" }])
+    })
+
+    it.each([
+      [
+        "a malformed success envelope",
+        { malformedRpc: "settings.get" },
+        "Adaptive returned an unexpected reply",
+      ],
+      [
+        "a success envelope with a null body",
+        { malformedRpc: "settings.get", malformedRpcJson: null },
+        "Adaptive returned an unexpected reply",
+      ],
+      [
+        "a success envelope with a text body",
+        { malformedRpc: "settings.get", malformedRpcJson: "text" },
+        "Adaptive returned an unexpected reply",
+      ],
+      [
+        "a failure with an error message",
+        { rpcFailure: { method: "settings.get", error: "status down" } },
+        "status down",
+      ],
+      [
+        "a failure with only response text",
+        { rpcFailure: { method: "settings.get", error: "", text: "raw text" } },
+        "raw text",
+      ],
+      [
+        "a bare failure status",
+        { rpcFailure: { method: "settings.get", status: 503 } },
+        "Adaptive RPC failed (503)",
+      ],
+    ])("toasts %s", async (_label, options, message) => {
+      const { gui, command } = installOn(main, options)
+      gui.open(command)
+      await gui.finished()
+      expect(gui.toasts).toEqual([{ title: message, variant: "error" }])
     })
   })
 
@@ -1313,7 +1874,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         const report = await gui.next("Adaptive doctor")
         expect(report.kind).toBe("custom")
         expect(report.text()).toContain("No parked work")
-        report.escape()
+        report.press("Back")
         ;(await gui.next("Adaptive (active)")).dismiss()
         await gui.finished()
         expect(gui.toasts).toEqual([
@@ -1324,5 +1885,27 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         await host.close()
       }
     })
+  })
+})
+
+describe("Desktop plugin window registration", () => {
+  it("fails open when a window cannot be registered", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const plugin = loadSourcePlugin()
+      const setup = plugin.setup
+      if (setup === undefined) throw new Error("no source setup")
+      const context = {
+        CreateSignal: () => {
+          throw new Error("registration broke")
+        },
+        Disposing: { Connect: () => ({ Disconnect: () => undefined }) },
+        GetService: () => undefined,
+      }
+      expect(() => setup(context as never)).not.toThrow()
+      expect(spy).toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

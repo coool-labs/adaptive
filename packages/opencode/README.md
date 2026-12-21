@@ -30,11 +30,30 @@ It is set up entirely from the `/adaptive` menu in OpenCode. There are no config
 
 ## Install
 
+Needs OpenCode 2.2.1 or newer. The native Desktop settings page, composer pill and footer chip need the OpenCode Desktop app 2.6.4 or newer; the TUI and web work on earlier 2.x hosts.
+
+### OpenCode CLI and TUI
+
 ```sh
 opencode plugin add @coool/opencode-adaptive
 ```
 
-Needs OpenCode 2.2.1 or newer.
+Restart OpenCode (or reload the running session) so the server loads the plugin, then follow [Set up](#set-up) with `/adaptive`. To upgrade later, run `opencode plugin update` and restart OpenCode.
+
+### OpenCode Desktop
+
+1. Install the plugin from a terminal:
+
+   ```sh
+   opencode plugin add @coool/opencode-adaptive
+   ```
+
+2. Restart the OpenCode Desktop app so it reloads the plugin's `./gui-experimental` manifest.
+3. Open **Settings → Plugins**, find **OpenCode Adaptive**, and choose **Enable**. OpenCode asks you to trust third-party plugins; Adaptive requests the `server-rpc` capability so its settings page, `/adaptive` flow, waiting pill and footer chip can read and update server state. The browser web UI (verified on OpenCode 2.6.6) shows the same enable prompt and then mounts the **OpenCode Adaptive** settings page too.
+4. Open **Settings → OpenCode Adaptive** for status, mode and recent receipts, or run `/adaptive` from the composer's command palette or slash menu. The composer toolbar shows the same status chip as the TUI footer (`Adaptive · observe`, `active`, `off`, waiting, or a set-up hint); click it to open `/adaptive`. A session parked until quota returns also shows a **Waiting · resumes …** pill above the composer.
+5. Follow [Set up](#set-up) to add models and switch to `active`.
+
+If a plugin update does not appear in Desktop, update it from a terminal with `opencode plugin update`, then restart the app. If it still shows the old behavior, remove and re-add it (`opencode plugin remove @coool/opencode-adaptive`, then the `add` command above) and restart Desktop.
 
 ## Set up
 
@@ -95,7 +114,7 @@ No language model or keyword matching is involved. A model is skipped if it is u
 - **Rate limit, quota, timeout, outage:** if the error is clear-cut and another model in the same tier is ready, the task switches to it and carries on from the current session. Your prompt is not resent and finished tool calls are not repeated. If the error is unclear or no other model is ready, OpenCode's normal retry continues.
 - **A model fails repeatedly:** it is paused for a cooldown, then tried once. If that works, it is back.
 - **Every model in the tier is blocked as a task starts:** OpenCode's own model runs it, and the decision is recorded as a receipt with the reason. A task that fails to recover is saved and resumes when a model returns.
-- **Every model in the tier runs out of quota mid-task:** the task waits, and continues on whichever model resets first. The footer chip (and the GUI composer pill) says when. Sending your own prompt or picking a model yourself ends the wait.
+- **Every model in the tier runs out of quota mid-task:** the task waits, and continues on whichever model resets first. The footer chip (and the Desktop composer pill) says when. Sending your own prompt or picking a model yourself ends the wait.
 - **You cancel:** nothing is retried or switched.
 - **Auth error or unknown model:** the model is marked unavailable and skipped.
 
@@ -106,8 +125,7 @@ An outage never moves work to a stronger tier. Work only moves up on real eviden
 - No borrowing between tiers. If a tier is exhausted, the task runs on OpenCode's own model rather than another tier's models. To let a model serve two tiers, add it to both.
 - A task that moved up a tier stays there. The next task is routed again from scratch.
 - Usage figures come from response headers and are best effort. Providers that use WebSockets don't expose them.
-- The browser/desktop settings page is experimental. No released OpenCode loads it yet, so use `/adaptive`.
-- In the web UI (including on mobile) type `/web-adaptive` for the mode and model status, or `/web-adaptive on`, `off`, `observe`, `active` to switch the mode. It is a server command, which the web app lists in the composer's slash menu.
+- OpenCode Desktop 2.6.4+ loads the native **OpenCode Adaptive** settings page, the composer waiting pill, the TUI-style footer chip in the composer toolbar and the `/adaptive` palette/slash flow from the plugin's `./gui-experimental` manifest. Desktop asks you to enable the plugin (it requests the `server-rpc` capability) the first time it discovers it; approve it in Settings → Plugins. On OpenCode 2.6.6 the browser web UI mounts the same settings page after you enable the plugin; in any web UI (including on mobile) you can also type `/web-adaptive` in the composer for the mode and model status, or `/web-adaptive on`, `off`, `observe`, `active` to switch the mode. It is a server command, which the web app lists in its composer's slash menu.
 
 ## Troubleshooting
 

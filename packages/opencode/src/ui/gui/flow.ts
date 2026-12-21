@@ -1,0 +1,135 @@
+/**
+ * Desktop adapter for the shared `/adaptive` dialog flow (ADP-034): host
+ * dialogs, toasts and the model catalog mapped onto the same controller the
+ * TUI runs. No routing logic lives here.
+ */
+import { runAdaptive } from "@coool/adaptive-core/flow/controller"
+import type { AdaptiveView } from "@coool/adaptive-core/flow/controller"
+import { errorText } from "@coool/adaptive-core/flow/options"
+import type { ModelSummary } from "@coool/adaptive-core/flow/tiers"
+import { OPENCODE_COPY } from "../copy.js"
+import { createAdaptiveActions, createAdaptiveApi } from "./api.js"
+import { isFlowCancelled, type FlowDialog } from "./flow-dialog.js"
+import type { HostServices, SessionLike } from "./host.js"
+import { createRpcClient } from "./rpc.js"
+
+/** The session the flow steers: only a session owned by this window's server. */
+export function ownSession(host: HostServices): SessionLike | undefined {
+  const session = host.sessions.Routed()
+  if (session === null || session === undefined) return undefined
+  const current = host.servers.Current()
+  if (
+    current !== null &&
+    current !== undefined &&
+    current !== "" &&
+    session.serverId !== undefined &&
+    session.serverId !== current
+  ) {
+    return undefined
+  }
+  return session
+}
+
+/** RPC location: the routed session's workspace for project-local installs. */
+export function rpcDirectory(host: HostServices): string | undefined {
+  return ownSession(host)?.directory
+}
+
+export function modelSummaries(host: Pick<HostServices, "models">): ModelSummary[] {
+  return host.models.List().map((entry) => ({
+    providerID: entry.providerId,
+    modelID: entry.modelId,
+    name: entry.name,
+    variants: [],
+  }))
+}
+
+function parseModelCatalog(json: unknown): ModelSummary[] | undefined {
+  if (typeof json !== "object" || json === null || !("data" in json) || !Array.isArray(json.data)) {
+    return undefined
+  }
+  const summaries: ModelSummary[] = []
+  for (const item of json.data) {
+    if (typeof item !== "object" || item === null) continue
+    const record = item as Record<string, unknown>
+    const providerID = record["providerID"]
+    const modelID = record["modelID"]
+    const name = record["name"]
+    if (typeof providerID !== "string" || typeof modelID !== "string" || typeof name !== "string") {
+      continue
+    }
+    const variants: string[] = []
+    const rawVariants = record["variants"]
+    if (Array.isArray(rawVariants)) {
+      for (const variant of rawVariants) {
+        if (
+          typeof variant === "object" &&
+          variant !== null &&
+          typeof (variant as Record<string, unknown>)["id"] === "string"
+        ) {
+          variants.push((variant as { readonly id: string }).id)
+        }
+      }
+    }
+    summaries.push({ providerID, modelID, name, variants })
+  }
+  return summaries
+}
+
+/**
+ * Reads the server's model catalog with variants (the Desktop `Models.List`
+ * summary omits them), falling back to the window catalog when the read fails.
+ */
+export async function fetchModelSummaries(host: HostServices): Promise<ModelSummary[]> {
+  const directory = rpcDirectory(host)
+  const query =
+    directory === undefined ? "" : `?location%5Bdirectory%5D=${host.server.EncodeUri(directory)}`
+  try {
+    const response = await host.server.RequestAsync("GET", `/api/model${query}`)
+    if (response.ok) {
+      const parsed = parseModelCatalog(response.json)
+      if (parsed !== undefined) return parsed
+    }
+  } catch {
+    // Fall back to the host catalog below.
+  }
+  return modelSummaries(host)
+}
+
+export function guiView(host: HostServices, flow: FlowDialog): AdaptiveView {
+  return {
+    select: (spec) => flow.select(spec),
+    selectPaged: (spec) => flow.selectPaged(spec),
+    confirm: (spec) => flow.confirm(spec),
+    alert: (spec) => flow.alert(spec),
+    table: (spec) => flow.table({ title: spec.title, lines: spec.lines }),
+    toast: (message, variant) => {
+      host.toast.Show({ title: message, variant })
+    },
+  }
+}
+
+/** Runs the `/adaptive` flow; every failure becomes an error toast, never a throw. */
+export async function openAdaptive(host: HostServices, flow: FlowDialog): Promise<void> {
+  flow.reset()
+  const view = guiView(host, flow)
+  const rpc = createRpcClient(host.server)
+  const directory = (): string | undefined => rpcDirectory(host)
+  const session = ownSession(host)
+  const models = await fetchModelSummaries(host)
+  try {
+    await runAdaptive({
+      copy: OPENCODE_COPY,
+      api: createAdaptiveApi(rpc, directory),
+      view,
+      clock: () => host.system.Now(),
+      actions: createAdaptiveActions(rpc, directory),
+      models: () => models,
+      ...(session === undefined ? {} : { sessionID: session.id }),
+    })
+  } catch (error: unknown) {
+    if (!isFlowCancelled(error)) host.toast.Show({ title: errorText(error), variant: "error" })
+  } finally {
+    flow.finish()
+  }
+}

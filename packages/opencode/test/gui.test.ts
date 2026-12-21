@@ -1,25 +1,44 @@
-// @vitest-environment jsdom
-// covers: ["ADP-024", "ADP-034"]
-import { describe, expect, it, vi } from "vitest"
-import { createComponent } from "solid-js"
-import { render } from "solid-js/web"
+// @vitest-environment node
+// covers: ["ADP-024", "ADP-031", "ADP-034", "ADP-036"]
+import { afterEach, describe, expect, it, vi } from "vitest"
 
-import guiPlugin, { AdaptiveStatusPage } from "../src/gui.js"
+import {
+  defineAdaptivePlugin,
+  renderFooterChip,
+  renderSettingsPage,
+} from "../src/ui/gui/desktop.js"
+import { GUI_PAGE_ID, SETTINGS_TARGET_ID } from "../src/ui/gui/constants.js"
+import { pluginManifest } from "../scripts/gui-manifest.js"
+import type {
+  PluginLibraryLike,
+  ScriptSignalLike,
+  UiNode,
+  ViewLike,
+  WindowContextLike,
+} from "../src/ui/gui/host.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
-import type { StatusSnapshot } from "../src/rpc.js"
+import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
-import type { GuiApi } from "../src/ui/gui/api.js"
-import { WAITING_POLL_MS } from "@coool/adaptive-core/flow/waiting"
+import {
+  fakeContext,
+  fakeHost,
+  fakeUi,
+  fail,
+  ok,
+  voidOk,
+  walk,
+  type FakeHost,
+  type UiNodeRecord,
+} from "./ui/gui/fakes.js"
+import type { DesktopResponse } from "../src/ui/gui/rpc.js"
 
-function tierMap(overrides: Partial<StatusSnapshot["tiers"]> = {}): StatusSnapshot["tiers"] {
-  return { quick: [], standard: [], advanced: [], ...overrides }
-}
+const FAKE = { providerID: "prov", id: "a" }
 
 function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return {
     mode: "observe",
     pin: null,
-    tiers: tierMap(),
+    tiers: { quick: [], standard: [], advanced: [] },
     parked: 0,
     waiting: [],
     receipts: 0,
@@ -34,273 +53,316 @@ function receipt(id: number): Receipt {
     sessionID: "s1",
     decision: {
       kind: "apply",
-      model: { providerID: "prov", id: "a" },
+      model: FAKE,
       reason: "preferred",
       evidence: { skipped: [] },
     },
   }
 }
 
-interface FakeApiOptions {
-  status?: StatusSnapshot
-  unreachable?: boolean
-  receipts?: Receipt[] | undefined
-  updateOk?: boolean
-}
-
-function fakeApi(options: FakeApiOptions = {}): {
-  api: GuiApi
-  updates: unknown[]
-  listeners: (() => void)[]
-  unsubscribed: () => boolean
-} {
-  const updates: unknown[] = []
-  const listeners: (() => void)[] = []
-  let removed = false
-  const api: GuiApi = {
-    status: () =>
-      Promise.resolve(options.unreachable === true ? undefined : (options.status ?? snapshot())),
-    waiting: () => Promise.resolve({}),
-    receipts: () => Promise.resolve("receipts" in options ? options.receipts : []),
-    update: (patch) => {
-      updates.push(patch)
-      return Promise.resolve(options.updateOk ?? true)
-    },
-    watchSettings: (onChange) => {
-      listeners.push(onChange)
-      return () => {
-        removed = true
-      }
-    },
+function fakeView(): ViewLike {
+  return {
+    Memo: (_key, _version, build) => build() ?? null,
   }
-  return { api, updates, listeners, unsubscribed: () => removed }
 }
 
-function requiredSelect(container: HTMLElement): HTMLSelectElement {
-  const select = container.querySelector("select")
-  if (select === null) throw new Error("mode select was not rendered")
-  return select
+function findNode(
+  root: UiNodeRecord,
+  predicate: (node: UiNodeRecord) => boolean,
+): UiNodeRecord | undefined {
+  return walk(root).find(predicate)
 }
 
-async function mountPage(api: GuiApi): Promise<{ container: HTMLElement; dispose: () => void }> {
-  const container = document.createElement("div")
-  document.body.appendChild(container)
-  const dispose = render(() => createComponent(AdaptiveStatusPage, { api }), container)
-  await Promise.resolve()
-  await Promise.resolve()
-  await Promise.resolve()
-  return { container, dispose }
+const flush = async (): Promise<void> => {
+  for (let turn = 0; turn < 30; turn += 1) await Promise.resolve()
 }
 
-describe("AdaptiveStatusPage", () => {
-  it("renders the status rows for a live snapshot", async () => {
-    const { api } = fakeApi({
-      status: snapshot({
-        mode: "active",
-        pin: { providerID: "prov", id: "p" },
-        tiers: tierMap({
-          standard: [
-            {
-              ref: { providerID: "prov", id: "a" },
-              health: "healthy",
-              breaker: "closed",
-              windowed: false,
-              windowUntil: null,
-              usedPercent: null,
-              resetAt: null,
-            },
-          ],
-        }),
-        parked: 3,
-        waiting: [],
-        receipts: 9,
-      }),
-    })
-    const { container, dispose } = await mountPage(api)
-    const text = container.textContent
-    expect(text).toContain("active")
-    expect(text).toContain("prov/p")
-    expect(text).toContain("prov/a")
-    expect(text).toContain("3")
-    expect(text).toContain("9")
-    expect(text).not.toContain("disconnected")
-    dispose()
-  })
-
-  it("renders the disconnected row and disables the mode select when the server is unreachable", async () => {
-    const { api } = fakeApi({ unreachable: true })
-    const { container, dispose } = await mountPage(api)
-    expect(container.textContent).toContain("disconnected")
-    expect(requiredSelect(container).disabled).toBe(true)
-    expect(container.querySelector(".adaptive-receipts")).toBeNull()
-    dispose()
-  })
-
-  it("updates the mode through the api and confirms the save", async () => {
-    const { api, updates } = fakeApi()
-    const { container, dispose } = await mountPage(api)
-    const select = requiredSelect(container)
-    select.value = "active"
-    select.dispatchEvent(new Event("change"))
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(updates).toEqual([{ mode: "active" }])
-    expect(container.querySelector(".adaptive-saved")?.textContent).toBe("Saved")
-    dispose()
-  })
-
-  it("ignores an unknown select value without calling update", async () => {
-    const { api, updates } = fakeApi()
-    const { container, dispose } = await mountPage(api)
-    const select = requiredSelect(container)
-    select.value = "bogus"
-    select.dispatchEvent(new Event("change"))
-    await Promise.resolve()
-    expect(updates).toEqual([])
-    dispose()
-  })
-
-  it("keeps the saved indicator off when the update fails", async () => {
-    const { api } = fakeApi({ updateOk: false })
-    const { container, dispose } = await mountPage(api)
-    const select = requiredSelect(container)
-    select.value = "off"
-    select.dispatchEvent(new Event("change"))
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(container.querySelector(".adaptive-saved")).toBeNull()
-    expect(select.value).toBe("observe")
-    dispose()
-  })
-
-  it("previews at most five receipts", async () => {
-    const { api } = fakeApi({
-      receipts: [
-        receipt(1),
-        receipt(2),
-        receipt(3),
-        receipt(4),
-        receipt(5),
-        receipt(6),
-        receipt(7),
+function configuredSnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
+  return snapshot({
+    tiers: {
+      quick: [],
+      standard: [
+        {
+          ref: FAKE,
+          health: "healthy",
+          breaker: "closed",
+          windowed: false,
+          windowUntil: null,
+          usedPercent: null,
+          resetAt: null,
+        },
       ],
-    })
-    const { container, dispose } = await mountPage(api)
-    const lines = container.querySelectorAll(".adaptive-receipt-line")
-    expect(lines).toHaveLength(5)
-    dispose()
+      advanced: [],
+    },
+    ...overrides,
   })
+}
 
-  it("refreshes when the settings-changed event fires", async () => {
-    let current: StatusSnapshot = snapshot({ mode: "observe" })
-    const { api, listeners } = fakeApi()
-    api.status = () => Promise.resolve(current)
-    const { container, dispose } = await mountPage(api)
-    expect(listeners).toHaveLength(1)
-    expect(container.textContent).toContain("observe")
-    current = snapshot({ mode: "active" })
-    listeners[0]?.()
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(container.textContent).toContain("active")
-    dispose()
-  })
+function rpcHandler(
+  status: () => StatusSnapshot,
+  overrides: Partial<Record<string, (body: unknown) => DesktopResponse>> = {},
+): (method: string, path: string, body?: unknown) => DesktopResponse {
+  return (_method, path, body) => {
+    const name = path.split("?")[0]?.split("/").at(-1) ?? ""
+    const custom = overrides[name]
+    if (custom !== undefined) return custom(body)
+    switch (name) {
+      case "settings.get":
+        return ok({ ...defaultSettings(), inviteDismissed: true })
+      case "settings.set":
+        return ok({
+          ok: true,
+          settings: { ...status(), inviteDismissed: true },
+        })
+      case "status.get":
+        return ok(status())
+      case "receipts.list":
+        return ok([receipt(1)])
+      case "health.reset":
+        return voidOk()
+      case "parked.resume":
+        return ok("resumed")
+      case "parked.cancel":
+        return ok("cancelled")
+      case "doctor.run":
+        return ok([])
+      default:
+        return fail(`unknown ${name}`)
+    }
+  }
+}
 
-  it("unsubscribes from the settings event on dispose", async () => {
-    const { api, unsubscribed } = fakeApi()
-    const { dispose } = await mountPage(api)
-    expect(unsubscribed()).toBe(false)
-    dispose()
-    expect(unsubscribed()).toBe(true)
-  })
-
-  it("handles a receipts read failure as an empty preview", async () => {
-    const { api } = fakeApi({ receipts: undefined })
-    const { container, dispose } = await mountPage(api)
-    expect(container.querySelectorAll(".adaptive-receipt-line")).toHaveLength(0)
-    dispose()
+describe("plugin manifest", () => {
+  it("renders the Psychoscript manifest with the package version and search entry", () => {
+    const text = pluginManifest("1.6.11")
+    expect(text).toContain("#:schema ./plugin.schema.json")
+    expect(text).toContain('id = "coool-adaptive"')
+    expect(text).toContain('version = "1.6.11"')
+    expect(text).toContain('contract = "1.22"')
+    expect(text).toContain('entry = "init.js"')
+    expect(text).toContain('capabilities = ["server-rpc"]')
+    expect(text).toContain(`id = "${SETTINGS_TARGET_ID}", page = "${GUI_PAGE_ID}"`)
+    expect(text).toContain('title = "OpenCode Adaptive"')
   })
 })
 
-describe("gui entry", () => {
-  function requiredSetup(): (context: never) => (() => void) | undefined {
-    const setup = guiPlugin.setup
-    if (setup === undefined) throw new Error("gui setup was not defined")
-    return setup as (context: never) => (() => void) | undefined
-  }
+describe("renderSettingsPage", () => {
+  it("shows the disconnected row and no stale receipts when the server is unreachable", () => {
+    const { ui } = fakeUi()
+    const node = renderSettingsPage(ui, {
+      snapshot: undefined,
+      receipts: [receipt(1)],
+      saved: true,
+      onModeChange: () => undefined,
+    }) as UiNodeRecord
+    const nodes = walk(node)
+    const row = nodes.find((entry) => entry.kind === "settingsRow")
+    expect(row?.props["title"]).toBe("Server")
+    expect(row?.control?.kind).toBe("badge")
+    expect(row?.control?.props["text"]).toBe("disconnected")
+    expect(nodes.some((entry) => entry.props["key"] === "adaptive-receipts-list")).toBe(false)
+    expect(nodes.some((entry) => entry.props["key"] === "adaptive-saved")).toBe(true)
+  })
 
-  function fixture(
-    options: {
-      rpcCalls?: string[]
-      statusOptions?: unknown[]
-      snapshot?: StatusSnapshot
-      session?: unknown
-      statusFails?: () => boolean
-      unwatched?: string[]
-    } = {},
+  it("renders status rows, a live mode selector, saved confirmation and capped receipts", () => {
+    const changed: string[] = []
+    const { ui } = fakeUi()
+    const status = snapshot({
+      mode: "active",
+      pin: FAKE,
+      tiers: {
+        quick: [],
+        standard: [
+          {
+            ref: FAKE,
+            health: "rate_limited",
+            breaker: "open",
+            windowed: true,
+            windowUntil: null,
+            usedPercent: 80,
+            resetAt: null,
+          },
+        ],
+        advanced: [],
+      },
+      parked: 2,
+      receipts: 7,
+    })
+    const receipts = Array.from({ length: 7 }, (_, index) => receipt(index + 1))
+    const node = renderSettingsPage(ui, {
+      snapshot: status,
+      receipts,
+      saved: true,
+      onModeChange: (mode) => changed.push(mode),
+    }) as UiNodeRecord
+    const nodes = walk(node)
+    const select = nodes.find((entry) => entry.kind === "select")
+    expect(select?.props["value"]).toBe("active")
+    expect(select?.props["options"]).toEqual([
+      { value: "off", label: "off" },
+      { value: "observe", label: "observe" },
+      { value: "active", label: "active (current)" },
+    ])
+    const onChange = select?.props["onChange"] as (event: { value?: string }) => void
+    onChange({ value: "bogus" })
+    onChange({})
+    onChange({ value: "observe" })
+    expect(changed).toEqual(["observe"])
+    const rows = nodes.filter((entry) => entry.kind === "settingsRow")
+    expect(rows.find((entry) => entry.props["title"] === "Mode")?.props["id"]).toBe(
+      SETTINGS_TARGET_ID,
+    )
+    expect(
+      rows.find((entry) => entry.props["title"] === "Tier standard")?.props["description"],
+    ).toContain("rate_limited")
+    expect(nodes.find((entry) => entry.props["key"] === "adaptive-saved")?.props["content"]).toBe(
+      "Saved",
+    )
+    expect(
+      nodes.filter((entry) => entry.props["key"]?.toString().startsWith("adaptive-receipt-")),
+    ).toHaveLength(5)
+    expect(nodes.some((entry) => entry.props["key"] === "adaptive-receipts-list")).toBe(true)
+  })
+
+  it("shows the empty receipts row when a live server has no decisions", () => {
+    const { ui } = fakeUi()
+    const node = renderSettingsPage(ui, {
+      snapshot: snapshot({ mode: "observe" }),
+      receipts: [],
+      saved: false,
+      onModeChange: () => undefined,
+    }) as UiNodeRecord
+    const nodes = walk(node)
+    expect(
+      nodes.find((entry) => entry.props["key"] === "adaptive-receipt-empty")?.props["title"],
+    ).toBe("No decisions recorded yet.")
+    expect(nodes.some((entry) => entry.props["key"] === "adaptive-saved")).toBe(false)
+  })
+})
+
+describe("Desktop window registration", () => {
+  const installed: FakeHost[] = []
+  afterEach(() => {
+    vi.useRealTimers()
+    installed.splice(0)
+  })
+
+  function setup(
+    host: FakeHost,
+    options: { throwOnSignal?: boolean } = {},
   ): {
-    added: { registry: unknown; item: unknown }[]
-    context: Record<string, unknown>
-    menus: () => string[]
+    registrations: { kind: string; spec: Record<string, unknown> }[]
+    disposing: ReturnType<typeof fakeContext>["disposing"]
+    dialogState: ReturnType<typeof fakeContext>["dialogState"]
+    setupWindow: (context: WindowContextLike) => void
   } {
-    const added: { registry: unknown; item: unknown }[] = []
-    const menus: string[] = []
-    const rpcCalls = options.rpcCalls ?? []
-    const context = {
-      client: {
-        rpc: (definition: unknown) => {
-          expect(definition).toBeDefined()
-          return {
-            "settings.get": () => Promise.resolve({ ...defaultSettings(), inviteDismissed: true }),
-            "status.get": (_input: unknown, callOptions: unknown) => {
-              rpcCalls.push("status.get")
-              options.statusOptions?.push(callOptions)
-              if (options.statusFails?.() === true) return Promise.reject(new Error("gone"))
-              return Promise.resolve(options.snapshot ?? snapshot())
-            },
-            "receipts.list": () => {
-              rpcCalls.push("receipts.list")
-              return Promise.resolve([])
-            },
-            "settings.set": () => Promise.resolve({ ok: true, errors: [] }),
-            events: {
-              on: (name: string) => {
-                rpcCalls.push(name)
-                return () => {
-                  options.unwatched?.push(name)
-                }
-              },
-            },
-          }
+    installed.push(host)
+    const services = {
+      Sessions: host.host.sessions,
+      Servers: host.host.servers,
+      Models: host.host.models,
+      Dialog: host.host.dialog,
+      Toast: host.host.toast,
+      Server: host.host.server,
+      System: host.host.system,
+    }
+    const fake = fakeContext(services)
+    if (options.throwOnSignal === true) {
+      Object.defineProperty(fake.context, "CreateSignal", {
+        value: () => {
+          throw new Error("no signal")
         },
-      },
-      add: (registry: unknown, item: unknown) => {
-        added.push({ registry, item })
-      },
-      sessions: { current: () => options.session },
-      servers: { list: () => [], get: () => undefined },
-      dialogs: {
-        select: (selection: { title: string }) => {
-          menus.push(selection.title)
-          return Promise.resolve(undefined)
-        },
+      })
+    }
+    let setupWindow: ((context: WindowContextLike) => void) | undefined
+    const plugin: PluginLibraryLike = {
+      defineWindow: (setup) => {
+        setupWindow = setup
+        return { brand: "half" }
       },
     }
-    return { added, context, menus: () => menus }
+    const { ui } = fakeUi()
+    const half = defineAdaptivePlugin(plugin, ui)
+    expect(half).toEqual({ brand: "half" })
+    if (setupWindow === undefined) throw new Error("defineWindow did not receive a setup function")
+    setupWindow(fake.context)
+    let flowSignal: ScriptSignalLike | undefined
+    const flowMemos = new Map<string, { readonly version: unknown; readonly node: UiNode | null }>()
+    const flowView: ViewLike = {
+      Memo: (key, version, build) => {
+        const cached = flowMemos.get(key)
+        if (cached !== undefined && cached.version === version) return cached.node
+        const node = build() ?? null
+        flowMemos.set(key, { version, node })
+        return node
+      },
+    }
+    fake.onSignalFire((signal) => {
+      if (signal === flowSignal) host.redriveFlow()
+    })
+    host.setFlowRenderer((data) => {
+      const spec = fake.registrations.find(
+        (entry) => entry.kind === "dialog" && entry.spec["id"] === "flow",
+      )?.spec as
+        { render?: (view: ViewLike, props: { readonly data?: unknown }) => unknown } | undefined
+      if (spec?.render === undefined) return null
+      const read = fake.readSignal(() => spec.render?.(flowView, { data }))
+      if (read.signal !== undefined) flowSignal = read.signal
+      return read.result as UiNode | null
+    })
+    return {
+      registrations: fake.registrations,
+      disposing: fake.disposing,
+      dialogState: fake.dialogState,
+      setupWindow,
+    }
   }
 
-  it("registers a settings page and a command that opens the /adaptive menu", async () => {
-    const { added, context, menus } = fixture()
-    requiredSetup()(context as never)
-    expect(added).toHaveLength(3)
-    const page = added[0]?.item as { id: string; title: string; entries: unknown[] }
-    expect(page.id).toBe("adaptive")
+  function pageSpec(registrations: { kind: string; spec: Record<string, unknown> }[]) {
+    const entry = registrations.find((item) => item.kind === "settingsPage")
+    if (entry === undefined) throw new Error("settings page not registered")
+    return entry.spec as {
+      id: string
+      title: string
+      description: string
+      icon: string
+      entries: { id: string; title: string; description: string }[]
+      render: (view: ViewLike) => unknown
+    }
+  }
+
+  it("registers the settings page, /adaptive command, flow dialog, waiting pill and footer", async () => {
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => snapshot()),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    expect(registrations.map((item) => item.kind)).toEqual([
+      "settingsPage",
+      "command",
+      "dialog",
+      "composerPill",
+      "slot",
+    ])
+    const dialogs = registrations.filter((item) => item.kind === "dialog")
+    expect(dialogs.map((item) => item.spec["id"])).toEqual(["flow"])
+    expect(dialogs[0]?.spec).toMatchObject({
+      title: "OpenCode Adaptive",
+      size: "tall",
+      layer: "standard",
+    })
+    const slot = registrations.find((item) => item.kind === "slot")?.spec
+    expect(slot).toMatchObject({ id: "adaptive-footer", at: "composer.toolbar" })
+    const page = pageSpec(registrations)
+    expect(page.id).toBe(GUI_PAGE_ID)
     expect(page.title).toBe("OpenCode Adaptive")
-    expect(page.entries).toHaveLength(1)
-    const command = added[1]?.item as {
+    expect(page.icon).toBe("sliders")
+    expect(page.entries).toEqual([
+      { id: SETTINGS_TARGET_ID, title: "OpenCode Adaptive", description: page.description },
+    ])
+    const command = registrations.find((item) => item.kind === "command")?.spec as {
       id: string
       title: string
       slash?: { name: string }
@@ -309,150 +371,527 @@ describe("gui entry", () => {
     }
     expect(command.id).toBe("open")
     expect(command.title).toBe("OpenCode Adaptive")
-    // Without `slash` the command only reaches the palette: /adaptive never shows in the composer.
     expect(command.slash).toEqual({ name: "adaptive" })
     expect(command.suggested).toBe(true)
-    await command.run()
-    // The command drives the same dialog flow as the TUI, not just the settings page.
-    expect(menus()).toEqual(["Adaptive (observe)"])
+    expect(typeof command.run).toBe("function")
+    expect(f.eventPrefixes).toEqual(["rpc.coool.adaptive."])
+    expect(
+      f.requests.every((request) => request.path.includes("location%5Bdirectory%5D=%2Fwork%2Fapp")),
+    ).toBe(true)
   })
 
-  it("reads the settings page through the open session's location (project-local installs)", async () => {
-    const statusOptions: unknown[] = []
-    const { added, context } = fixture({
-      statusOptions,
-      session: {
-        id: "ses_1",
-        server: { builtin: true },
-        location: { directory: "/work/app" },
+  it("renders the footer pill with tones and nothing when absent", () => {
+    const { ui } = fakeUi()
+    const pressed = vi.fn()
+    expect(renderFooterChip(ui, null, pressed)).toBeNull()
+    const observe = renderFooterChip(ui, { text: "Adaptive · observe" }, pressed) as UiNodeRecord
+    expect(observe.kind).toBe("pill")
+    expect(observe.props).toMatchObject({
+      key: "adaptive-footer-chip",
+      text: "Adaptive · observe",
+      icon: "sliders",
+    })
+    expect(observe.props).not.toHaveProperty("tone")
+    const onPress = observe.props["onPress"]
+    if (typeof onPress !== "function") throw new Error("footer pill has no press handler")
+    ;(onPress as () => void)()
+    expect(pressed).toHaveBeenCalledTimes(1)
+    const active = renderFooterChip(
+      ui,
+      { text: "Adaptive · active", tone: "success" },
+      pressed,
+    ) as UiNodeRecord
+    expect(active.props).toMatchObject({ text: "Adaptive · active", tone: "success" })
+  })
+
+  it("renders the composer toolbar footer chip and opens the flow from it", async () => {
+    let current = configuredSnapshot({ mode: "observe" })
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => current),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const slot = registrations.find((item) => item.kind === "slot")?.spec as {
+      render: (view: ViewLike, props: { readonly sessionId?: string }) => unknown
+    }
+    const idle = slot.render(fakeView(), {}) as UiNodeRecord
+    expect(idle.kind).toBe("pill")
+    expect(idle.props).toMatchObject({ text: "Adaptive · observe", icon: "sliders" })
+    expect(idle.props).not.toHaveProperty("tone")
+    const onPress = idle.props["onPress"]
+    if (typeof onPress !== "function") throw new Error("slot pill has no press handler")
+    ;(onPress as () => void)()
+    await flush()
+    expect(f.dialogOpened.some((entry) => entry.id === "flow")).toBe(true)
+
+    current = configuredSnapshot({ mode: "active" })
+    f.events.fire({})
+    await flush()
+    expect((slot.render(fakeView(), {}) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · active",
+      tone: "success",
+    })
+
+    current = snapshot()
+    f.events.fire({})
+    await flush()
+    expect((slot.render(fakeView(), {}) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · run /adaptive to set up",
+      tone: "warning",
+    })
+
+    const resumeAt = Date.now() + 3_600_000
+    current = configuredSnapshot({
+      mode: "off",
+      waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt }],
+    })
+    f.events.fire({})
+    await flush()
+    const waiting = slot.render(fakeView(), { sessionId: "ses_1" }) as UiNodeRecord
+    expect(waiting.props["text"]).toMatch(/^Adaptive · waiting/)
+    expect(waiting.props["tone"]).toBe("warning")
+  })
+
+  it("caches session overrides, dedupes and refreshes them, and ignores late replies", async () => {
+    let modeCalls = 0
+    let reply: () => Promise<DesktopResponse> = () => Promise.resolve(ok({ mode: "off" }))
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: (method, path, body) => {
+        const name = path.split("?")[0]?.split("/").at(-1) ?? ""
+        if (name === "session-mode.get") {
+          modeCalls += 1
+          return reply()
+        }
+        return rpcHandler(() => configuredSnapshot())(method, path, body)
       },
     })
-    requiredSetup()(context as never)
-    const page = added[0]?.item as { render: () => unknown }
-    const container = document.createElement("div")
-    document.body.appendChild(container)
-    const disposeRoot = render(() => page.render() as Element, container)
-    await Promise.resolve()
-    await Promise.resolve()
-    // The waiting pill's boot read and the page's read both carry the session's location.
-    expect(statusOptions).toEqual([
-      { location: { directory: "/work/app" } },
-      { location: { directory: "/work/app" } },
-    ])
-    disposeRoot()
+    let release: ((response: DesktopResponse) => void) | undefined
+    reply = () =>
+      new Promise<DesktopResponse>((resolve) => {
+        release = resolve
+      })
+    const { registrations, disposing } = setup(f)
+    await flush()
+    const slot = registrations.find((item) => item.kind === "slot")?.spec as {
+      render: (view: ViewLike, props: { readonly sessionId?: string }) => unknown
+    }
+    expect((slot.render(fakeView(), { sessionId: "ses_1" }) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · observe",
+    })
+    expect(modeCalls).toBe(1)
+    // Rendering again while the first override read is pending does not duplicate it.
+    slot.render(fakeView(), { sessionId: "ses_1" })
+    expect(modeCalls).toBe(1)
+    if (release === undefined) throw new Error("override read did not start")
+    release(ok({ mode: "off" }))
+    await flush()
+    expect((slot.render(fakeView(), { sessionId: "ses_1" }) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · off",
+      tone: "danger",
+    })
+    expect(modeCalls).toBe(1)
+
+    reply = () => Promise.resolve(ok({ mode: "active" }))
+    f.events.fire({})
+    await flush()
+    expect(modeCalls).toBe(2)
+    expect((slot.render(fakeView(), { sessionId: "ses_1" }) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · active",
+      tone: "success",
+    })
+
+    reply = () => Promise.reject(new Error("offline"))
+    f.events.fire({})
+    await flush()
+    expect(modeCalls).toBe(3)
+    expect((slot.render(fakeView(), { sessionId: "ses_1" }) as UiNodeRecord).props["text"]).toBe(
+      "Adaptive · active",
+    )
+
+    let lateRelease: ((response: DesktopResponse) => void) | undefined
+    reply = () =>
+      new Promise<DesktopResponse>((resolve) => {
+        lateRelease = resolve
+      })
+    f.events.fire({})
+    await flush()
+    expect(modeCalls).toBe(4)
+    disposing.fire()
+    if (lateRelease === undefined) throw new Error("late override read did not start")
+    lateRelease(ok({ mode: "off" }))
+    await flush()
   })
 
-  it("renders the registered page against the typed RPC client", async () => {
-    const rpcCalls: string[] = []
-    const { added, context } = fixture({ rpcCalls, snapshot: snapshot({ mode: "active" }) })
-    requiredSetup()(context as never)
-    const page = added[0]?.item as { render: () => unknown }
-    const container = document.createElement("div")
-    document.body.appendChild(container)
-    const disposeRoot = render(() => page.render() as Element, container)
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(rpcCalls).toContain("settings-changed")
-    expect(rpcCalls).toContain("status.get")
-    expect(container.textContent).toContain("active")
-    disposeRoot()
+  it("renders the settings page from live RPC state and saves mode changes", async () => {
+    let mode: "observe" | "active" = "observe"
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => snapshot({ mode }), {
+        "settings.set": (body) => {
+          const input = body as { input?: { mode?: "observe" | "active" } }
+          if (input.input?.mode !== undefined) mode = input.input.mode
+          return ok({ ok: true, settings: { ...defaultSettings(), mode } })
+        },
+      }),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const page = pageSpec(registrations)
+    let node = page.render(fakeView()) as UiNodeRecord
+    let select = findNode(node, (entry) => entry.kind === "select")
+    expect(select?.props["value"]).toBe("observe")
+    const onChange = select?.props["onChange"] as (event: { value?: string }) => void
+    onChange({ value: "bogus" })
+    expect(f.requests.filter((request) => request.path.includes("settings.set"))).toHaveLength(0)
+    onChange({ value: "active" })
+    await flush()
+    node = page.render(fakeView()) as UiNodeRecord
+    select = findNode(node, (entry) => entry.kind === "select")
+    expect(select?.props["value"]).toBe("active")
+    expect(
+      findNode(node, (entry) => entry.props["key"] === "adaptive-saved")?.props["content"],
+    ).toBe("Saved")
   })
 
-  describe("waiting pill (ADP-024)", () => {
-    interface Pill {
+  it("does not claim a save when the write fails or the page refresh is stale", async () => {
+    const f = fakeHost({
+      rpc: rpcHandler(() => snapshot({ mode: "observe" }), {
+        "settings.set": () => ok({ ok: false, errors: [] }),
+      }),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const page = pageSpec(registrations)
+    const node = page.render(fakeView()) as UiNodeRecord
+    const select = findNode(node, (entry) => entry.kind === "select")
+    expect(select?.props["value"]).toBe("observe")
+    // Invalid selection never writes.
+    const onChange = select?.props["onChange"] as (event: { value?: string }) => void
+    onChange({ value: "unknown" })
+    expect(f.requests.some((request) => request.path.includes("settings.set"))).toBe(false)
+
+    // A failed update keeps the confirmed value and never shows Saved.
+    const f2 = fakeHost({
+      rpc: rpcHandler(() => snapshot({ mode: "observe" }), {
+        "settings.set": () => ok({ ok: false, errors: ["bad"] }),
+      }),
+    })
+    const second = setup(f2)
+    await flush()
+    const page2 = pageSpec(second.registrations)
+    const node2 = page2.render(fakeView()) as UiNodeRecord
+    const onChange2 = findNode(node2, (entry) => entry.kind === "select")?.props[
+      "onChange"
+    ] as (event: { value?: string }) => void
+    onChange2({ value: "active" })
+    await flush()
+    expect(
+      findNode(
+        page2.render(fakeView()) as UiNodeRecord,
+        (entry) => entry.props["key"] === "adaptive-saved",
+      ),
+    ).toBeUndefined()
+  })
+
+  it("refreshes on adaptive events, connection changes and routed session changes", async () => {
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => snapshot()),
+    })
+    setup(f)
+    await flush()
+    const base = f.requests.length
+    f.events.fire({})
+    f.connected.fire(true)
+    f.setSession({ id: "ses_2", serverId: "local", directory: "/work/other" })
+    await flush()
+    expect(f.requests.length).toBeGreaterThan(base)
+    expect(f.requests.some((request) => request.path.includes("%2Fwork%2Fother"))).toBe(true)
+  })
+
+  it("shows a waiting composer pill only for parked sessions and updates it from polling", async () => {
+    vi.useFakeTimers()
+    let waiting: StatusSnapshot["waiting"] = [
+      { sessionID: "ses_1", tier: "standard", resumeAt: null },
+    ]
+    let failing = false
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      now: 0,
+      rpc: (method, path, body) => {
+        if (failing) return fail("gone")
+        const name = path.split("?")[0]?.split("/").at(-1) ?? ""
+        if (name === "status.get") return ok(snapshot({ waiting }))
+        return rpcHandler(() => snapshot())(method, path, body)
+      },
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const pill = registrations.find((item) => item.kind === "composerPill")?.spec as {
       id: string
       show: (input: {
-        session: { id: string }
+        sessionId: string
       }) => { label: string; icon?: string; tone?: string; title?: string } | undefined
     }
+    expect(pill.id).toBe("waiting")
+    expect(pill.show({ sessionId: "elsewhere" })).toBeUndefined()
+    expect(pill.show({ sessionId: "ses_1" })).toMatchObject({
+      label: "Waiting",
+      icon: "status",
+      tone: "warning",
+    })
+    f.setNow(new Date(2026, 10, 7, 18, 41).getTime())
+    const resumeAt = new Date(2026, 10, 8, 18, 42).getTime()
+    waiting = [{ sessionID: "ses_1", tier: "standard", resumeAt }]
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    expect(pill.show({ sessionId: "ses_1" })?.label).toMatch(/^Waiting · resumes /)
+    failing = true
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    // A failed poll keeps the last known wait.
+    expect(pill.show({ sessionId: "ses_1" })?.label).toMatch(/^Waiting · resumes /)
+    failing = false
+    waiting = []
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    expect(pill.show({ sessionId: "ses_1" })).toBeUndefined()
+  })
 
-    function pillOf(added: { item: unknown }[]): Pill {
-      return added[2]?.item as Pill
+  it("runs the /adaptive command through the shared dialog flow and closes its table screen", async () => {
+    let doctorPicked = false
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => snapshot()),
+      select: (spec) => {
+        if (spec.title === "Adaptive (observe)" && !doctorPicked) {
+          doctorPicked = true
+          return spec.options.find((option) => option.label === "Doctor")?.value
+        }
+        return undefined
+      },
+    })
+    const { registrations, dialogState } = setup(f)
+    await flush()
+    const command = registrations.find((item) => item.kind === "command")?.spec as {
+      run: () => Promise<void>
     }
+    const dialogSpec = registrations.find((item) => item.kind === "dialog")?.spec as {
+      render: (view: ViewLike, props: { readonly data?: unknown }) => unknown
+      onDismiss?: () => void
+    }
+    expect(dialogSpec.render(fakeView(), { data: undefined })).toBeNull()
+    const opened = command.run()
+    await flush()
+    expect(dialogState.open).toBe(true)
+    expect(f.dialogOpened.at(-1)?.id).toBe("flow")
+    const rendered = dialogSpec.render(fakeView(), {
+      data: f.dialogOpened.at(-1)?.data,
+    }) as UiNodeRecord
+    expect(findNode(rendered, (entry) => entry.kind === "dialogHeader")?.props["title"]).toBe(
+      "Adaptive doctor",
+    )
+    const back = findNode(
+      rendered,
+      (entry) => entry.kind === "button" && entry.props["key"] === "adaptive-flow-back",
+    )
+    const cancel = findNode(
+      rendered,
+      (entry) => entry.kind === "button" && entry.props["key"] === "adaptive-flow-cancel",
+    )
+    expect(typeof back?.props["onPress"]).toBe("function")
+    expect(typeof cancel?.props["onPress"]).toBe("function")
+    f.pressFlowButton("Back")
+    await opened
+    expect(f.closeCalls).toBeGreaterThan(0)
+  })
 
-    const RESUME_AT = new Date(2026, 10, 7, 18, 42).getTime()
-    const parked = snapshot({
-      mode: "active",
-      parked: 2,
-      waiting: [
-        { sessionID: "ses_1", tier: "standard", resumeAt: RESUME_AT },
-        { sessionID: "ses_2", tier: "advanced", resumeAt: null },
-      ],
+  it("cleans up polling and closes the flow on dispose", async () => {
+    vi.useFakeTimers()
+    let doctorPicked = false
+    const f = fakeHost({
+      rpc: rpcHandler(() => snapshot()),
+      select: (spec) => {
+        if (spec.title === "Adaptive (observe)" && !doctorPicked) {
+          doctorPicked = true
+          return spec.options.find((option) => option.label === "Doctor")?.value
+        }
+        return undefined
+      },
     })
+    const { registrations, disposing, dialogState } = setup(f)
+    await flush()
+    const command = registrations.find((item) => item.kind === "command")?.spec as {
+      run: () => Promise<void>
+    }
+    const running = command.run()
+    await flush()
+    expect(dialogState.open).toBe(true)
+    disposing.fire()
+    await running
+    const reads = f.requests.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flush()
+    expect(f.requests.length).toBe(reads)
+  })
 
-    it("shows a warning pill on parked sessions only", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] })
-      vi.setSystemTime(new Date(2026, 10, 7, 14, 5))
-      try {
-        const { added, context } = fixture({ snapshot: parked })
-        requiredSetup()(context as never)
-        const pill = pillOf(added)
-        expect(pill.id).toBe("waiting")
-        // Before the first read lands nothing is known to wait.
-        expect(pill.show({ session: { id: "ses_1" } })).toBeUndefined()
-        await new Promise((resolve) => setTimeout(resolve, 0))
-        expect(pill.show({ session: { id: "ses_1" } })).toEqual({
-          label: "Waiting · resumes 18:42",
-          icon: "status",
-          tone: "warning",
-          title: "Waiting for quota: Adaptive continues this session automatically",
-        })
-        expect(pill.show({ session: { id: "ses_2" } })?.label).toBe("Waiting")
-        expect(pill.show({ session: { id: "ses_3" } })).toBeUndefined()
-      } finally {
-        vi.useRealTimers()
-      }
+  it("ignores late page, mode and waiting responses after dispose and latest-read ordering", async () => {
+    vi.useFakeTimers()
+    const pending: {
+      path: string
+      resolve: (response: DesktopResponse) => void
+    }[] = []
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      rpc: (_method, path) => {
+        if (
+          path.includes("status.get") ||
+          path.includes("receipts.list") ||
+          path.includes("settings.set")
+        ) {
+          return new Promise<DesktopResponse>((resolve) => {
+            pending.push({ path, resolve })
+          })
+        }
+        return rpcHandler(() => snapshot())(_method, path)
+      },
     })
+    const { disposing } = setup(f)
+    await flush()
+    expect(pending.length).toBeGreaterThanOrEqual(2)
+    // Dispose while the initial reads are still in flight: their late answers
+    // must neither fire the signal nor change state.
+    disposing.fire()
+    for (const entry of pending.splice(0)) entry.resolve(ok(snapshot()))
+    await flush()
 
-    it("polls, keeps the last state through a failed read, and stops on cleanup", async () => {
-      vi.useFakeTimers()
-      try {
-        const rpcCalls: string[] = []
-        const unwatched: string[] = []
-        let failing = false
-        const { added, context } = fixture({
-          rpcCalls,
-          unwatched,
-          snapshot: parked,
-          statusFails: () => failing,
-        })
-        const cleanup = requiredSetup()(context as never)
-        if (cleanup === undefined) throw new Error("gui setup did not return a cleanup")
-        await vi.advanceTimersByTimeAsync(0)
-        const reads = (): number => rpcCalls.filter((call) => call === "status.get").length
-        expect(reads()).toBe(1)
-        failing = true
-        await vi.advanceTimersByTimeAsync(WAITING_POLL_MS)
-        expect(reads()).toBe(2)
-        // A failed read is not "nothing waits": the pill stays until a read says otherwise.
-        expect(pillOf(added).show({ session: { id: "ses_1" } })?.tone).toBe("warning")
-        cleanup()
-        expect(unwatched).toEqual(["settings-changed"])
-        await vi.advanceTimersByTimeAsync(3 * WAITING_POLL_MS)
-        expect(reads()).toBe(2)
-      } finally {
-        vi.useRealTimers()
-      }
+    // A second setup drives overlapping waiting reads: only the latest lands.
+    vi.useRealTimers()
+    const pending2: { resolve: (response: DesktopResponse) => void }[] = []
+    const f2 = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      rpc: (_method, path) => {
+        if (path.includes("status.get")) {
+          return new Promise<DesktopResponse>((resolve) => {
+            pending2.push({ resolve })
+          })
+        }
+        if (path.includes("receipts.list")) return ok([])
+        return rpcHandler(() => snapshot())(_method, path)
+      },
     })
+    const second = setup(f2)
+    await flush()
+    // initial refreshPage and refreshWaiting each issued a status read
+    expect(pending2.length).toBeGreaterThanOrEqual(2)
+    // Fire another refreshAll while both are pending.
+    f2.events.fire({})
+    await flush()
+    const count = pending2.length
+    for (let index = 0; index < count; index += 1) {
+      const entry = pending2[index]
+      entry?.resolve(
+        ok(snapshot({ waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt: 1 }] })),
+      )
+    }
+    pending2.splice(0)
+    await flush()
+    const pill = second.registrations.find((item) => item.kind === "composerPill")?.spec as {
+      show: (input: { sessionId: string }) => unknown
+    }
+    expect(pill.show({ sessionId: "ses_1" })).toBeDefined()
+  })
 
-    it("shows nothing for a server that predates waiting sessions", async () => {
-      const rejections: unknown[] = []
-      const onRejection = (reason: unknown): void => {
-        rejections.push(reason)
-      }
-      process.on("unhandledRejection", onRejection)
-      try {
-        const older = { ...parked }
-        Reflect.deleteProperty(older, "waiting")
-        const { added, context } = fixture({ snapshot: older })
-        requiredSetup()(context as never)
-        await new Promise((resolve) => setTimeout(resolve, 0))
-        expect(pillOf(added).show({ session: { id: "ses_1" } })).toBeUndefined()
-        expect(rejections).toEqual([])
-      } finally {
-        process.off("unhandledRejection", onRejection)
-      }
+  it("starts with the disconnected settings row when the first status read fails", async () => {
+    const f = fakeHost({
+      rpc: rpcHandler(() => snapshot(), { "status.get": () => fail("status down") }),
     })
+    const { registrations } = setup(f)
+    await flush()
+    const node = pageSpec(registrations).render(fakeView()) as UiNodeRecord
+    const row = findNode(node, (entry) => entry.kind === "settingsRow")
+    expect(row?.control?.props["text"]).toBe("disconnected")
+  })
+
+  it("keeps an empty receipt preview when the receipts read fails", async () => {
+    const f = fakeHost({
+      rpc: rpcHandler(() => snapshot(), { "receipts.list": () => fail("receipts down") }),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const page = pageSpec(registrations)
+    const node = page.render(fakeView()) as UiNodeRecord
+    expect(
+      findNode(node, (entry) => entry.props["key"] === "adaptive-receipt-empty")?.props["title"],
+    ).toBe("No decisions recorded yet.")
+  })
+
+  it("ignores a mode save that completes after dispose", async () => {
+    let release: ((response: DesktopResponse) => void) | undefined
+    const f = fakeHost({
+      rpc: (_method, path) => {
+        if (path.includes("settings.set")) {
+          return new Promise<DesktopResponse>((resolve) => {
+            release = resolve
+          })
+        }
+        return rpcHandler(() => snapshot())(_method, path)
+      },
+    })
+    const { registrations, disposing } = setup(f)
+    await flush()
+    const page = pageSpec(registrations)
+    const node = page.render(fakeView()) as UiNodeRecord
+    const onChange = findNode(node, (entry) => entry.kind === "select")?.props[
+      "onChange"
+    ] as (event: { value?: string }) => void
+    onChange({ value: "active" })
+    await flush()
+    if (release === undefined) throw new Error("settings.set was not called")
+    disposing.fire()
+    release(ok({ ok: true, settings: { ...defaultSettings(), mode: "active" } }))
+    await flush()
+    expect(f.requests.filter((request) => request.path.includes("settings.set"))).toHaveLength(1)
+  })
+
+  it("does not crash the window when registration fails (fail-open)", () => {
+    const f = fakeHost()
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const fake = fakeContext({
+        Sessions: f.host.sessions,
+        Servers: f.host.servers,
+        Models: f.host.models,
+        Dialog: f.host.dialog,
+        Toast: f.host.toast,
+        Server: f.host.server,
+        System: f.host.system,
+      })
+      Object.defineProperty(fake.context, "CreateSignal", {
+        value: () => {
+          throw new Error("no signal")
+        },
+      })
+      let setupWindow: ((context: WindowContextLike) => void) | undefined
+      const plugin: PluginLibraryLike = {
+        defineWindow: (setup) => {
+          setupWindow = setup
+          return {}
+        },
+      }
+      defineAdaptivePlugin(plugin, fakeUi().ui)
+      expect(() => setupWindow?.(fake.context)).not.toThrow()
+      expect(spy).toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

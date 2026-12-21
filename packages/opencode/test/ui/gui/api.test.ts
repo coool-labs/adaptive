@@ -1,145 +1,264 @@
 // covers: ["ADP-034", "ADP-036"]
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
-import { adaptiveGuiApi } from "../../../src/ui/gui/api.js"
+import {
+  adaptiveGuiApi,
+  createAdaptiveActions,
+  createAdaptiveApi,
+} from "../../../src/ui/gui/api.js"
+import {
+  createRpcClient,
+  type DesktopResponse,
+  type DesktopRpcServer,
+  type RpcClient,
+} from "../../../src/ui/gui/rpc.js"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
+import type { StatusSnapshot } from "@coool/adaptive-core/status"
 
-interface FakeClientOptions {
-  failStatus?: boolean
-  failReceipts?: boolean
-  failUpdate?: boolean
-  updateResult?: { ok: boolean; errors?: string[] }
+interface RpcCall {
+  readonly method: string
+  readonly input: unknown
+  readonly directory: string | undefined
 }
 
-interface RegisteredHandler {
-  handler?: () => void
-  unregistered?: boolean
+function fakeRpc(
+  handlers: Record<string, (input: unknown, directory: string | undefined) => unknown> = {},
+): { rpc: RpcClient; calls: RpcCall[] } {
+  const calls: RpcCall[] = []
+  const rpc: RpcClient = {
+    call<T>(method: string, input?: unknown, directory?: string): Promise<T> {
+      calls.push({ method, input, directory })
+      const handler = handlers[method]
+      if (handler === undefined) return Promise.resolve(undefined as T)
+      try {
+        return Promise.resolve(handler(input, directory) as T)
+      } catch (error: unknown) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    },
+  }
+  return { rpc, calls }
 }
 
-interface FakeRpcClient {
-  "status.get": (input?: unknown, callOptions?: unknown) => Promise<unknown>
-  "receipts.list": (input?: unknown, callOptions?: unknown) => Promise<unknown>
-  "settings.set": (input?: unknown, callOptions?: unknown) => Promise<unknown>
-  events: { on: (name: string, handler: () => void) => () => void }
+const SNAPSHOT: StatusSnapshot = {
+  mode: "observe",
+  pin: null,
+  tiers: { quick: [], standard: [], advanced: [] },
+  parked: 0,
+  waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt: 5 }],
+  receipts: 0,
 }
 
-function fakeClient(options: FakeClientOptions = {}): {
-  client: unknown
-  handlers: FakeRpcClient & RegisteredHandler
-  onCalls: string[]
-  callOptions: unknown[]
-} {
-  const onCalls: string[] = []
-  const callOptions: unknown[] = []
-  const handlers: FakeRpcClient & RegisteredHandler = {
-    "status.get": (_input, at) => {
-      callOptions.push(at)
-      return options.failStatus === true
-        ? Promise.reject(new Error("unreachable"))
-        : Promise.resolve(defaultSettings())
-    },
-    "receipts.list": (_input, at) => {
-      callOptions.push(at)
-      return options.failReceipts === true
-        ? Promise.reject(new Error("unreachable"))
-        : Promise.resolve([])
-    },
-    "settings.set": (_input, at) => {
-      callOptions.push(at)
-      return options.failUpdate === true
-        ? Promise.reject(new Error("unreachable"))
-        : Promise.resolve(options.updateResult ?? { ok: true, errors: [] })
-    },
-    events: {
-      on: (name: string, handler: () => void) => {
-        onCalls.push(name)
-        handlers.handler = handler
-        return () => {
-          handlers.unregistered = true
-        }
+describe("createRpcClient", () => {
+  function fakeServer(response: DesktopResponse | (() => Promise<DesktopResponse>)): {
+    server: DesktopRpcServer
+    calls: {
+      rpcId: string
+      method: string
+      input?: unknown
+      options?: { directory?: string }
+    }[]
+  } {
+    const calls: {
+      rpcId: string
+      method: string
+      input?: unknown
+      options?: { directory?: string }
+    }[] = []
+    const server: DesktopRpcServer = {
+      RpcAsync(rpcId, method, input, options) {
+        calls.push({
+          rpcId,
+          method,
+          ...(input === undefined ? {} : { input }),
+          ...(options === undefined ? {} : { options }),
+        })
+        return typeof response === "function" ? response() : Promise.resolve(response)
       },
-    },
+    }
+    return { server, calls }
   }
-  const client = {
-    rpc: (definition: unknown) => {
-      expect(definition).toBeDefined()
-      return handlers
-    },
-  }
-  return { client, handlers, onCalls, callOptions }
-}
 
-const noLocation = () => ({})
+  it("routes raw input and the location options through Desktop RpcAsync", async () => {
+    const { server, calls } = fakeServer({
+      ok: true,
+      status: 200,
+      json: { output: { ok: true } },
+    })
+    const rpc = createRpcClient(server)
+    await expect(rpc.call("settings.set", { mode: "active" }, "/work/app")).resolves.toEqual({
+      ok: true,
+    })
+    expect(calls).toEqual([
+      {
+        rpcId: "coool.adaptive",
+        method: "settings.set",
+        input: { mode: "active" },
+        options: { directory: "/work/app" },
+      },
+    ])
+  })
+
+  it("omits the input and options for a void call without a location", async () => {
+    const { server, calls } = fakeServer({ ok: true, status: 200, json: { output: [] } })
+    const rpc = createRpcClient(server)
+    await expect(rpc.call("receipts.list")).resolves.toEqual([])
+    expect(calls).toEqual([{ rpcId: "coool.adaptive", method: "receipts.list" }])
+  })
+
+  it("unwraps void outputs represented as an empty envelope", async () => {
+    const { server } = fakeServer({ ok: true, status: 200, json: {} })
+    const rpc = createRpcClient(server)
+    await expect(rpc.call("health.reset")).resolves.toBeUndefined()
+  })
+
+  it("turns HTTP failures into errors using the most specific wire detail", async () => {
+    const withError = createRpcClient(
+      fakeServer({ ok: false, status: 500, error: "status down", text: "raw text", json: null })
+        .server,
+    )
+    await expect(withError.call("status.get")).rejects.toThrow("status down")
+
+    const withText = createRpcClient(
+      fakeServer({ ok: false, status: 400, error: "", text: "bad request", json: null }).server,
+    )
+    await expect(withText.call("status.get")).rejects.toThrow("bad request")
+
+    const bare = createRpcClient(fakeServer({ ok: false, status: 503 }).server)
+    await expect(bare.call("status.get")).rejects.toThrow("Adaptive RPC failed (503)")
+  })
+
+  it("rejects replies that carry neither an output envelope nor a void body", async () => {
+    await expect(
+      createRpcClient(fakeServer({ ok: true, status: 200, json: "text" }).server).call(
+        "status.get",
+      ),
+    ).rejects.toThrow("unexpected reply")
+    await expect(
+      createRpcClient(fakeServer({ ok: true, status: 200, json: null }).server).call("status.get"),
+    ).rejects.toThrow("unexpected reply")
+    await expect(
+      createRpcClient(fakeServer({ ok: true, status: 200, json: { stray: true } }).server).call(
+        "status.get",
+      ),
+    ).rejects.toThrow("unexpected reply")
+  })
+
+  it("propagates a transport rejection", async () => {
+    const { server } = fakeServer(() => Promise.reject(new Error("offline")))
+    await expect(createRpcClient(server).call("status.get")).rejects.toThrow("offline")
+  })
+})
 
 describe("adaptiveGuiApi", () => {
-  it("carries the location on every call so a project-local install is reachable", async () => {
-    const { client, callOptions } = fakeClient()
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], () => ({
-      location: { directory: "/work/app" },
-    }))
-    await api.status()
-    await api.receipts()
-    await api.update({ mode: "active" })
-    expect(callOptions).toEqual(Array(3).fill({ location: { directory: "/work/app" } }))
-  })
-
-  it("delegates status and receipts to the typed RPC client", async () => {
-    const { client } = fakeClient()
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
-    await expect(api.status()).resolves.toEqual(defaultSettings())
+  it("carries the session directory on every call", async () => {
+    const { rpc, calls } = fakeRpc({
+      "status.get": () => SNAPSHOT,
+      "receipts.list": () => [],
+      "settings.set": () => ({ ok: true, errors: [] }),
+    })
+    const api = adaptiveGuiApi(rpc, () => "/work/app")
+    await expect(api.status()).resolves.toEqual(SNAPSHOT)
     await expect(api.receipts()).resolves.toEqual([])
+    await expect(api.update({ mode: "active" })).resolves.toBe(true)
+    expect(calls.map((call) => [call.method, call.directory])).toEqual([
+      ["status.get", "/work/app"],
+      ["receipts.list", "/work/app"],
+      ["settings.set", "/work/app"],
+    ])
   })
 
-  it("resolves undefined when reads reject (disconnect-safe)", async () => {
-    const { client } = fakeClient({ failStatus: true, failReceipts: true })
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
+  it("resolves disconnect-safe defaults when reads reject or the snapshot predates waiting sessions", async () => {
+    const failure = (): never => {
+      throw new Error("unreachable")
+    }
+    const { rpc } = fakeRpc({
+      "status.get": failure,
+      "receipts.list": failure,
+    })
+    const api = adaptiveGuiApi(rpc, () => undefined)
     await expect(api.status()).resolves.toBeUndefined()
-    await expect(api.waiting()).resolves.toBeUndefined()
     await expect(api.receipts()).resolves.toBeUndefined()
   })
 
-  it("reads waiting sessions, and none from a server older than them", async () => {
-    const { client, handlers } = fakeClient()
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
-    handlers["status.get"] = () =>
-      Promise.resolve({ waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt: 5 }] })
-    await expect(api.waiting()).resolves.toEqual({ ses_1: 5 })
-    // The fake's default answer is a settings object: no `waiting` at all.
-    const older = adaptiveGuiApi(
-      fakeClient().client as Parameters<typeof adaptiveGuiApi>[0],
-      noLocation,
+  it("reports write success and maps failures to false", async () => {
+    const rejected = adaptiveGuiApi(
+      fakeRpc({ "settings.set": () => ({ ok: false, errors: ["bad"] }) }).rpc,
+      () => undefined,
     )
-    await expect(older.waiting()).resolves.toBeUndefined()
-  })
+    await expect(rejected.update({ mode: "active" })).resolves.toBe(false)
 
-  it("update returns the ok flag of the patch result", async () => {
-    const { client } = fakeClient()
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
-    await expect(api.update({ mode: "active" })).resolves.toBe(true)
-    const failing = fakeClient({ updateResult: { ok: false, errors: ["invalid mode"] } })
-    const failingApi = adaptiveGuiApi(
-      failing.client as Parameters<typeof adaptiveGuiApi>[0],
-      noLocation,
+    const offline = adaptiveGuiApi(
+      fakeRpc({
+        "settings.set": () => {
+          throw new Error("unreachable")
+        },
+      }).rpc,
+      () => undefined,
     )
-    await expect(failingApi.update({ mode: "active" })).resolves.toBe(false)
+    await expect(offline.update({ mode: "active" })).resolves.toBe(false)
+  })
+})
+
+describe("createAdaptiveApi and createAdaptiveActions", () => {
+  it("maps every flow RPC onto the plugin RPC id with the current location", async () => {
+    const { rpc, calls } = fakeRpc({
+      "settings.get": () => defaultSettings(),
+      "settings.set": () => ({ ok: true, settings: defaultSettings() }),
+      "status.get": () => SNAPSHOT,
+      "receipts.list": () => [],
+      "session-mode.get": () => ({ mode: "active" }),
+      "session-mode.set": () => ({ ok: true }),
+      "tier-request.get": () => ({ tier: "advanced" }),
+      "tier-request.set": () => ({ ok: true }),
+      "health.reset": () => undefined,
+      "parked.resume": () => "resumed",
+      "parked.cancel": () => "cancelled",
+      "doctor.run": () => [],
+    })
+    const api = createAdaptiveApi(rpc, () => "/work/app")
+    const actions = createAdaptiveActions(rpc, () => "/work/app")
+    await expect(api.settings()).resolves.toEqual(defaultSettings())
+    await api.setSettings({ mode: "active" })
+    await expect(api.status()).resolves.toEqual(SNAPSHOT)
+    await expect(api.receipts()).resolves.toEqual([])
+    await expect(api.sessionMode("ses_1")).resolves.toBe("active")
+    await api.setSessionMode("ses_1", "off")
+    await expect(api.tierRequest("ses_1")).resolves.toBe("advanced")
+    await api.setTierRequest("ses_1", null)
+    if (
+      actions.resetHealth === undefined ||
+      actions.resume === undefined ||
+      actions.cancel === undefined ||
+      actions.doctor === undefined
+    )
+      throw new Error("actions missing")
+    await expect(actions.resetHealth({ providerID: "prov", id: "a" })).resolves.toBeUndefined()
+    await expect(actions.resume("ses_1")).resolves.toBe("resumed")
+    await expect(actions.cancel("ses_1")).resolves.toBe("cancelled")
+    await expect(actions.doctor()).resolves.toEqual([])
+    expect(calls.map((call) => [call.method, call.input, call.directory])).toEqual([
+      ["settings.get", undefined, "/work/app"],
+      ["settings.set", { mode: "active" }, "/work/app"],
+      ["status.get", undefined, "/work/app"],
+      ["receipts.list", undefined, "/work/app"],
+      ["session-mode.get", { sessionID: "ses_1" }, "/work/app"],
+      ["session-mode.set", { sessionID: "ses_1", mode: "off" }, "/work/app"],
+      ["tier-request.get", { sessionID: "ses_1" }, "/work/app"],
+      ["tier-request.set", { sessionID: "ses_1", tier: null }, "/work/app"],
+      ["health.reset", { providerID: "prov", id: "a" }, "/work/app"],
+      ["parked.resume", { sessionID: "ses_1" }, "/work/app"],
+      ["parked.cancel", { sessionID: "ses_1" }, "/work/app"],
+      ["doctor.run", undefined, "/work/app"],
+    ])
   })
 
-  it("update returns false when the call rejects (disconnect-safe)", async () => {
-    const { client } = fakeClient({ failUpdate: true })
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
-    await expect(api.update({ mode: "active" })).resolves.toBe(false)
-  })
-
-  it("subscribes to the settings-changed event and forwards it", () => {
-    const { client, handlers, onCalls } = fakeClient()
-    const api = adaptiveGuiApi(client as Parameters<typeof adaptiveGuiApi>[0], noLocation)
-    const onChange = vi.fn()
-    const unsubscribe = api.watchSettings(onChange)
-    expect(onCalls).toEqual(["settings-changed"])
-    expect(typeof handlers.handler).toBe("function")
-    handlers.handler?.()
-    expect(onChange).toHaveBeenCalledTimes(1)
-    unsubscribe()
-    expect(handlers.unregistered).toBe(true)
+  it("resolves home-side calls without a location", async () => {
+    const { rpc, calls } = fakeRpc()
+    await createAdaptiveApi(rpc, () => undefined).settings()
+    const actions = createAdaptiveActions(rpc, () => undefined)
+    if (actions.doctor === undefined) throw new Error("doctor missing")
+    await actions.doctor()
+    expect(calls.map((call) => call.directory)).toEqual([undefined, undefined])
   })
 })

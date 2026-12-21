@@ -23,7 +23,7 @@
       "import": "./dist/rpc.js",
       "types": "./dist/rpc.d.ts"
     },
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./dist/gui/plugin.toml"
   },
   "files": [
     "dist",
@@ -35,7 +35,7 @@
   },
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "tsdown && vite build --config guiconfig.ts",
+    "build": "tsdown && vite-node scripts/build-gui.ts",
     "pack:check": "vite-node ../../scripts/pack-check.ts --pkg opencode",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check": "npm --prefix ../.. run check -- --pkg opencode",
@@ -46,6 +46,7 @@
     "plugin-test": "opencode-plugin-test",
     "e2e:web": "playwright test",
     "e2e:gui": "vitest run --config test/e2e-gui/vitest.config.ts --coverage",
+    "e2e:desktop": "npm run build && vitest run --config test/e2e-desktop/vitest.config.ts",
     "e2e:tui": "termwright test -- --config test/e2e-tui/vitest.config.ts",
     "traceability": "vite-node ../../scripts/traceability.ts --pkg opencode",
     "verify:release": "npm run verify"
@@ -59,10 +60,12 @@
   },
   "devDependencies": {
     "@coool/opencode-plugin-test": "github:Hacklone/opencode-plugin-test",
-    "@opencode/plugin": "2.2.5",
+    "@opencode/client": "^2.6.4",
+    "@opencode/plugin": "^2.6.4",
     "@opentui/core": "^0.8.1",
     "@opentui/solid": "^0.8.1",
     "@playwright/test": "^1.64.1",
+    "esbuild": "^0.25.12",
     "jsdom": "^25.0.1",
     "solid-js": "^1.9.18",
     "termwright": "^0.7.7",

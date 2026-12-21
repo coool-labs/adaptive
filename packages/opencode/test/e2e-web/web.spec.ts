@@ -1,8 +1,7 @@
 /**
  * Web E2E journeys over the real OpenCode web UI (ADP-042): connection,
- * first-install state, host settings navigation, plugin visibility, and the
- * documented platform limitation that plugin GUI surfaces do not mount in
- * the browser-served app (GOAL.md escape-hatch rule).
+ * first-install state, host settings navigation, plugin visibility and the
+ * enabled plugin GUI settings page, plus the plugin RPC bridge.
  *
  * Semantic locators only (roles + accessible names); zero retries per
  * playwright.config.ts.
@@ -10,34 +9,68 @@
 // covers: ["ADP-035", "ADP-042"]
 import { expect, test, type Page } from "@playwright/test"
 import { HOST_PASSWORD, startHost } from "../runtime-e2e/helpers.js"
-import { connect, hostUrl, rpc, rpcRaw } from "./app.js"
+import {
+  clickElement,
+  connect,
+  goHome,
+  hostUrl,
+  rpc,
+  rpcRaw,
+  typeInto,
+  waitForPluginEnabled,
+} from "./app.js"
 
 /** Open the host settings from the home view, on either viewport layout. */
 const openSettings = async (page: Page): Promise<void> => {
   const settings = page.getByRole("button", { name: "Settings" })
   if (await settings.isVisible().catch(() => false)) {
-    await settings.click()
-  } else {
-    // Narrow layout: Settings lives in the banner "Tabs" dialog (the
-    // Projects drawer only offers All projects / Add project).
-    await page.getByRole("banner").getByRole("button", { name: "Tabs" }).click()
-    await settings.click()
+    await clickElement(settings)
+    await page.waitForTimeout(500)
+    return
   }
+  // Narrow layout: Settings lives in the banner "Tabs" dialog (the
+  // Projects drawer only offers All projects / Add project).
+  const tabs = page.getByRole("button", { name: "Tabs" }).first()
+  if (await tabs.isVisible().catch(() => false)) {
+    await clickElement(tabs)
+  } else {
+    await goHome(page)
+    if (!(await settings.isVisible().catch(() => false))) await clickElement(tabs)
+  }
+  await clickElement(settings)
+  await page.waitForTimeout(500)
 }
 
 /**
  * Reach a settings tab on either viewport layout: click the tab when the
- * tablist is rendered, else navigate to the tab's URL route (the narrow
- * layout collapses the tablist but still renders each panel).
+ * tablist is rendered, or open the collapsed settings menu at narrow width.
  */
 const openSettingsTab = async (page: Page, tab: string): Promise<void> => {
   await openSettings(page)
-  const tabButton = page.getByRole("tab", { name: tab })
+  const settingsRegion = page.getByRole("region", { name: "Settings" })
+  const tabButton = settingsRegion.getByRole("tab", { name: tab })
   if (await tabButton.isVisible().catch(() => false)) {
-    await tabButton.click()
+    await clickElement(tabButton)
     return
   }
-  await page.goto(`${hostUrl()}/settings?tab=${tab.toLowerCase()}`)
+  const menu = page.getByRole("menu", { name: "Settings" })
+  if (!(await menu.isVisible().catch(() => false))) {
+    const heading = await settingsRegion.getByRole("heading", { level: 1 }).textContent()
+    const label = heading?.trim() ?? ""
+    if (label.length === 0) throw new Error("settings current tab button missing")
+    await clickElement(page.getByRole("button", { name: label, exact: true }))
+  }
+  await menu.waitFor({ state: "visible" })
+  const item = menu.getByRole("menuitem", { name: tab, exact: true })
+  const present = await item
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(() => true)
+    .catch(() => false)
+  if (present) {
+    await clickElement(item)
+  } else {
+    await page.keyboard.press("Escape")
+  }
 }
 
 test.describe("connection journeys", () => {
@@ -51,19 +84,26 @@ test.describe("connection journeys", () => {
 
   test("a wrong password is an error state, not a silent failure", async ({ page }) => {
     await page.goto(hostUrl())
-    await page.getByRole("button", { name: "Use password" }).click()
-    await page.getByRole("textbox", { name: "Password" }).fill("not-the-password")
-    await page.getByRole("button", { name: "Connect" }).click()
-    await expect(page.getByRole("textbox", { name: "Password" })).toBeVisible()
+    await clickElement(page.getByRole("button", { name: "Use password" }))
+    const field = page.getByRole("textbox", { name: "Password", exact: true })
+    await typeInto(field, "not-the-password")
+    await clickElement(page.getByRole("button", { name: "Connect" }))
+    await expect(field).toBeVisible()
     await expect(page.getByRole("complementary", { name: "Projects" })).toBeHidden()
   })
 
   test("the connect form is keyboard-operable", async ({ page }) => {
     await page.goto(hostUrl())
-    await page.getByRole("button", { name: "Use password" }).click()
-    await page.getByRole("textbox", { name: "Password" }).pressSequentially(HOST_PASSWORD)
+    await clickElement(page.getByRole("button", { name: "Use password" }))
+    await clickElement(page.getByRole("textbox", { name: "Password", exact: true }))
+    await page.keyboard.type(HOST_PASSWORD)
     await page.keyboard.press("Enter")
-    await expect(page.getByText("Nothing here yet")).toBeVisible()
+    await expect(
+      page
+        .getByRole("button", { name: "Home" })
+        .or(page.getByRole("button", { name: "Tabs" }))
+        .first(),
+    ).toBeVisible()
   })
 })
 
@@ -72,11 +112,11 @@ test.describe("settings surfaces", () => {
     await connect(page, HOST_PASSWORD)
     await openSettings(page)
     if (test.info().project.name === "chromium-narrow") {
-      // The tablist is collapsed at narrow width; every tab still renders
-      // its panel through the URL route.
-      for (const tab of ["providers", "models", "extensions"]) {
-        await page.goto(`${hostUrl()}/settings?tab=${tab}`)
-        await expect(page.getByRole("tabpanel").first()).toBeVisible()
+      // The tablist is collapsed into the current-tab menu at narrow width.
+      await clickElement(page.getByRole("button", { name: "Preferences", exact: true }))
+      const menu = page.getByRole("menu", { name: "Settings" })
+      for (const tab of ["Providers", "Models", "Extensions"]) {
+        await expect(menu.getByRole("menuitem", { name: tab, exact: true })).toBeVisible()
       }
       return
     }
@@ -88,9 +128,9 @@ test.describe("settings surfaces", () => {
   test("the models catalog search finds the fake provider's model", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
     await openSettingsTab(page, "Models")
-    const search = page.getByRole("searchbox", { name: "Search models" })
+    const search = page.getByRole("textbox", { name: "Search models" })
     await expect(search).toBeVisible()
-    await search.fill("fake")
+    await typeInto(search, "fake")
     await expect(page.getByRole("switch", { name: "Fake Model" })).toBeVisible()
     await expect(page.getByRole("switch", { name: "Fake Model" })).toBeChecked()
   })
@@ -98,18 +138,18 @@ test.describe("settings surfaces", () => {
   test("the models catalog search shows its empty state for unknown models", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
     await openSettingsTab(page, "Models")
-    const search = page.getByRole("searchbox", { name: "Search models" })
+    const search = page.getByRole("textbox", { name: "Search models" })
     await expect(search).toBeVisible()
-    await search.fill("no-such-model-xyz")
+    await typeInto(search, "no-such-model-xyz")
     await expect(
-      page.getByRole("status", { name: 'No results for "no-such-model-xyz"' }),
+      page.getByText('No results for "no-such-model-xyz"', { exact: true }),
     ).toBeVisible()
   })
 
   test("the packed Adaptive plugin is listed under Extensions > Plugins", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
     await openSettingsTab(page, "Extensions")
-    await page.getByRole("tab", { name: "Plugins" }).click()
+    await clickElement(page.getByRole("tab", { name: "Plugins" }))
     await expect(page.getByText("coool.adaptive").first()).toBeVisible()
   })
 
@@ -117,7 +157,9 @@ test.describe("settings surfaces", () => {
     await connect(page, HOST_PASSWORD)
     await openSettings(page)
     await expect(page.getByRole("button", { name: "Back to app" })).toBeVisible()
-    await expect(page.getByRole("tabpanel")).toBeVisible()
+    await expect(
+      page.getByRole("region", { name: "Settings" }).or(page.getByRole("tabpanel")).first(),
+    ).toBeVisible()
   })
 })
 
@@ -138,15 +180,16 @@ test.describe("server disconnect", () => {
       if (pid === undefined) throw new Error("host pid missing")
       process.kill(pid, "SIGKILL")
       const addProject = page.getByRole("button", { name: "Add project" }).first()
-      if (!(await addProject.isVisible().catch(() => false))) {
-        // Narrow layout: Add project lives in the Projects drawer.
-        await page
-          .getByRole("button", { name: "Projects" })
-          .click()
-          .catch(() => undefined)
+      if (test.info().project.name === "chromium-narrow") {
+        // Narrow layout: Add project lives in the Projects drawer and the
+        // disconnected host disables it instead of opening the folder dialog.
+        await clickElement(page.getByRole("button", { name: "Projects" }))
+        await expect(addProject).toBeVisible()
+        await expect(addProject).toBeDisabled()
+        return
       }
-      await addProject.click().catch(() => undefined)
-      await expect(page.getByText("An error occurred while loading the application")).toBeVisible({
+      await clickElement(addProject).catch(() => undefined)
+      await expect(page.getByText("Unable to read this folder")).toBeVisible({
         timeout: 30_000,
       })
     } finally {
@@ -155,16 +198,14 @@ test.describe("server disconnect", () => {
   })
 })
 
-test.describe("plugin GUI mount limitation (2.2.5)", () => {
-  test("no Adaptive settings surface mounts in the browser-served app", async ({ page }) => {
+test.describe("plugin GUI in browser web app", () => {
+  test("enabling the plugin mounts the Adaptive settings page", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
-    await openSettingsTab(page, "Adaptive")
-    // Limitation canary: the plugin registers a settings page and a command,
-    // but the web app mounts plugin GUIs only through the desktop shell's
-    // bridge. If a host upgrade starts mounting them, this fails and the
-    // real settings journeys belong here (see TEST_STRATEGY §Web E2E).
-    await expect(page.getByRole("tab", { name: "Adaptive" })).toHaveCount(0)
-    await expect(page.getByText("OpenCode Adaptive")).toHaveCount(0)
+    await waitForPluginEnabled(page)
+    await openSettingsTab(page, "OpenCode Adaptive")
+    await expect(page.getByText("Global operating mode")).toBeVisible()
+    await expect(page.getByText("observe (current)").first()).toBeVisible()
+    await expect(page.getByText("No decisions recorded yet.")).toBeVisible()
   })
 })
 

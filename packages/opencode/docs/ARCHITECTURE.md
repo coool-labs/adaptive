@@ -30,12 +30,15 @@ src/
     parked-work/     durable parked units
   rpc/               typed RPC contracts shared by surfaces
   ui/
-    flow/            /adaptive dialog flow + view models, shared by TUI and GUI (host-agnostic)
-    gui/             GUI host adapters: RPC client, dialog view, models, settings page (view layer only)
+    copy.ts          host copy (defer explanations) shared by TUI and Desktop GUI
+    gui/             Desktop GUI window half: structural host mirrors (host.ts), typed RPC transport/adapter (rpc.ts, api.ts), dialog flow adapter (flow.ts), Psychoscript registration and settings-page view (desktop.ts), pure view models (view.ts)
   index.ts           server plugin wiring
   tui.tsx            TUI entrypoint (dialog-driven; one JSX exception: the footer status chip, rendered through host UI slots with @opentui/solid — the host's own slot pattern)
-  gui.tsx            GUI entrypoint
   rpc.ts             RPC entrypoint
+scripts/
+  build-gui.ts       bundles the Desktop window half to dist/gui/init.js and writes plugin.toml + plugin.schema.json
+  gui-entry.ts       CommonJS entry bundled for the Psychoscript folder (requires host @opencode/plugin and @opencode/ui)
+  gui-manifest.ts    build-time plugin.toml renderer (contract 1.22)
 ```
 
 Dependency rules: `core` imports nothing from `adapters`/`ui`/`state`; `scheduler` is pure (clock and inventory injected); `ui/*` never implements routing; only `adapters/opencode` touches `@opencode/plugin` APIs.
@@ -76,7 +79,7 @@ All durable state goes through `ctx.storage` (OpenCode-owned, survives restart),
 
 ## Server / TUI / GUI / RPC boundaries
 
-Typed RPC (`rpc/`) is the only channel: settings get/set, status/health snapshot, receipts list, mode/tier/pin actions. TUI and GUI hold no local settings state; they render server snapshots and stream updates (`settings.changed`, `health.updated` events). Server restart ⇒ surfaces re-fetch on reconnect; GUI handles disconnect gracefully (ADP-034).
+Typed RPC (`rpc/`) is the only channel: settings get/set, status/health snapshot, receipts list, mode/tier/pin actions. TUI and Desktop GUI hold no local settings state; they render server snapshots and stream updates (`settings-changed`, `session-mode-changed`, `tier-request-changed` events). Server restart ⇒ surfaces re-fetch on reconnect; the Desktop adapter handles disconnect gracefully (ADP-034). The Desktop GUI is a Psychoscript window half (`dist/gui/init.js` + `plugin.toml`, contract 1.22): the server exposes the package's `./gui-experimental` manifest descriptor through `/api/plugin/gui`, and the window registers a native Settings page, the `/adaptive` command, a composer waiting pill and a table dialog over the host's structural services (the same `/adaptive` controller as the TUI).
 
 ## Capacity sensor boundary
 
@@ -103,7 +106,7 @@ Stateless in memory: health, parked work, settings, receipts are rebuilt from st
 
 ## Experimental API isolation
 
-All experimental surfaces (`experimental.idle`, `experimental.ws.*`, GUI surface) are reachable only from `adapters/opencode` and `ui/gui`, each behind a narrow interface documented as experimental in code; core modules compile and test without them.
+All experimental surfaces (`experimental.idle`, `experimental.ws.*`, Desktop GUI host surface) are reachable only from `adapters/opencode` and `ui/gui`, each behind a narrow structural interface documented as experimental in code; core modules compile and test without them.
 
 ## Privacy and threat model
 

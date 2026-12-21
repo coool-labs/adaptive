@@ -6,11 +6,14 @@ import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
 import type { StatusSnapshot, TierResourceStatus } from "../../../src/rpc.js"
 import {
   DISCONNECTED_ROW_ID,
+  footerChip,
   modeChoices,
   parseModeValue,
+  parseSessionMode,
   receiptLines,
   statusRows,
 } from "../../../src/ui/gui/view.js"
+import { waitingLabel } from "@coool/adaptive-core/flow/waiting"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 
 function ref(providerID: string, id: string): ModelRef {
@@ -199,5 +202,62 @@ describe("properties", () => {
       }),
       { numRuns: 20 },
     )
+  })
+})
+
+describe("footerChip", () => {
+  const now = 1_000_000
+
+  it("prefers a waiting wait over the mode and handles null/absent waits", () => {
+    const resumeAt = now + 3_600_000
+    expect(
+      footerChip({
+        mode: "active",
+        override: "off",
+        resumeAt,
+        configured: true,
+        now,
+      }),
+    ).toEqual({ text: `Adaptive · ${waitingLabel(resumeAt, now)}`, tone: "warning" })
+    expect(
+      footerChip({ mode: "active", override: null, resumeAt: null, configured: true, now }),
+    ).toEqual({ text: "Adaptive · active", tone: "success" })
+    expect(
+      footerChip({
+        mode: "active",
+        override: undefined,
+        resumeAt: undefined,
+        configured: true,
+        now,
+      }),
+    ).toEqual({ text: "Adaptive · active", tone: "success" })
+  })
+
+  it("maps every mode, respects overrides, setup hint and missing status", () => {
+    expect(
+      footerChip({ mode: "observe", override: null, resumeAt: null, configured: true, now }),
+    ).toEqual({ text: "Adaptive · observe" })
+    expect(
+      footerChip({ mode: "off", override: null, resumeAt: null, configured: true, now }),
+    ).toEqual({ text: "Adaptive · off", tone: "danger" })
+    expect(
+      footerChip({ mode: "active", override: "off", resumeAt: null, configured: true, now }),
+    ).toEqual({ text: "Adaptive · off", tone: "danger" })
+    expect(
+      footerChip({ mode: "active", override: null, resumeAt: null, configured: false, now }),
+    ).toEqual({ text: "Adaptive · run /adaptive to set up", tone: "warning" })
+    expect(
+      footerChip({ mode: null, override: null, resumeAt: null, configured: true, now }),
+    ).toBeNull()
+  })
+})
+
+describe("parseSessionMode", () => {
+  it("accepts valid modes and treats absent or bogus replies as following global", () => {
+    expect(parseSessionMode("active")).toBe("active")
+    expect(parseSessionMode("off")).toBe("off")
+    expect(parseSessionMode("bogus")).toBeNull()
+    expect(parseSessionMode(null)).toBeNull()
+    expect(parseSessionMode(42)).toBeNull()
   })
 })

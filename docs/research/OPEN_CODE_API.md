@@ -1,5 +1,7 @@
 # OpenCode v2 API research (verified against local host v2.2.5)
 
+> **Update — OpenCode 2.6.4 Desktop GUI:** the legacy `@opencode/plugin/gui` CommonJS/Solid GUI surface documented below was removed in 2.6.4. Desktop now loads Psychoscript GUI plugins from a `plugin.toml` manifest (contract 1.22) exported as `./gui-experimental` (this package: `./dist/gui/plugin.toml`, with `init.js` and the host schema beside it). See “Desktop GUI plugins (2.6.4 Psychoscript)” at the end of this file. Server/TUI/RPC notes above remain valid where not superseded.
+
 Sources: official docs (opencode.ai/v2/docs), `@opencode/plugin@2.2.5` and
 `@opencode/client@2.2.5` type definitions installed from npm, `@opencode/schema`
 runtime schemas introspected with node. Every claim below was verified in the
@@ -16,7 +18,7 @@ A v2 plugin package declares exports:
   "exports": {
     ".": "./src/index.ts", // server part (runs inside opencode serve)
     "./tui": "./src/tui.tsx", // TUI part (Solid JSX / OpenTUI)
-    "./gui-experimental": "./dist/gui-experimental.cjs", // GUI part (prebuilt CJS)
+    "./gui-experimental": "./dist/gui/plugin.toml", // Desktop GUI part (Psychoscript manifest + folder)
     "./rpc": "./src/rpc.ts", // RPC contract shared with clients
   },
   "dependencies": { "@opencode/plugin": "..." },
@@ -211,8 +213,9 @@ onTrigger, side?, selection?}]` — enough to build tier/model pickers with
 6. **`session.switchModel` is public** and `session.model.selected` events
    surface both manual and Adaptive switches; manual-intent detection must
    distinguish plugin-issued switches (we tag them in our own state).
-7. **GUI API is experimental** and the GUI part must be a single prebuilt CJS
-   bundle; the TUI reads `cli.json`, the desktop app `opencode.json(c)`.
+7. **GUI API is experimental:** 2.2.5 used a single prebuilt CJS bundle, while
+   2.6.4 Desktop uses Psychoscript `plugin.toml` manifests (below). The TUI
+   reads `cli.json`, the desktop app `opencode.json(c)`.
 8. **`@coool/opencode-plugin-test` is not on the npm registry**; install from
    the GitHub ref. `options` in its config do not reach plugin `setup()`.
 9. **Minimum supported version 2.2.1** (goal) — the hook/event surfaces used
@@ -220,3 +223,16 @@ onTrigger, side?, selection?}]` — enough to build tier/model pickers with
 10. **V1 plugin API** (`@opencode-ai/plugin`, hooks like `chat.params`) is the
     pre-2.0 path; v2 Promise plugins are the target. Dual V1/V2 support is
     possible but not required for minimum 2.2.1.
+
+## Desktop GUI plugins (2.6.4 Psychoscript)
+
+Verified against local OpenCode Desktop/CLI 2.6.4 and `@opencode/plugin@2.6.4`.
+
+- **Package target:** export `"./gui-experimental": "./dist/gui/plugin.toml"` (no dual CJS export). The server resolves the target to a folder, requires `plugin.toml` inside the package, marks `features.gui: true`, and exposes a descriptor `{ directory, manifest, revision, options }` from `GET /api/plugin/gui?id=<server plugin id>`. The legacy `./gui-experimental` `.cjs` bundle now logs `legacy Electron .cjs GUI bundle is no longer supported; migrate to Psychoscript plugin.toml` and is ignored.
+- **Manifest (`plugin.toml`, contract 1.22):** `id` (lowercase letters/digits/hyphens), `name`, `version` (semver), `contract`, optional `description`, `entry` (window half, default `init.js`), `app` (app half), `os`, `channels`, `capabilities`, `authors`, `homepage`, `license`, `stores`, `settings_search`. Third-party/package plugins are default-deny for privileged capabilities; this plugin declares `server-rpc` to call its server plugin RPC. Point `#:schema` at the bundled `plugin.schema.json` for TOML validation.
+- **Window half:** CommonJS-style module exporting `require("@opencode/plugin").defineWindow((ctx) => { ... })`. Host modules `@opencode/plugin` and `@opencode/ui` (alias `@rune/ui`) are provided; relative local modules use `require("./...")`. JSX/TS/TSX are supported via the host transform (`__rune_jsx`/`__rune_frag`); language features are a restricted JavaScript subset (no private class members/custom symbols, no TS enums/namespaces/decorators). Plain JS modules bundled into one `init.js` avoid host build dependencies.
+- **Services used here:** `ctx.GetService("Sessions"|"Servers"|"Models"|"Dialog"|"Toast"|"Server"|"System")`; declarative UI through `require("@opencode/ui")` (`col`, `row`, `box`, `text`, `settingsList`, `settingsRow`, `select`, `badge`, `button`, `dialogHeader`) with `view.Memo(key, version, build)`; signals via `ctx.CreateSignal()` and host `Signal.Connect(...)`; declarative registrations `ctx.AddSettingsPage`, `ctx.AddCommand`, `ctx.AddDialog`, `ctx.AddComposerPill`, cleaned up on `ctx.Disposing`.
+- **RPC:** the adapter calls plugin RPC through `Server.RpcAsync(rpcId, method, input, { directory })`, which requires `server-rpc` (or `server-write`) and returns `ServerResponse` with `json` envelope `{ output }` (`{}` for void methods). `Server.RequestAsync("GET", "/api/model?location...")` returns the full model catalog with `variants`, which `Models.List()` summaries omit.
+- **Events:** `Server.OnEvent("rpc.<rpcId>.<event>")` / prefix fires for RPC events; `Server.Connected` tracks live server connectivity; `Sessions.RoutedChanged` fires on route/session changes. The desktop host renders the registered contributions and reloads them on `ctx.CreateSignal().Fire()` / host events.
+- **Packaging/build:** bundle `scripts/gui-entry.ts` with esbuild to `dist/gui/init.js` (external `@opencode/plugin`, `@opencode/ui`), write versioned `dist/gui/plugin.toml` and copy `@opencode/plugin/gui-experimental/plugin.schema.json` to `dist/gui/plugin.schema.json`. Package `files: ["dist", ...]`; pack-check requires `package/dist/gui/plugin.toml` and `package/dist/gui/init.js`.
+- **Browser web UI (verified on 2.6.6):** the browser-served app also discovers the Psychoscript GUI manifest. After its plugin-enable prompt is accepted (`Settings → Plugins` capability `server-rpc`), the **OpenCode Adaptive** settings page appears in Settings; it renders on the Rune canvas and exposes an accessibility DOM mirror. The plugin slash command `/adaptive` is Desktop-oriented; `/web-adaptive` remains the in-composer web command.

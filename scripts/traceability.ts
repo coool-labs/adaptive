@@ -46,9 +46,8 @@ const NOT_E2E_APPLICABLE: Readonly<Record<string, string>> = {
   "ADP-027":
     "auxiliary requests have no runtime observation surface; title calls are host-internal",
   "ADP-032":
-    "first-install invitation lives in TUI/GUI surfaces that cannot mount on 2.2.5 (documented limitation)",
+    "first-install invitation is a client-surface journey covered by the TUI/GUI harness suites, not a server runtime scenario",
   "ADP-033": "TUI dialog journeys unreachable on 2.2.5 — canary-documented limitation",
-  "ADP-034": "GUI SettingsPage is desktop-bridge-only on 2.2.5 (documented limitation)",
   "ADP-037": "the coverage gate itself",
   "ADP-038": "property/state-machine tests",
   "ADP-039": "fake-provider fixture unit tests",

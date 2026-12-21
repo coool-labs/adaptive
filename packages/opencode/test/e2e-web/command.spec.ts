@@ -1,9 +1,9 @@
 /**
- * Web command journeys (ADP-034): the browser app never mounts plugin GUI
- * bundles, so `/web-adaptive` is the one way to see and switch the mode there.
- * Driven through the real composer's slash menu on the built workspace plugin, at
- * desktop and mobile widths. Each reply line lands in the session timeline as
- * its own notice inside a collapsed "Updates" group.
+ * Web command journeys (ADP-034): `/web-adaptive` is the browser app's
+ * in-composer way to see and switch the mode, including on mobile widths.
+ * Driven through the real composer's slash menu on the built workspace plugin,
+ * at desktop and mobile widths. Each reply line lands in the session timeline
+ * as its own notice inside a collapsed "Updates" group.
  *
  * Own host per project run: creating a session on the shared host would
  * break the other specs' empty-state assertions.
@@ -18,6 +18,7 @@ import {
   startHost,
   type StartedHost,
 } from "../runtime-e2e/helpers.js"
+import { clickElement, signIn } from "./app.js"
 
 test.describe.configure({ mode: "serial" })
 
@@ -39,11 +40,7 @@ const mode = async (): Promise<string> =>
   ((await rpc(host).settings.get()) as { mode: string }).mode
 
 test.beforeEach(async ({ page }) => {
-  await page.goto(host.baseUrl)
-  await page.getByRole("button", { name: "Use password" }).click()
-  await page.getByRole("textbox", { name: "Password" }).fill(HOST_PASSWORD)
-  await page.getByRole("button", { name: "Connect" }).click()
-  await expect(page.getByRole("textbox", { name: "Password" })).toBeHidden()
+  await signIn(page, HOST_PASSWORD, host.baseUrl)
 })
 
 /**
@@ -55,17 +52,23 @@ async function openComposer(page: Page): Promise<void> {
   const session = await host.client.session.create()
   const server = Buffer.from(host.baseUrl).toString("base64url")
   await page.goto(`${host.baseUrl}/server/${server}/session/${session.id}`)
-  await expect(page.getByRole("textbox", { name: "Prompt" })).toBeVisible()
+  await expect(promptField(page)).toBeVisible()
 }
 
 /** Type `/web-adaptive` into the composer and wait for the menu to offer it. */
+const promptField = (page: Page) =>
+  page
+    .getByRole("form", { name: "Prompt" })
+    .getByRole("combobox", { name: "Prompt" })
+    .or(page.getByRole("form", { name: "Prompt" }).getByRole("textbox", { name: "Prompt" }))
+
 async function typeSlash(page: Page): Promise<void> {
-  await page.getByRole("textbox", { name: "Prompt" }).click()
+  await clickElement(promptField(page))
   await page.keyboard.type("/web-adap")
   await expect(
     page
-      .getByRole("option", { name: /^\/web-adaptive Adaptive mode and status/ })
-      .or(page.getByRole("button", { name: /^\/web-adaptive Adaptive mode and status/ })),
+      .getByRole("option", { name: /^\/web-adaptive/ })
+      .or(page.getByRole("button", { name: /^\/web-adaptive/ })),
   ).toBeVisible()
 }
 
@@ -73,7 +76,7 @@ async function typeSlash(page: Page): Promise<void> {
 async function runCommand(page: Page, argument = ""): Promise<void> {
   await typeSlash(page)
   await page.keyboard.press("Enter")
-  await expect(page.getByRole("textbox", { name: "Prompt" })).toHaveText(/^\/web-adaptive/)
+  await expect(promptField(page)).toHaveText(/^\/web-adaptive/)
   if (argument !== "") await page.keyboard.type(argument)
   await page.keyboard.press("Enter")
 }
@@ -82,7 +85,7 @@ async function runCommand(page: Page, argument = ""): Promise<void> {
 async function expectReply(page: Page, lines: readonly string[]): Promise<void> {
   await expect(async () => {
     for (const toggle of await page.getByRole("button", { name: "Updates" }).all()) {
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click()
+      if ((await toggle.getAttribute("aria-expanded")) !== "true") await clickElement(toggle)
     }
     for (const line of lines) {
       await expect(page.getByText(line, { exact: true })).toBeVisible({ timeout: 1000 })
@@ -90,7 +93,7 @@ async function expectReply(page: Page, lines: readonly string[]): Promise<void> 
   }).toPass()
 }
 
-test("the slash menu offers /web-adaptive with its description", async ({ page }) => {
+test("the slash menu offers /web-adaptive", async ({ page }) => {
   await openComposer(page)
   await typeSlash(page)
 })

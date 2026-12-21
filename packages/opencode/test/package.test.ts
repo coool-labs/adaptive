@@ -26,6 +26,7 @@ describe("package publish contract (ADP-048)", () => {
     expect(isRecord(exports)).toBe(true)
     if (!isRecord(exports)) return
     expect(Object.keys(exports).sort()).toEqual([".", "./gui-experimental", "./rpc", "./tui"])
+    expect(exports["./gui-experimental"]).toBe("./dist/gui/plugin.toml")
   })
 
   it("is MIT-licensed", () => {

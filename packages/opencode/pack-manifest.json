@@ -10,6 +10,7 @@
     "package/dist/tui.d.ts",
     "package/dist/rpc.js",
     "package/dist/rpc.d.ts",
-    "package/dist/gui-experimental.cjs"
+    "package/dist/gui/plugin.toml",
+    "package/dist/gui/init.js"
   ]
 }

@@ -2,10 +2,10 @@
  * Shared web-app surface helpers: the host URL from the global setup state
  * file, the password connect flow, and the plugin-RPC bridge evaluated inside
  * the page (same origin, basic auth) — the exact channel a mounted plugin GUI
- * would use (src/ui/gui/api.ts speaks the same typed RPC).
+ * would use (src/ui/gui/rpc.ts speaks the same typed RPC).
  */
 import { readFileSync } from "node:fs"
-import { expect, type Page } from "@playwright/test"
+import { expect, type Locator, type Page } from "@playwright/test"
 import { HOST_PASSWORD } from "../runtime-e2e/helpers.js"
 import { HOST_STATE_PATH } from "./state.js"
 
@@ -16,12 +16,114 @@ export const hostUrl = (): string =>
 export const hostPid = (): number =>
   (JSON.parse(readFileSync(HOST_STATE_PATH, "utf8")) as { url: string; pid: number }).pid
 
+/**
+ * Activate a Rune-rendered control through the same pointer path a person
+ * uses. The accessibility DOM mirror has `pointer-events: none`; the visible
+ * canvas handles input, so locator.click() is rejected as intercepted.
+ */
+const rawClick = async (locator: Locator): Promise<void> => {
+  await locator.waitFor({ state: "visible" })
+  let box = await locator.boundingBox()
+  if (box === null) throw new Error("element has no bounding box")
+  // Wait for the host transition/sidebar animation to settle so the pointer
+  // lands on the control's final position rather than its moving frame.
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    await locator.page().waitForTimeout(25)
+    const next = await locator.boundingBox()
+    if (next === null) continue
+    if (
+      next.x === box.x &&
+      next.y === box.y &&
+      next.width === box.width &&
+      next.height === box.height
+    ) {
+      box = next
+      if (attempt >= 5) break
+      continue
+    }
+    box = next
+  }
+  await locator.page().mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+}
+
+export const clickElement = rawClick
+
+/** Focus a Rune text field with a real pointer click, then type into it. */
+export const typeInto = async (locator: Locator, text: string): Promise<void> => {
+  await clickElement(locator)
+  await locator.page().keyboard.type(text)
+}
+
+const appShell = (page: Page) =>
+  page
+    .getByRole("button", { name: "Home" })
+    .or(page.getByRole("button", { name: "Tabs" }))
+    .first()
+
+const watchPluginPrompt = async (page: Page): Promise<void> => {
+  // The host asks once per browser profile to enable a third-party plugin with
+  // capabilities. Accept it through the accessibility mirror button so the
+  // dialog never covers the page; observe once the document exists.
+  await page.addInitScript(() => {
+    const accept = (): void => {
+      for (const button of document.querySelectorAll('[role="dialog"] button')) {
+        if (button.textContent.trim() !== "Enable") continue
+        if (button.getAttribute("data-adaptive-e2e-enabled") === "true") continue
+        button.setAttribute("data-adaptive-e2e-enabled", "true")
+        ;(button as HTMLElement).click()
+        ;(window as Window & { __adaptiveE2eEnabled?: boolean }).__adaptiveE2eEnabled = true
+      }
+    }
+    const start = (): void => {
+      new MutationObserver(accept).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      })
+      setInterval(accept, 250)
+      accept()
+    }
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start)
+    else start()
+  })
+}
+
+/** Fill the server-password form and wait until the host accepts it. */
+export const signIn = async (page: Page, password: string, url = hostUrl()): Promise<void> => {
+  await watchPluginPrompt(page)
+  await page.goto(url)
+  await clickElement(page.getByRole("button", { name: "Use password" }))
+  const field = page.getByRole("textbox", { name: "Password", exact: true })
+  await typeInto(field, password)
+  await clickElement(page.getByRole("button", { name: "Connect" }))
+  await expect(field).toBeHidden()
+  await expect(appShell(page)).toBeVisible()
+}
+
+/** Wait until the host has enabled the plugin from its permission prompt. */
+export const waitForPluginEnabled = async (page: Page): Promise<void> => {
+  await page.waitForFunction(
+    () => (window as Window & { __adaptiveE2eEnabled?: boolean }).__adaptiveE2eEnabled === true,
+    undefined,
+    { timeout: 20_000 },
+  )
+}
+
+/** Navigate back to the Home view on either the desktop or narrow layout. */
+export const goHome = async (page: Page): Promise<void> => {
+  const home = page.getByRole("button", { name: "Home" }).first()
+  if (await home.isVisible().catch(() => false)) {
+    await clickElement(home)
+    return
+  }
+  const tabs = page.getByRole("button", { name: "Tabs" }).first()
+  await clickElement(tabs)
+  await clickElement(page.getByRole("dialog").getByRole("button", { name: "Home" }))
+}
+
 /** Connect the SPA to the test host through its own password form. */
 export const connect = async (page: Page, password: string, url = hostUrl()): Promise<void> => {
-  await page.goto(url)
-  await page.getByRole("button", { name: "Use password" }).click()
-  await page.getByRole("textbox", { name: "Password" }).fill(password)
-  await page.getByRole("button", { name: "Connect" }).click()
+  await signIn(page, password, url)
+  await goHome(page)
   // The success signal is viewport-neutral ("Nothing here yet" renders on
   // desktop and narrow); the Projects sidebar is desktop-only.
   await expect(page.getByText("Nothing here yet")).toBeVisible()

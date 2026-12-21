@@ -65,7 +65,7 @@ one-shot `adaptive_tier` request.
 ## UX
 
 - **ADP-033** — The TUI exposes `/adaptive` with tiered model lists supporting search over real OpenCode models, variant selection, reorder, remove, immediate validation, clear unavailable-resource display, keyboard-only operation, and graceful narrow terminals.
-- **ADP-034** — The GUI provides a native OpenCode SettingsPage via the experimental GUI plugin surface; no separate localhost website; `/adaptive` in the GUI runs the same dialog flow as the TUI (shared `ui/flow` controller over host dialogs); the GUI adapter is thin, uses typed RPC, and handles server disconnect/restart. Because the browser web app never mounts plugin GUI bundles, a server command `/web-adaptive` (status, and `on|off|observe|active`) is the web UI's way to see and switch the mode.
+- **ADP-034** — The Desktop GUI provides a native OpenCode SettingsPage, composer waiting pill and `/adaptive` command via the Psychoscript GUI plugin manifest (`./gui-experimental` → `plugin.toml`); no separate localhost website; `/adaptive` in the GUI runs the same dialog flow as the TUI (shared `ui/flow` controller over host dialogs); the GUI adapter is thin, uses typed RPC, and handles server disconnect/restart. The browser web app (verified on 2.6.6) also mounts that settings page after enabling the plugin, and a server command `/web-adaptive` (status, and `on|off|observe|active`) remains the web UI's in-composer control surface.
 - **ADP-035** — The Web UI is usable at desktop and narrow/mobile widths.
 - **ADP-036** — The server is the single source of truth: settings changed in one surface are visible in the other; state is versioned with defined migration from empty/new state.
 

@@ -3,6 +3,7 @@ import { TIERS } from "@coool/adaptive-core/routing/tier-policy/index"
 import type { StatusSnapshot } from "../../rpc.js"
 import { healthTag, resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import { receiptLine } from "@coool/adaptive-core/flow/receipts"
+import { waitingLabel } from "@coool/adaptive-core/flow/waiting"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
 
 /** One display row of the GUI settings page. `tone` marks rows that need attention. */
@@ -67,4 +68,45 @@ export function parseModeValue(value: string): OperatingMode | undefined {
 /** Display lines for the receipts section, reusing the TUI decision vocabulary. */
 export function receiptLines(receipts: readonly Receipt[]): readonly string[] {
   return receipts.map((receipt) => receiptLine(receipt))
+}
+
+/** Footer chip tone, mapped onto the host pill tones by the Desktop view builder. */
+export type FooterTone = "success" | "warning" | "danger"
+
+/** One status-chip view model, mirroring the TUI footer. */
+export interface FooterChip {
+  readonly text: string
+  readonly tone?: FooterTone
+}
+
+export interface FooterInput {
+  readonly mode: OperatingMode | null
+  readonly override: OperatingMode | null | undefined
+  readonly resumeAt: number | null | undefined
+  readonly configured: boolean | undefined
+  readonly now: number
+}
+
+/**
+ * Pure view model for the Desktop composer-toolbar chip. Waiting wins over the
+ * mode, a closed override follows the global mode, and an unconfigured host
+ * invites `/adaptive` setup.
+ */
+export function footerChip(input: FooterInput): FooterChip | null {
+  if (input.resumeAt !== null && input.resumeAt !== undefined) {
+    return { text: `Adaptive · ${waitingLabel(input.resumeAt, input.now)}`, tone: "warning" }
+  }
+  const mode = input.override ?? input.mode
+  if (mode === null) return null
+  if (input.configured === false) {
+    return { text: "Adaptive · run /adaptive to set up", tone: "warning" }
+  }
+  if (mode === "active") return { text: "Adaptive · active", tone: "success" }
+  if (mode === "off") return { text: "Adaptive · off", tone: "danger" }
+  return { text: "Adaptive · observe" }
+}
+
+/** Parse the untrusted session-mode reply: absent or invalid means follow global. */
+export function parseSessionMode(value: unknown): OperatingMode | null {
+  return typeof value === "string" ? (parseModeValue(value) ?? null) : null
 }

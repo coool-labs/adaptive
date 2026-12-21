@@ -33,8 +33,18 @@ Completed tool calls are never repeated.
 opencode plugin add @coool/opencode-adaptive
 ```
 
-Set up entirely from the `/adaptive` menu — no config files, no model IDs to type. See the
-[OpenCode guide](packages/opencode/README.md). Needs OpenCode ≥ 2.2.1.
+Needs OpenCode ≥ 2.2.1.
+
+Restart OpenCode, then run `/adaptive` in the TUI to set up models and switch from `observe` to
+`active` — no config files, no model IDs to type.
+
+**OpenCode Desktop 2.6.4+:** after installing, restart the Desktop app, open
+**Settings → Plugins** and choose **Enable** for **OpenCode Adaptive** (it requests the
+`server-rpc` permission). The native **OpenCode Adaptive** settings page and the composer
+waiting pill are then available; run `/adaptive` from the composer or command palette for the
+full menu. On OpenCode 2.6.6 the browser web UI mounts the same settings page after enabling
+the plugin, and `/web-adaptive` works in its composer too. See the
+[OpenCode guide](packages/opencode/README.md) for details.
 
 ### Pi — [`@coool/pi-adaptive`](https://www.npmjs.com/package/@coool/pi-adaptive)
 
