@@ -68,7 +68,8 @@ async function typeSlash(page: Page): Promise<void> {
   await expect(
     page
       .getByRole("option", { name: /^\/web-adaptive/ })
-      .or(page.getByRole("button", { name: /^\/web-adaptive/ })),
+      .or(page.getByRole("button", { name: /^\/web-adaptive/ }))
+      .first(),
   ).toBeVisible()
 }
 
