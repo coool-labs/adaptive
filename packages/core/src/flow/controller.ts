@@ -56,7 +56,11 @@ export interface AdaptiveView {
     options: readonly { title: string; value: Value }[]
     actions: readonly { title: string; value: string; bind: string }[]
   }): Promise<{ picked: Value | undefined; action: string | undefined }>
-  confirm(options: { title: string; message: string }): Promise<boolean | undefined>
+  confirm(options: {
+    title: string
+    message: string
+    confirmLabel?: string
+  }): Promise<boolean | undefined>
   alert(options: { title: string; message: string }): Promise<void>
   /** A column-aligned text table (header row first); Escape closes it. */
   table(spec: { title: string; lines: string[]; compactLines?: string[] }): Promise<void>
@@ -246,7 +250,11 @@ export async function runAdaptive(env: AdaptiveEnv, initial?: MainMenuChoice): P
       ? null
       : ((await tryApi(env, () => env.api.sessionMode(sessionID))) ?? null)
   if (!settings.inviteDismissed) {
-    await env.view.confirm({ title: env.copy.inviteTitle, message: INVITE_MESSAGE })
+    await env.view.confirm({
+      title: env.copy.inviteTitle,
+      message: INVITE_MESSAGE,
+      confirmLabel: "Continue",
+    })
     const pick = await env.view.select({
       title: env.copy.inviteTitle,
       options: [
@@ -553,6 +561,7 @@ async function runResourceMenu(
     const confirmed = await env.view.confirm({
       title: "Remove resource",
       message: `Remove ${resourceLabel(ref)} from ${tier}?`,
+      confirmLabel: "Remove",
     })
     if (confirmed !== true) return undefined
     return applySettings(
