@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-26
+
+# opencode-adaptive 1.8.0
+
+Manual, user-named **model sets** join the capability ladder: route a session to
+a named list of models and it stays on that list — no escalation, no borrowing —
+while staying durable across quota exhaustion, set deletion and restarts.
+
+### Added
+
+- Manual model sets: a named, ordered list of models you pick per session
+  (`/adaptive` → **Models** → **New model set…**). A set never enters the
+  automatic ladder, never escalates, and never borrows another route's models.
+  Quota exhaustion parks the work and resumes it on the set's own models;
+  deleting a set while work waits on it holds that work until the set returns.
+  Sets appear in Status, Doctor, receipts, and subagent inheritance.
+- The TUI gained a custom single-line input dialog for naming and renaming a
+  set; the Desktop flow gained the matching input screen.
+- Subagent sessions inherit their parent session's effective mode and route
+  through the live parent chain (bounded and cycle-safe); a child's own request
+  wins, and a cleared parent request returns it to the ladder.
+
+### Changed
+
+- Sticky per-session **tier requests** are generalised to **route requests**
+  that name either a capability tier or a manual model set. The TUI entry is
+  now **This session**.
+- RPC methods `tier-request.get` / `tier-request.set` are now
+  `route-request.get` / `route-request.set`, and the `tier-request-changed`
+  event is now `route-request-changed`. This is a wire break for third-party
+  RPC clients; the TUI and Desktop GUIs ship in the same plugin, and persisted
+  state (settings, parked work, receipts, requests) migrates on read with the
+  storage keys unchanged.
+- Settings, parked work, receipts, and route requests are now version 2
+  payloads; version-1 state migrates without loss.
+
+### Shared core
+
+- feat: add manual model sets across core, OpenCode and Pi (07ec1fa)
+
 ## [1.7.0] — 2026-12-21
 
 # opencode-adaptive 1.7.0
@@ -675,6 +715,7 @@ Initial release.
 - Capacity awareness from provider response headers (best-effort, never load-bearing).
 - Fail-open on internal plugin failure; privacy and configured-provider restrictions fail closed.
 
+[1.8.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.8.0
 [1.7.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.7.0
 [1.6.11]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.11
 [1.6.10]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.10

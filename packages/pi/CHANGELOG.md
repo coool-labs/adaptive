@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## [1.0.5] — 2026-12-26
+
+# pi-adaptive 1.0.5
+
+Settings now travel as version 2 — the same shape OpenCode writes — so a shared
+settings file is never rejected or corrupted. Pi stays tier-only this release:
+model sets are read and preserved, never written or routed.
+
+### Changed
+
+- Settings are now version 2 and share OpenCode's schema: they carry named model
+  sets, route requests and receipt/parking records use a `route` (tier or set)
+  reference, and all older payloads migrate on read. Pi routes per tier only
+  this release: it reads and validates model sets so a shared file is never
+  rejected or corrupted, but it refuses to write them, and its session Tier
+  control stays tier-only.
+
+### Fixed
+
+- An agent's `adaptive_tier` declaration now applies once, to the prompt that starts the
+  next task, and is then spent; it is no longer read as a sticky session request. Only
+  the user's session Tier (or a pinned virtual model) sets a standing tier, so the agent
+  can ask for a tier but cannot pin one. The declaration is spent at the next task and
+  never outranks a user pin.
+
+### Shared core
+
+- feat: add manual model sets across core, OpenCode and Pi (07ec1fa)
+- feat(core): let dialog flows label their confirm action (00b033d)
+- fix: fail over sized subscription limits and dedupe admissions (ae5c16c)
+- fix: make the agent tier declaration one-shot (2964bac)
+- fix: bound the host no-route prompt/fail loop (79d22f5)
+- fix: resume machine-paused goals without an event (a2c2817)
+- fix: continue on a sibling when an OAuth session expires (7103e6c)
+
 ## [1.0.4] — 2026-11-24
 
 # pi-adaptive 1.0.4
@@ -152,6 +187,7 @@ Initial Pi integration; not yet published.
 - Add `/adaptive` (status, why, tiers, health, resume, cancel, observe on|off, doctor), a first-run tier proposal that saves only after confirmation, and Ctrl+Alt+A.
 - Add deterministic tests, real-Pi SDK faux-provider scenarios, a versioned provider-error corpus, a packed minimum/latest host matrix over SDK, JSON, and real-terminal surfaces, and requirement traceability. See the [test strategy](docs/TEST_STRATEGY.md).
 
+[1.0.5]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.5
 [1.0.4]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.4
 [1.0.3]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.3
 [1.0.2]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.2
