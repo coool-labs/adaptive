@@ -5,12 +5,12 @@
  * never leaving the machine. Retention is bounded (oldest evicted).
  */
 import type { Decision } from "../../routing/scheduler/types.js"
-import type { TierName } from "../../routing/tier-policy/types.js"
+import type { RouteRef } from "../../routing/tier-policy/types.js"
 import type { InterruptReason } from "../../routing/work-unit/interruption.js"
 import type { FailureCategory } from "../../health/classifier/types.js"
 
 export const RECEIPTS_KEY = "coool.adaptive/receipts"
-export const RECEIPTS_VERSION = 1
+export const RECEIPTS_VERSION = 2
 /** Product bound — not a user knob. The ring keeps the newest receipts. */
 export const MAX_RECEIPTS = 200
 /**
@@ -27,7 +27,7 @@ export interface ReceiptMeta {
   readonly sessionID: string
   readonly unitID?: string | undefined
   /** Required tier when routing named one (pins carry no tier). */
-  readonly tier?: TierName | undefined
+  readonly route?: RouteRef | undefined
 }
 
 export interface ReceiptInput extends ReceiptMeta {

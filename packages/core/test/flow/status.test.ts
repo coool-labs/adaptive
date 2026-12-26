@@ -1,15 +1,16 @@
-// covers: ["ADP-033"]
+// covers: ["ADP-033", "ADP-066"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 import {
   clockTime,
+  compactStatus,
   healthEntries,
   statusTable,
   STATUS_EMPTY_MESSAGE,
 } from "../../src/flow/status.js"
-import type { StatusSnapshot, TierResourceStatus } from "../../src/status.js"
+import type { ResourceStatus, StatusSnapshot } from "../../src/status.js"
 
-function entry(overrides: Partial<TierResourceStatus> = {}): TierResourceStatus {
+function entry(overrides: Partial<ResourceStatus> = {}): ResourceStatus {
   return {
     ref: { providerID: "prov", id: "m1" },
     health: "healthy",
@@ -27,8 +28,10 @@ function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
     ...overrides,
   }
@@ -48,6 +51,7 @@ describe("status table", () => {
     expect(next).toContain("2026-11-10 18:42")
     expect(first).not.toBe(next)
   })
+
   it("flattens configured resources in tier order", () => {
     const s = snapshot({
       tiers: {
@@ -59,10 +63,34 @@ describe("status table", () => {
         advanced: [],
       },
     })
-    expect(healthEntries(s).map((e) => [e.tier, e.status.ref.id])).toEqual([
-      ["quick", "q"],
-      ["standard", "s"],
-      ["standard", "s2"],
+    expect(healthEntries(s).map((e) => [e.route, e.label, e.status.ref.id])).toEqual([
+      [{ kind: "tier", tier: "quick" }, "quick", "q"],
+      [{ kind: "tier", tier: "standard" }, "standard", "s"],
+      [{ kind: "tier", tier: "standard" }, "standard", "s2"],
+    ])
+  })
+
+  it("lists manual-set resources after the tiers, labelled by the set", () => {
+    const s = snapshot({
+      tiers: { quick: [entry({ ref: { providerID: "p", id: "q" } })], standard: [], advanced: [] },
+      sets: [
+        {
+          id: "opus",
+          label: "Opus only",
+          resources: [entry({ ref: { providerID: "p", id: "o1" } })],
+          exists: true,
+        },
+        {
+          id: "gone",
+          label: "gone",
+          resources: [],
+          exists: false,
+        },
+      ],
+    })
+    expect(healthEntries(s).map((e) => [e.route, e.label])).toEqual([
+      [{ kind: "tier", tier: "quick" }, "quick"],
+      [{ kind: "set", id: "opus" }, "Opus only"],
     ])
   })
 
@@ -97,16 +125,42 @@ describe("status table", () => {
         },
       }),
     )
-    expect(lines[0]).toBe("MODEL    TIER      HEALTH        STATE")
+    expect(lines[0]).toBe("MODEL    ROUTE     HEALTH        STATE")
     expect(lines[1]).toBe("prov/m2  quick     healthy       (pinned)")
     expect(lines[2]).toBe("prov/m1  standard  rate_limited  windowed until 2026-01-01 18:42")
     expect(lines[3]).toBe("prov/m0  standard  healthy       -")
     expect(lines[4]).toBe("prov/m3  advanced  healthy       breaker open")
   })
 
+  it("renders set routes in the ROUTE column under the set label", () => {
+    const lines = statusTable(
+      snapshot({
+        tiers: { quick: [], standard: [], advanced: [] },
+        sets: [
+          {
+            id: "opus",
+            label: "Opus only",
+            resources: [entry({ ref: { providerID: "prov", id: "o1" } })],
+            exists: true,
+          },
+          {
+            id: "gone",
+            label: "gone",
+            resources: [entry({ ref: { providerID: "prov", id: "g1" } })],
+            exists: false,
+          },
+        ],
+      }),
+    )
+    expect(lines[0]).toBe("MODEL    ROUTE      HEALTH   STATE")
+    expect(lines[1]).toBe("prov/o1  Opus only  healthy  -")
+    // A deleted set keeps its id as the route label: the reference is visible.
+    expect(lines[2]).toBe("prov/g1  gone       healthy  -")
+  })
+
   it("pads columns to the widest cell and right-trims the last column", () => {
     const lines = statusTable(snapshot({ tiers: { quick: [entry()], standard: [], advanced: [] } }))
-    expect(lines[0]).toBe("MODEL    TIER   HEALTH   STATE")
+    expect(lines[0]).toBe("MODEL    ROUTE  HEALTH   STATE")
     expect(lines[1]).toBe("prov/m1  quick  healthy  -")
   })
 
@@ -198,5 +252,50 @@ describe("status table", () => {
       ),
       { numRuns: 100 },
     )
+  })
+})
+
+describe("compactStatus", () => {
+  it("keeps health and every state line visible for narrow hosts", () => {
+    expect(
+      compactStatus(
+        snapshot({
+          tiers: {
+            quick: [
+              entry({ health: "rate_limited", windowed: true, windowUntil: null, usedPercent: 72 }),
+              entry({ ref: { providerID: "prov", id: "m2" } }),
+            ],
+            standard: [],
+            advanced: [],
+          },
+        }),
+      ),
+    ).toEqual([
+      "prov/m1",
+      "quick · rate_limited",
+      "  windowed (deadline unknown)",
+      "  used 72%",
+      "",
+      "prov/m2",
+      "quick · healthy",
+      "  -",
+      "",
+    ])
+  })
+
+  it("includes manual-set rows under their label", () => {
+    const lines = compactStatus(
+      snapshot({
+        sets: [
+          {
+            id: "opus",
+            label: "Opus only",
+            resources: [entry({ ref: { providerID: "prov", id: "o1" }, breaker: "open" })],
+            exists: true,
+          },
+        ],
+      }),
+    )
+    expect(lines).toEqual(["prov/o1", "Opus only · healthy", "  breaker open", ""])
   })
 })

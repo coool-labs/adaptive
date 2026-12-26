@@ -19,6 +19,7 @@ function setup() {
     api: state.api,
     view: view.view,
     models: () => [],
+    modelSets: false,
     sessionID: "s",
     actions: {
       resume: () => {

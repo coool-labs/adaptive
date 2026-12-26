@@ -18,8 +18,8 @@ export const MAX_PARKED_ATTEMPTS = 96
  * unit-testable with fakes.
  */
 export interface ResumeContext {
-  /** Whether the parked record's tier still has configured resources. */
-  tierConfigured(tier: ParkedRecord["tier"]): boolean
+  /** Whether the parked record's route still has configured resources. */
+  routeConfigured(route: ParkedRecord["route"]): boolean
   /** Whether the session the record belongs to still exists. */
   sessionAlive(sessionID: string): boolean
 }
@@ -31,11 +31,12 @@ export interface ResumePlan {
    * route pops the record via the store and starts a clean continuation.
    */
   readonly attempt: readonly ParkedRecord[]
-  /** Tier no longer configured — keep parked until the user configures it. */
+  /** Tier or set no longer configured — keep parked until the user reconfigures it. */
   readonly hold: readonly ParkedRecord[]
   /**
-   * Session gone, or the record exhausted its resume-attempt budget — the
-   * record can never (or may no longer) resume; the wiring drops it.
+   * Session gone, or the record exhausted its resume-attempt budget while its
+   * route was still configured — the record can never (or may no longer)
+   * resume; the wiring drops it.
    */
   readonly drop: readonly ParkedRecord[]
 }
@@ -58,12 +59,15 @@ export function selectResumable(
       drop.push(record)
       continue
     }
-    if ((record.attempts ?? 0) >= MAX_PARKED_ATTEMPTS) {
-      drop.push(record)
+    // Hold before the attempt budget: deleting a set must never turn its
+    // parked work into a silent drop, even when earlier probes spent the
+    // budget. Held records are not woken, so this cannot create a loop.
+    if (!context.routeConfigured(record.route)) {
+      hold.push(record)
       continue
     }
-    if (!context.tierConfigured(record.tier)) {
-      hold.push(record)
+    if ((record.attempts ?? 0) >= MAX_PARKED_ATTEMPTS) {
+      drop.push(record)
       continue
     }
     attempt.push(record)

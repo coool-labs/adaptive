@@ -102,7 +102,7 @@ describe("terminal availability recovery", () => {
     expect(parseParkedPayload(storedParked(storage))).toMatchObject([
       {
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         reason: "all-blocked",
         detail: "availability exhausted",
       },

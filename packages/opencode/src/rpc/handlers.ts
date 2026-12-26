@@ -10,11 +10,12 @@
 import { OPERATING_MODES } from "@coool/adaptive-core/routing/scheduler/types"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import { isModelSetId } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import { LOG_ERROR_LENGTH, logFailOpen } from "@coool/adaptive-core/log"
 import { isValidSessionID } from "@coool/adaptive-core/state/session-modes/index"
 import type { PatchResult } from "@coool/adaptive-core/state/settings/types"
-import type { SettingsPatch, SettingsV1 } from "@coool/adaptive-core/state/settings/index"
+import type { SettingsPatch, Settings } from "@coool/adaptive-core/state/settings/index"
 import type { Rpc } from "@opencode/schema/rpc"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
@@ -28,14 +29,14 @@ export interface AdaptiveRpcSource {
   resumeParked(sessionID: string): Promise<ResumeOutcome>
   cancelParked(sessionID: string): Promise<CancelOutcome>
   doctor(): Promise<DoctorCheck[]>
-  settings(): Promise<SettingsV1>
+  settings(): Promise<Settings>
   updateSettings(patch: SettingsPatch): Promise<PatchResult>
   status(): Promise<StatusSnapshot>
   receipts(): Promise<Receipt[]>
   getSessionMode(sessionID: string): Promise<OperatingMode | null>
   setSessionMode(sessionID: string, mode: OperatingMode | null): Promise<void>
-  getTierRequest(sessionID: string): Promise<TierName | null>
-  setTierRequest(sessionID: string, tier: TierName | null): Promise<void>
+  getRouteRequest(sessionID: string): Promise<RouteRef | null>
+  setRouteRequest(sessionID: string, route: RouteRef | null): Promise<void>
 }
 
 export type SettingsChangedEmit = (name: "settings-changed", data: { version: number }) => unknown
@@ -49,10 +50,10 @@ export type AdaptiveRpcEmit = (
   ...args:
     | ["settings-changed", { version: number }]
     | ["session-mode-changed", { sessionID: string }]
-    | ["tier-request-changed", { sessionID: string }]
+    | ["route-request-changed", { sessionID: string }]
 ) => unknown
 
-export type { TierRequestSetResult } from "@coool/adaptive-core/state/tier-requests/types"
+export type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
 
 /** Per-field errors for a session-mode patch, mirroring the settings contract. */
 function sessionModeSetError(input: {
@@ -68,20 +69,30 @@ function sessionModeSetError(input: {
   return undefined
 }
 
-/** Parse a tier-request patch (ADP-055): vocabulary-gated tier, `null` clears. */
-function readTierRequestSet(input: {
+/**
+ * Parse a route-request patch (ADP-055/067): a tier route is gated by the tier
+ * vocabulary, a set route by its id shape, and `null` clears the request.
+ */
+function readRouteRequestSet(input: {
   sessionID: string
-  tier: string | null
-}): { ok: true; tier: TierName | null } | { ok: false; error: string } {
+  route: RouteRef | null
+}): { ok: true; route: RouteRef | null } | { ok: false; error: string } {
   if (!isValidSessionID(input.sessionID)) {
     return { ok: false, error: "sessionID must be a non-empty string of at most 128 characters" }
   }
-  if (input.tier === null) return { ok: true, tier: null }
-  const tier = TIERS.find((candidate) => candidate === input.tier)
-  if (tier === undefined) {
-    return { ok: false, error: `tier must be one of ${TIERS.join(", ")} or null` }
+  const route = input.route
+  if (route === null) return { ok: true, route: null }
+  if (route.kind === "tier") {
+    const tier = TIERS.find((candidate) => candidate === route.tier)
+    if (tier === undefined) {
+      return { ok: false, error: `route.tier must be one of ${TIERS.join(", ")}` }
+    }
+    return { ok: true, route: { kind: "tier", tier } }
   }
-  return { ok: true, tier }
+  if (!isModelSetId(route.id)) {
+    return { ok: false, error: "route.id must be a lowercase slug of at most 64 characters" }
+  }
+  return { ok: true, route: { kind: "set", id: route.id } }
 }
 
 type Methods = AdaptiveRpc["methods"]
@@ -197,27 +208,44 @@ export function adaptiveRpcHandlers(
       }
       return { ok: true }
     },
-    "tier-request.get": (input, context) =>
+    "route-request.get": (input, context) =>
       source
-        .getTierRequest(input.sessionID)
-        .then((tier) => ({ tier }))
+        .getRouteRequest(input.sessionID)
+        .then((route) => ({ route }))
         .catch((error: unknown) =>
           context.error("internal", String(error).slice(0, LOG_ERROR_LENGTH)),
         ),
-    "tier-request.set": async (input) => {
-      const gate = readTierRequestSet(input)
+    "route-request.set": async (input) => {
+      const gate = readRouteRequestSet(input)
       if (!gate.ok) return { ok: false, errors: [gate.error] }
-      // This is the user's control surface: a non-null tier is a sticky
+      const route = gate.route
+      if (route !== null && route.kind === "set") {
+        // A live set id is a per-field error on write (ADP-067): shape alone
+        // would accept a typo or a deleted set and defer every later admission.
+        // Persisted requests may still name a set deleted afterwards; they keep
+        // parsing by shape and defer, which is why the wire schema stays loose.
+        let sets: Settings["sets"]
+        try {
+          sets = (await source.settings()).sets
+        } catch (error) {
+          logFailOpen("rpc-settings", error)
+          return { ok: false, errors: ["internal error"] }
+        }
+        if (!sets.some((set) => set.id === route.id)) {
+          return { ok: false, errors: [`route.id: no model set ${JSON.stringify(route.id)}`] }
+        }
+      }
+      // This is the user's control surface: a non-null route is a sticky
       // session request, unlike the agent's one-shot adaptive_tier tool.
       try {
-        await source.setTierRequest(input.sessionID, gate.tier)
+        await source.setRouteRequest(input.sessionID, route)
       } catch (error) {
         logFailOpen("rpc-set", error)
         return { ok: false, errors: ["internal error"] }
       }
       if (emit !== undefined) {
         try {
-          await emit("tier-request-changed", { sessionID: input.sessionID })
+          await emit("route-request-changed", { sessionID: input.sessionID })
         } catch (error) {
           logFailOpen("rpc-emit", error)
         }

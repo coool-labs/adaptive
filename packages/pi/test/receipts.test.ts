@@ -51,7 +51,7 @@ it("never repairs or overwrites malformed or newer receipt payloads", async () =
   for (const raw of [
     null,
     [],
-    { version: 2, receipts: [] },
+    { version: 3, receipts: [] },
     { version: 1, receipts: [null] },
     { version: 1, receipts: [], secret: true },
   ]) {

@@ -2,7 +2,7 @@
 import { expect, it, vi } from "vitest"
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { NOTE_ENTRY } from "../src/host/entries.js"
 import { registerAdaptive, type AdaptiveSources } from "../src/host/extension.js"
 import { timer } from "../src/host/timer.js"
@@ -13,14 +13,14 @@ import { memoryFile } from "./memory-file.js"
 
 const faux = fauxProvider({ provider: "local", models: [{ id: "a" }, { id: "b" }] })
 const [a] = faux.models
-const settings: SettingsV1 = {
+const settings: Settings = {
   ...defaultSettings(),
   mode: "observe",
   tiers: { quick: [], standard: [{ providerID: "local", id: "b" }], advanced: [] },
 }
 const quiet = { version: 1, verbosity: "quiet", escalateFromPinned: false }
 
-function fixture(options: { settings?: SettingsV1; preferences?: unknown } = {}) {
+function fixture(options: { settings?: Settings; preferences?: unknown } = {}) {
   let next = 0
   const sources: AdaptiveSources = {
     settings: () => Promise.resolve(options.settings ?? settings),
@@ -160,8 +160,8 @@ it("cannot repaint a manual selection when a prior admission finishes late", asy
   const f = fixture({ settings: { ...settings, mode: "off" } })
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
-  let release: ((value: SettingsV1) => void) | undefined
-  const held = new Promise<SettingsV1>((resolve) => {
+  let release: ((value: Settings) => void) | undefined
+  const held = new Promise<Settings>((resolve) => {
     release = resolve
   })
   vi.spyOn(f.sources, "settings").mockImplementationOnce(() => held)

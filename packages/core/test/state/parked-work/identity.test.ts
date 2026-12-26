@@ -1,10 +1,10 @@
 /**
  * Parked records must keep their identity across the persistence round trip
- * (ADP-024): whatever the store accepts is exactly what comes back, and
- * whatever would not survive is rejected up front so the wiring layer can fail
- * open instead of silently orphaning waiting work.
+ * (ADP-024, ADP-068): whatever the store accepts is exactly what comes back,
+ * and whatever would not survive is rejected up front so the wiring layer can
+ * fail open instead of silently orphaning waiting work.
  */
-// covers: ["ADP-011", "ADP-024", "ADP-031"]
+// covers: ["ADP-011", "ADP-024", "ADP-031", "ADP-068"]
 import { describe, expect, it } from "vitest"
 
 import { MAX_PARKED_TEXT } from "../../../src/state/parked-work/index.js"
@@ -14,6 +14,7 @@ import {
   type ParkedRecord,
   type ParkedStorage,
 } from "../../../src/state/parked-work/index.js"
+import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
 
 class MemoryStorage implements ParkedStorage {
   raw: unknown
@@ -32,11 +33,13 @@ class MemoryStorage implements ParkedStorage {
   }
 }
 
+const TIER: RouteRef = { kind: "tier", tier: "standard" }
+
 function record(overrides: Partial<ParkedRecord> = {}): ParkedRecord {
   return {
     id: "s#1",
     sessionID: "s",
-    tier: "standard",
+    route: TIER,
     reason: "all-blocked",
     parkedAt: 1,
     ...overrides,
@@ -54,6 +57,17 @@ describe("parked identity round trip", () => {
     await restarted.load()
     expect(restarted.list().map((entry) => [entry.id, entry.sessionID])).toEqual([[id, sessionID]])
     expect(await restarted.resume(id)).toMatchObject({ id, sessionID })
+  })
+
+  it("round-trips a manual-set route through persistence", async () => {
+    const storage = new MemoryStorage()
+    const store = new ParkedWorkStore(storage)
+    const route: RouteRef = { kind: "set", id: "coding" }
+    await store.park(record({ route }))
+    const restarted = new ParkedWorkStore(storage)
+    await restarted.load()
+    expect(restarted.list()[0]?.route).toEqual(route)
+    expect(await restarted.resume("s#1")).toMatchObject({ route })
   })
 
   it.each([
@@ -88,6 +102,18 @@ describe("parked identity round trip", () => {
       expect(storage.writes).toBe(0)
     },
   )
+
+  it.each([
+    ["an unknown route kind", { kind: "bogus" }],
+    ["an invalid tier name", { kind: "tier", tier: "massive" }],
+    ["an invalid set id", { kind: "set", id: "Bad Id" }],
+  ])("rejects %s instead of persisting an unroutable record", async (_name, route) => {
+    const storage = new MemoryStorage()
+    const store = new ParkedWorkStore(storage)
+    await expect(store.park(record({ route: route as never }))).rejects.toThrow("route")
+    expect(storage.writes).toBe(0)
+    expect(store.list()).toEqual([])
+  })
 
   it("keeps a rejected park from poisoning the next queued park", async () => {
     const store = new ParkedWorkStore(new MemoryStorage())

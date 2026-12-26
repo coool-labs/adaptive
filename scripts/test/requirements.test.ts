@@ -62,7 +62,8 @@ it("keeps the real requirements document consistent for both hosts", () => {
   expect(pi.all).not.toContain("ADP-049")
   expect(text).toContain("ADP-049")
   // Numbering is contiguous apart from the retired ID, so a typo'd ID cannot hide.
-  const numbers = pi.all.map((id) => Number(id.slice(4)))
+  // Ordering is by section, not by number, so compare the numbering as a set.
+  const numbers = pi.all.map((id) => Number(id.slice(4))).sort((a, b) => a - b)
   expect(numbers).toEqual(
     Array.from({ length: Math.max(...numbers) }, (_, index) => index + 1).filter(
       (number) => number !== 49,

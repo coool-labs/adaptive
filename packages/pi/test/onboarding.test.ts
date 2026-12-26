@@ -97,7 +97,7 @@ it("preserves existing tiers and handles empty available inventory honestly", as
 it("reuses the shared tier editor with a draft-only settings API", async () => {
   const state = fakeApi()
   // Tier -> Add -> model -> default variant -> escape tier, tier list and menu.
-  const editor = fakeView(["quick", 0, 0, 0, undefined, undefined, undefined])
+  const editor = fakeView(["quick (0)", 0, 0, 0, undefined, undefined, undefined])
   const initial = { ...defaultSettings(), inviteDismissed: true }
   const draft = await editTierProposal(
     {
@@ -105,6 +105,7 @@ it("reuses the shared tier editor with a draft-only settings API", async () => {
       api: state.api,
       view: editor.view,
       models: () => [{ providerID: "p", modelID: "m", name: "Model", variants: ["high"] }],
+      modelSets: false,
     },
     initial,
   )

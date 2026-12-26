@@ -1,4 +1,4 @@
-// covers: ["ADP-024"]
+// covers: ["ADP-024", "ADP-068"]
 import { describe, expect, test } from "vitest"
 import { ParkedWorkStore } from "../../../src/state/parked-work/index.js"
 import type {
@@ -18,11 +18,17 @@ function gate() {
 }
 
 function record(id: string): ParkedRecord {
-  return { id, sessionID: "s", tier: "standard", reason: "all-blocked", parkedAt: 1 }
+  return {
+    id,
+    sessionID: "s",
+    route: { kind: "tier", tier: "standard" },
+    reason: "all-blocked",
+    parkedAt: 1,
+  }
 }
 
 class Storage implements ParkedStorage {
-  payload: ParkedPayload = { version: 1, parked: [] }
+  payload: ParkedPayload = { version: 2, parked: [] }
   writes: ParkedPayload[] = []
 
   read(): Promise<unknown> {
@@ -62,7 +68,7 @@ describe("ParkedWorkStore per-instance concurrency", () => {
     const started = gate()
     const finishRead = gate()
     const storage = new Storage()
-    storage.payload = { version: 1, parked: [record("s#old")] }
+    storage.payload = { version: 2, parked: [record("s#old")] }
     storage.read = async () => {
       const snapshot = storage.payload
       started.release()

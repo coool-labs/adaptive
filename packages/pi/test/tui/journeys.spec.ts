@@ -353,7 +353,7 @@ async function reorder(options: PiTerminalOptions): Promise<void> {
     await settle(terminal, "(adaptive) auto")
     await openMenu(terminal)
     await choose(terminal, "Models", "3 choices")
-    await settle(terminal, "standard (2) — adaptive-faux/standard-b · adaptive-faux/standard")
+    await settle(terminal, /standard \(2\) — automatic tier · adaptive-faux\/standard-b/)
     await back(terminal, "Enter select · Esc back")
     await terminal.press("Escape")
     await settle(terminal, "(adaptive) auto")

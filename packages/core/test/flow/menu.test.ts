@@ -1,4 +1,4 @@
-// covers: ["ADP-033", "ADP-054", "ADP-055"]
+// covers: ["ADP-033", "ADP-054", "ADP-055", "ADP-066", "ADP-067"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 import {
@@ -6,47 +6,72 @@ import {
   mainMenuOptions,
   modeOptions,
   sessionModeOptions,
-  sessionTierOptions,
+  sessionRouteOptions,
   MAIN_MENU_ITEMS,
   modelsSummary,
+  tierDescription,
 } from "../../src/flow/menu.js"
 import { OPERATING_MODES } from "../../src/routing/scheduler/types.js"
 import type { OperatingMode } from "../../src/routing/scheduler/types.js"
-import type { TierName } from "../../src/routing/tier-policy/types.js"
-import type { StatusSnapshot, TierResourceStatus } from "../../src/status.js"
-import type { SettingsV1 } from "../../src/state/settings/index.js"
+import type { RouteRef, TierName } from "../../src/routing/tier-policy/types.js"
+import type { ModelSet, Settings } from "../../src/state/settings/index.js"
+import { SETTINGS_VERSION } from "../../src/state/settings/index.js"
+import type { ResourceStatus, StatusSnapshot } from "../../src/status.js"
 
 function emptyStatus(): StatusSnapshot {
   return {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
   }
 }
 
-function emptySettings(): SettingsV1 {
+function emptySettings(): Settings {
   return {
-    version: 1,
+    version: SETTINGS_VERSION,
     mode: "observe",
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     pin: null,
     agentTiers: {},
     inviteDismissed: false,
   }
 }
 
+function modelSet(
+  id: string,
+  label: string,
+  resources: readonly { providerID: string; id: string }[] = [],
+): ModelSet {
+  return { id, label, resources }
+}
+
+function statusResource(id: string, windowed = false): ResourceStatus {
+  return {
+    ref: { providerID: "p", id },
+    health: windowed ? "rate_limited" : "healthy",
+    breaker: "closed",
+    windowed,
+    windowUntil: windowed ? 0 : null,
+    usedPercent: null,
+    resetAt: null,
+  }
+}
+
 describe("main menu", () => {
   it("pins the menu items and puts status first", () => {
-    expect([...MAIN_MENU_ITEMS]).toEqual(["status", "models", "mode", "tier", "pin", "receipts"])
+    expect([...MAIN_MENU_ITEMS]).toEqual(["status", "models", "mode", "session", "pin", "receipts"])
     const options = mainMenuOptions(emptySettings(), emptyStatus())
     expect(options.map((o) => o.title)).toEqual([
       "Status",
       "Models",
       "Mode",
-      "Tier",
+      "This session",
       "Pin",
       "Receipts",
     ])
@@ -57,22 +82,25 @@ describe("main menu", () => {
   })
 
   it("summarizes health counts and windowed pressure from the snapshot", () => {
-    const busy: TierResourceStatus = {
-      ref: { providerID: "p", id: "m" },
-      health: "rate_limited",
-      breaker: "closed",
-      windowed: true,
-      windowUntil: 0,
-      usedPercent: null,
-      resetAt: null,
-    }
     expect(statusSummary(undefined)).toBe("how every configured model is doing")
     expect(statusSummary(emptyStatus())).toBe("no models configured yet")
+    const busy = statusResource("m", true)
     expect(
-      statusSummary({ ...emptyStatus(), tiers: { quick: [busy], standard: [], advanced: [busy] } }),
+      statusSummary({
+        ...emptyStatus(),
+        tiers: { quick: [busy], standard: [], advanced: [busy] },
+      }),
+    ).toBe("2 resources · 2 windowed")
+    // Manual sets count as configured resources too.
+    expect(
+      statusSummary({
+        ...emptyStatus(),
+        tiers: { quick: [busy], standard: [], advanced: [] },
+        sets: [{ id: "x", label: "X", resources: [busy], exists: true }],
+      }),
     ).toBe("2 resources · 2 windowed")
     // A healthy inventory omits the windowed note entirely.
-    const healthy: TierResourceStatus = { ...busy, windowed: false, health: "healthy" }
+    const healthy = statusResource("m")
     expect(
       statusSummary({ ...emptyStatus(), tiers: { quick: [healthy], standard: [], advanced: [] } }),
     ).toBe("1 resource")
@@ -93,6 +121,12 @@ describe("main menu", () => {
         },
       }),
     ).toBe("quick: 1 · standard: 0 · advanced: 2")
+    expect(modelsSummary({ ...emptySettings(), sets: [modelSet("x", "X")] })).toBe(
+      "quick: 0 · standard: 0 · advanced: 0 · 1 model set",
+    )
+    expect(
+      modelsSummary({ ...emptySettings(), sets: [modelSet("x", "X"), modelSet("y", "Y")] }),
+    ).toBe("quick: 0 · standard: 0 · advanced: 0 · 2 model sets")
   })
 
   it("describes mode and pin from current settings", () => {
@@ -104,19 +138,26 @@ describe("main menu", () => {
     expect(options.find((o) => o.value === "pin")?.description).toBe("pinned to p/m")
   })
 
-  it("describes the tier entry from the session's pinned request", () => {
-    const home = mainMenuOptions(emptySettings(), emptyStatus())
-    expect(home.find((o) => o.value === "tier")?.description).toBe(
-      "pin a tier for the current session",
+  it("describes the session entry from the session's pinned route", () => {
+    const find = (options: ReturnType<typeof mainMenuOptions>) =>
+      options.find((o) => o.value === "session")?.description
+    const settings = { ...emptySettings(), sets: [modelSet("opus", "Opus only")] }
+    expect(find(mainMenuOptions(settings, emptyStatus()))).toBe(
+      "automatic routing or a model set for this session",
     )
-    expect(
-      mainMenuOptions(emptySettings(), emptyStatus(), "quick").find((o) => o.value === "tier")
-        ?.description,
-    ).toBe("pinned to quick — steers this session")
-    expect(
-      mainMenuOptions(emptySettings(), emptyStatus(), null).find((o) => o.value === "tier")
-        ?.description,
-    ).toBe("not pinned — the routing ladder decides")
+    expect(find(mainMenuOptions(settings, emptyStatus(), null))).toBe(
+      "automatic — the routing ladder decides",
+    )
+    expect(find(mainMenuOptions(settings, emptyStatus(), { kind: "tier", tier: "advanced" }))).toBe(
+      "always advanced — steers this session",
+    )
+    expect(find(mainMenuOptions(settings, emptyStatus(), { kind: "set", id: "opus" }))).toBe(
+      "always Opus only — steers this session",
+    )
+    // A deleted set still names the id so the request is not silent.
+    expect(find(mainMenuOptions(settings, emptyStatus(), { kind: "set", id: "gone" }))).toBe(
+      "always gone (missing) — steers this session",
+    )
   })
 
   it("marks the current operating mode and describes each mode", () => {
@@ -134,6 +175,9 @@ describe("main menu", () => {
       mainMenuOptions(emptySettings(), emptyStatus()),
     )
     expect(modeOptions("off")).toEqual(modeOptions("off"))
+    expect(
+      sessionRouteOptions({ pinned: null, settings: emptySettings(), modelSets: true }),
+    ).toEqual(sessionRouteOptions({ pinned: null, settings: emptySettings(), modelSets: true }))
   })
 
   it("covers every operating mode", () => {
@@ -190,39 +234,135 @@ describe("session mode menu (ADP-054)", () => {
   })
 })
 
-describe("session tier menu (ADP-055)", () => {
-  it("offers Follow routing ladder first, then every tier in order", () => {
-    const options = sessionTierOptions({ pinned: null })
+describe("session route menu (ADP-055, ADP-067)", () => {
+  const findRoute = (options: ReturnType<typeof sessionRouteOptions>, route: RouteRef) =>
+    options.find(
+      (o) => o.value.kind === "route" && JSON.stringify(o.value.route) === JSON.stringify(route),
+    )
+
+  it("offers Automatic first, then every tier in order", () => {
+    const options = sessionRouteOptions({
+      pinned: null,
+      settings: emptySettings(),
+      modelSets: true,
+    })
     expect(options.map((o) => o.value)).toEqual([
       { kind: "ladder" },
-      { kind: "tier", tier: "quick" },
-      { kind: "tier", tier: "standard" },
-      { kind: "tier", tier: "advanced" },
+      { kind: "route", route: { kind: "tier", tier: "quick" } },
+      { kind: "route", route: { kind: "tier", tier: "standard" } },
+      { kind: "route", route: { kind: "tier", tier: "advanced" } },
     ])
-    expect(options[0]?.title).toBe("Follow routing ladder")
-    expect(options[0]?.description).toBe("clear this session's tier request")
+    expect(options.map((o) => o.title)).toEqual([
+      "Automatic (recommended)",
+      "Always quick",
+      "Always standard",
+      "Always advanced",
+    ])
+    expect(options[0]?.description).toBe("Adaptive picks the capability tier per task")
   })
 
-  it("marks the pinned tier distinctly from the others", () => {
-    const options = sessionTierOptions({ pinned: "standard" })
-    const find = (tier: TierName) =>
-      options.find((o) => o.value.kind === "tier" && o.value.tier === tier)
-    expect(find("standard")?.title).toBe("standard (pinned)")
-    expect(find("quick")?.title).toBe("quick")
-    expect(find("advanced")?.title).toBe("advanced")
+  it("lists every manual set after the tiers, in display order", () => {
+    const settings = {
+      ...emptySettings(),
+      sets: [
+        modelSet("opus", "Opus only", [{ providerID: "p", id: "a" }]),
+        modelSet("cheap", "Cheap", []),
+      ],
+    }
+    const options = sessionRouteOptions({ pinned: null, settings, modelSets: true })
+    expect(options.map((o) => o.title)).toEqual([
+      "Automatic (recommended)",
+      "Always quick",
+      "Always standard",
+      "Always advanced",
+      "Opus only",
+      "Cheap",
+    ])
+    expect(findRoute(options, { kind: "set", id: "opus" })?.value).toEqual({
+      kind: "route",
+      route: { kind: "set", id: "opus" },
+    })
+    expect(findRoute(options, { kind: "set", id: "opus" })?.description).toBe(
+      "your model set · p/a",
+    )
+    expect(findRoute(options, { kind: "set", id: "cheap" })?.description).toBe(
+      "your model set · no models yet",
+    )
+  })
+
+  it("omits set rows on a tier-only host", () => {
+    const settings = {
+      ...emptySettings(),
+      sets: [modelSet("opus", "Opus only"), modelSet("cheap", "Cheap")],
+    }
+    const options = sessionRouteOptions({
+      pinned: { kind: "set", id: "opus" },
+      settings,
+      modelSets: false,
+    })
+    expect(options.map((o) => o.title)).toEqual([
+      "Automatic (recommended)",
+      "Always quick",
+      "Always standard",
+      "Always advanced",
+    ])
+  })
+
+  it("marks the pinned tier without disturbing the other rows", () => {
+    const options = sessionRouteOptions({
+      pinned: { kind: "tier", tier: "standard" },
+      settings: emptySettings(),
+      modelSets: true,
+    })
+    const titles = options.map((o) => o.title)
+    expect(titles).toContain("Always standard (pinned)")
+    expect(titles).toContain("Always quick")
+    expect(titles).toContain("Always advanced")
+    // Pin identity is exact: quick is not marked by a standard pin.
+    expect(titles).not.toContain("Always quick (pinned)")
+  })
+
+  it("keeps a pinned deleted set visible as a missing row", () => {
+    const options = sessionRouteOptions({
+      pinned: { kind: "set", id: "gone" },
+      settings: { ...emptySettings(), sets: [modelSet("opus", "Opus only")] },
+      modelSets: true,
+    })
+    expect(options.map((o) => o.title)).toContain("gone (pinned) (missing)")
+    expect(findRoute(options, { kind: "set", id: "gone" })?.description).toBe(
+      "this set was deleted — choose another route or Automatic",
+    )
+  })
+
+  it("marks only the pinned set, and only when kind and id both match", () => {
+    const settings = {
+      ...emptySettings(),
+      sets: [modelSet("opus", "Opus only"), modelSet("cheap", "Cheap")],
+    }
+    const options = sessionRouteOptions({
+      pinned: { kind: "set", id: "opus" },
+      settings,
+      modelSets: true,
+    })
+    expect(options.map((o) => o.title)).toContain("Opus only (pinned)")
+    expect(options.map((o) => o.title)).toContain("Cheap")
+    expect(options.map((o) => o.title)).toContain("Always quick")
   })
 
   it("describes each tier in plain language", () => {
-    const options = sessionTierOptions({ pinned: null })
-    const find = (tier: TierName) =>
-      options.find((o) => o.value.kind === "tier" && o.value.tier === tier)
-    expect(find("quick")?.description).toBe("routine edits, mechanical steps")
-    expect(find("standard")?.description).toBe("the default")
-    expect(find("advanced")?.description).toBe("multi-step design, broad refactors")
-  })
-
-  it("is deterministic", () => {
-    expect(sessionTierOptions({ pinned: "quick" })).toEqual(sessionTierOptions({ pinned: "quick" }))
-    expect(sessionTierOptions({ pinned: null })).toEqual(sessionTierOptions({ pinned: null }))
+    const options = sessionRouteOptions({
+      pinned: null,
+      settings: emptySettings(),
+      modelSets: true,
+    })
+    const tierOption = (tier: TierName) =>
+      options.find(
+        (o) =>
+          o.value.kind === "route" && o.value.route.kind === "tier" && o.value.route.tier === tier,
+      )
+    expect(tierOption("quick")?.description).toBe(tierDescription("quick"))
+    expect(tierOption("quick")?.description).toBe("routine edits, mechanical steps")
+    expect(tierOption("standard")?.description).toBe("the default")
+    expect(tierOption("advanced")?.description).toBe("multi-step design, broad refactors")
   })
 })

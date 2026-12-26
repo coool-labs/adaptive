@@ -9,7 +9,7 @@
  * for wake sweeps.
  */
 import { sameModelRef, type ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { ResumeOutcome } from "@coool/adaptive-core/flow/actions"
 
 /** How long another instance's owned switch or prompt stays recognizable. */
@@ -19,13 +19,13 @@ export const MAX_LEDGER_SESSIONS = 1024
 
 /** What a continuation prompted by another instance carries over. */
 export interface OwnedContinuation {
-  readonly tier?: TierName
+  readonly route?: RouteRef
   readonly cycles?: number
 }
 
 /** Prompt admission this instance applied for the unit that follows. */
 export interface PromptAdmission {
-  readonly tier?: TierName
+  readonly route?: RouteRef
   readonly continuation?: true
 }
 
@@ -109,7 +109,7 @@ export interface ProcessLedger {
   noteReceiptWrite(): void
   /**
    * Orders steering read-modify-write cycles across duplicate instances.
-   * Settings, session modes and tier requests are durable keys whose
+   * Settings, session modes and route requests are durable keys whose
    * in-memory snapshots must not drift when both instances write.
    */
   steeringOperation<T>(operation: () => Promise<T>): Promise<T>

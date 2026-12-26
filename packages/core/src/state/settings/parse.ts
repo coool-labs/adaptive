@@ -11,11 +11,18 @@
 import { OPERATING_MODES } from "../../routing/scheduler/types.js"
 import type { OperatingMode } from "../../routing/scheduler/types.js"
 import { normalizeTierList } from "../../routing/tier-policy/tier-list.js"
-import { TIERS } from "../../routing/tier-policy/types.js"
+import { TIERS, isModelSetId, isTierName } from "../../routing/tier-policy/types.js"
 import type { TierName } from "../../routing/tier-policy/types.js"
 import type { ModelRef } from "../../routing/work-unit/types.js"
-import { MAX_AGENT_TIERS, MAX_TIER_RESOURCES, SETTINGS_VERSION } from "./types.js"
-import type { SettingsV1 } from "./types.js"
+import {
+  MAX_AGENT_TIERS,
+  MAX_SET_LABEL,
+  MAX_SET_RESOURCES,
+  MAX_SETS,
+  MAX_TIER_RESOURCES,
+  SETTINGS_VERSION,
+} from "./types.js"
+import type { ModelSet, Settings } from "./types.js"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -113,6 +120,123 @@ function parseModelessTier(raw: unknown): TierName | undefined {
   return TIERS.find((tier) => tier === raw)
 }
 
+/** Tier names and the reserved `auto` virtual id can never name a manual set. */
+function isReservedSetId(id: string): boolean {
+  return isTierName(id) || id === "auto"
+}
+
+function parseSetLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const label = raw.trim()
+  return label.length === 0 || label.length > MAX_SET_LABEL ? undefined : label
+}
+
+function normalizedSetResources(raw: unknown): readonly ModelRef[] {
+  return Array.isArray(raw)
+    ? normalizeTierList(
+        raw.map(parseModelRef).filter((ref): ref is ModelRef => ref !== undefined),
+      ).slice(0, MAX_SET_RESOURCES)
+    : []
+}
+
+/**
+ * Read-path manual-set parsing. Invalid entries are dropped (migration-on-read
+ * repair), duplicate ids keep the first entry, and resources are normalized
+ * like tier lists. A set with no resources is kept: it is a valid editing
+ * state and routing defers `set-not-configured` rather than guessing.
+ */
+export function parseSets(raw: unknown): readonly ModelSet[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const sets: ModelSet[] = []
+  // Validate first, then cap: a corrupted payload with junk ahead of good
+  // entries keeps the good ones instead of losing them to the cap.
+  for (const entry of raw) {
+    if (sets.length === MAX_SETS) break
+    if (!isRecord(entry)) continue
+    const id = entry["id"]
+    const label = parseSetLabel(entry["label"])
+    if (typeof id !== "string" || !isModelSetId(id) || isReservedSetId(id)) continue
+    if (label === undefined || seen.has(id)) continue
+    seen.add(id)
+    sets.push({ id, label, resources: normalizedSetResources(entry["resources"]) })
+  }
+  return sets
+}
+
+/**
+ * Patch-path manual-set validation. A patch that names `sets` REPLACES the
+ * whole list, so identity, labels and duplicates are strict: silently
+ * dropping an entry would delete a set whose parked work is waiting. Labels
+ * must also be unique because a menu row shows only the label. Resource list
+ * contents still go through the shared normalization (repair of user-typed
+ * entries rather than data loss), matching the tier patch, but an
+ * over-bound raw list is rejected instead of silently truncated.
+ */
+function parseSetsPatch(raw: unknown): FieldParse<readonly ModelSet[]> {
+  if (!Array.isArray(raw)) return { ok: false, error: "invalid sets" }
+  if (raw.length > MAX_SETS) {
+    return { ok: false, error: `invalid sets: more than ${String(MAX_SETS)} entries` }
+  }
+  const seen = new Set<string>()
+  const labels = new Set<string>()
+  const sets: ModelSet[] = []
+  for (const [index, entry] of raw.entries()) {
+    if (!isRecord(entry)) return { ok: false, error: `invalid sets[${String(index)}]` }
+    const rawId = entry["id"]
+    if (typeof rawId !== "string" || !isModelSetId(rawId)) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].id: ${describePatchValue(rawId)}`,
+      }
+    }
+    if (isReservedSetId(rawId)) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].id: ${JSON.stringify(rawId)} is reserved`,
+      }
+    }
+    if (seen.has(rawId)) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].id: duplicate ${JSON.stringify(rawId)}`,
+      }
+    }
+    const label = parseSetLabel(entry["label"])
+    if (label === undefined) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].label: must be 1-${String(MAX_SET_LABEL)} characters`,
+      }
+    }
+    // The label is the only text a menu row shows; duplicates would make two
+    // sets indistinguishable and could silently route the wrong one.
+    if (labels.has(label)) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].label: duplicate ${JSON.stringify(label)}`,
+      }
+    }
+    const resourcesRaw = entry["resources"]
+    if (!Array.isArray(resourcesRaw)) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].resources: must be an array`,
+      }
+    }
+    if (resourcesRaw.length > MAX_SET_RESOURCES) {
+      return {
+        ok: false,
+        error: `invalid sets[${String(index)}].resources: more than ${String(MAX_SET_RESOURCES)} entries`,
+      }
+    }
+    seen.add(rawId)
+    labels.add(label)
+    sets.push({ id: rawId, label, resources: normalizedSetResources(resourcesRaw) })
+  }
+  return { ok: true, value: sets }
+}
+
 /**
  * Patch-path tier-list validation. Unlike the read path (which fills missing
  * or unusable tiers with `[]`), a patch that names `tiers` REPLACES the whole
@@ -173,12 +297,13 @@ function parseAgentTiersPatch(raw: unknown): FieldParse<Readonly<Record<string, 
   return { ok: true, value: Object.fromEntries(entries) }
 }
 
-/** Settings with nothing configured: OBSERVE, empty tiers, no pin (ADP-029/032). */
-export function defaultSettings(): SettingsV1 {
+/** Settings with nothing configured: OBSERVE, empty tiers/sets, no pin (ADP-029/032). */
+export function defaultSettings(): Settings {
   return {
     version: SETTINGS_VERSION,
     mode: "observe",
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     pin: null,
     agentTiers: {},
     inviteDismissed: false,
@@ -187,44 +312,46 @@ export function defaultSettings(): SettingsV1 {
 
 /**
  * Migration-on-read. `undefined`/absent record → defaults (first install);
- * versionless (v0 draft) and v1 records are validated field-wise with
+ * versionless (v0 draft) and v1/v2 records are validated field-wise with
  * defaults for unusable fields; a record written by a NEWER version is
  * returned as defaults rather than guessed at (and is only re-persisted once
  * the user changes something, which stamps the current version).
  */
-export function migrateSettings(raw: unknown): SettingsV1 {
+export function migrateSettings(raw: unknown): Settings {
   if (!isRecord(raw)) return defaultSettings()
   const version = raw["version"]
-  if (version !== SETTINGS_VERSION && version !== 0 && version !== undefined) {
+  if (version !== SETTINGS_VERSION && version !== 1 && version !== 0 && version !== undefined) {
     return defaultSettings()
   }
   return fieldsFrom(raw)
 }
 
-function fieldsFrom(raw: Record<string, unknown>): SettingsV1 {
+function fieldsFrom(raw: Record<string, unknown>): Settings {
   const mode = parseLegacyMode(raw["mode"]) ?? "observe"
   const tiers = parseTierLists(raw["tiers"]) ?? defaultSettings().tiers
+  const sets = parseSets(raw["sets"])
   const pin = parsePin(raw["pin"]) ?? null
   const agentTiers = parseAgentTiers(raw["agentTiers"]) ?? {}
   const inviteDismissed = raw["inviteDismissed"] === true
-  return { version: SETTINGS_VERSION, mode, tiers, pin, agentTiers, inviteDismissed }
+  return { version: SETTINGS_VERSION, mode, tiers, sets, pin, agentTiers, inviteDismissed }
 }
 
 /**
  * Validate a patch against current settings. The patch is WIRE input (unknown
  * by contract — surfaces send untrusted JSON over RPC; the SettingsPatch type
  * documents the expected shape, the field parsers enforce it). Invalid fields
- * collect error strings (at most one per field, five fields); a valid patch
+ * collect error strings (at most one per field, six fields); a valid patch
  * produces a NEW settings object (inputs are never mutated).
  */
 export function applyPatch(
-  current: SettingsV1,
+  current: Settings,
   patch: unknown,
-): { ok: true; settings: SettingsV1 } | { ok: false; errors: string[] } {
+): { ok: true; settings: Settings } | { ok: false; errors: string[] } {
   if (!isRecord(patch)) return { ok: false, errors: ["invalid patch"] }
   const request = patch as {
     mode?: unknown
     tiers?: unknown
+    sets?: unknown
     pin?: unknown
     agentTiers?: unknown
     inviteDismissed?: unknown
@@ -232,6 +359,7 @@ export function applyPatch(
   const errors: string[] = []
   let mode = current.mode
   let tiers = current.tiers
+  let sets = current.sets
   let pin = current.pin
   let agentTiers = current.agentTiers
   let inviteDismissed = current.inviteDismissed
@@ -244,6 +372,11 @@ export function applyPatch(
   if (request.tiers !== undefined) {
     const parsed = parseTierListsPatch(request.tiers)
     if (parsed.ok) tiers = parsed.value
+    else errors.push(parsed.error)
+  }
+  if (request.sets !== undefined) {
+    const parsed = parseSetsPatch(request.sets)
+    if (parsed.ok) sets = parsed.value
     else errors.push(parsed.error)
   }
   // `pin === null` is a meaningful clear and must not read as absence.
@@ -265,6 +398,6 @@ export function applyPatch(
   if (errors.length > 0) return { ok: false, errors }
   return {
     ok: true,
-    settings: { version: SETTINGS_VERSION, mode, tiers, pin, agentTiers, inviteDismissed },
+    settings: { version: SETTINGS_VERSION, mode, tiers, sets, pin, agentTiers, inviteDismissed },
   }
 }

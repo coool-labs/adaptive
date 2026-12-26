@@ -19,7 +19,7 @@ import { expect, test } from "@playwright/test"
 import { OpenCode } from "@opencode/client"
 import { adaptiveRpc } from "../../src/rpc/definition.js"
 import { HOST_PASSWORD } from "../runtime-e2e/helpers.js"
-import { connect, hostUrl, rpc } from "./app.js"
+import { connect, hostUrl, rpc, signIn } from "./app.js"
 
 const surfaceClient = (): ReturnType<typeof OpenCode.make> =>
   OpenCode.make({
@@ -112,7 +112,7 @@ test.describe("cross-surface sync (ADP-044)", () => {
       const event = await watch.next(15_000)
       expect(event, "settings-changed event").toBeDefined()
       if (event === undefined) return
-      expect(event.version).toBe(1)
+      expect(event.version).toBe(2)
       expect((await other["settings.get"]()).mode).toBe("active")
       expect((await other["status.get"]()).mode).toBe("active")
     } finally {
@@ -133,8 +133,10 @@ test.describe("cross-surface sync (ADP-044)", () => {
       const event = await watch.next(15_000)
       expect(event, "settings-changed event").toBeDefined()
       // The web surface holds no settings state: a fresh load reads the
-      // server and observes the same settings.
-      await connect(page, HOST_PASSWORD)
+      // server and observes the same settings. Only a loaded page is needed —
+      // navigating to Home is a host-shell quirk that the RPC read never
+      // depends on.
+      await signIn(page, HOST_PASSWORD)
       expect((await rpc(page, "settings.get"))["mode"]).toBe("active")
       expect((await rpc(page, "status.get"))["mode"]).toBe("active")
     } finally {

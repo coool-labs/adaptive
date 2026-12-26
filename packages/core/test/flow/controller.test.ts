@@ -1,28 +1,31 @@
-// covers: ["ADP-032", "ADP-033", "ADP-054", "ADP-055"]
+// covers: ["ADP-032", "ADP-033", "ADP-054", "ADP-055", "ADP-066", "ADP-067"]
 import { describe, expect, it } from "vitest"
 
 import { INVITE_MESSAGE, runAdaptive } from "../../src/flow/controller.js"
 import { OPENCODE_COPY } from "../host-copy.js"
 const INVITE_TITLE = OPENCODE_COPY.inviteTitle
 import { errorText } from "../../src/flow/options.js"
-import { applyPatch } from "../../src/state/settings/index.js"
+import { applyPatch, MAX_SETS, SETTINGS_VERSION } from "../../src/state/settings/index.js"
 import { STATUS_EMPTY_MESSAGE, statusTable } from "../../src/flow/status.js"
 import type { Receipt } from "../../src/state/receipts/index.js"
-import type { SettingsPatch, SettingsV1 } from "../../src/state/settings/index.js"
+import type { ModelSet, Settings, SettingsPatch } from "../../src/state/settings/index.js"
 import type { PatchResult } from "../../src/state/settings/index.js"
 import type { AdaptiveApi, AdaptiveView } from "../../src/flow/controller.js"
-import type { ModelSummary, TierEditorChoice } from "../../src/flow/tiers.js"
-import type { TierName } from "../../src/routing/tier-policy/types.js"
-import type { StatusSnapshot, TierResourceStatus } from "../../src/status.js"
+import type { ModelSummary, ResourceEditorChoice } from "../../src/flow/tiers.js"
+import type { RouteRef } from "../../src/routing/tier-policy/types.js"
+import type { ResourceStatus, StatusSnapshot } from "../../src/status.js"
 
 interface FakeView extends AdaptiveView {
   selectQueue: unknown[]
   confirmQueue: (boolean | undefined)[]
+  inputQueue: (string | undefined)[]
   alerts: { title: string; message: string }[]
-  tables: { title: string; lines: string[] }[]
+  tables: { title: string; lines: string[]; compactLines?: string[] }[]
   toasts: { message: string; variant?: string }[]
   selects: string[]
   selectOptions: { title: string; value: unknown; description?: string }[][]
+  inputSpecs: { title: string; placeholder?: string; value?: string }[]
+  confirmSpecs: { title: string; message: string; confirmLabel?: string }[]
   pagedSpecs: {
     title: string
     options: { title: string; value: unknown }[]
@@ -34,11 +37,14 @@ function fakeView(): FakeView {
   const state = {
     selectQueue: [] as unknown[],
     confirmQueue: [] as (boolean | undefined)[],
+    inputQueue: [] as (string | undefined)[],
     alerts: [] as { title: string; message: string }[],
-    tables: [] as { title: string; lines: string[] }[],
+    tables: [] as { title: string; lines: string[]; compactLines?: string[] }[],
     toasts: [] as { message: string; variant?: string }[],
     selects: [] as string[],
     selectOptions: [] as { title: string; value: unknown; description?: string }[][],
+    inputSpecs: [] as { title: string; placeholder?: string; value?: string }[],
+    confirmSpecs: [] as { title: string; message: string; confirmLabel?: string }[],
     pagedSpecs: [] as {
       title: string
       options: { title: string; value: unknown }[]
@@ -70,7 +76,20 @@ function fakeView(): FakeView {
     },
     confirm: (spec) => {
       expect(spec.title.length).toBeGreaterThan(0)
+      state.confirmSpecs.push({
+        title: spec.title,
+        message: spec.message,
+        ...(spec.confirmLabel === undefined ? {} : { confirmLabel: spec.confirmLabel }),
+      })
       return Promise.resolve(state.confirmQueue.shift())
+    },
+    input: (spec) => {
+      state.inputSpecs.push({
+        title: spec.title,
+        placeholder: spec.placeholder,
+        ...(spec.value === undefined ? {} : { value: spec.value }),
+      })
+      return Promise.resolve(state.inputQueue.shift())
     },
     alert: (spec) => {
       state.alerts.push(spec)
@@ -87,11 +106,12 @@ function fakeView(): FakeView {
   return Object.assign(view, state)
 }
 
-function settings(overrides: Partial<SettingsV1> = {}): SettingsV1 {
+function settings(overrides: Partial<Settings> = {}): Settings {
   return {
-    version: 1,
+    version: SETTINGS_VERSION,
     mode: "observe",
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     pin: null,
     agentTiers: {},
     inviteDismissed: true,
@@ -100,7 +120,7 @@ function settings(overrides: Partial<SettingsV1> = {}): SettingsV1 {
 }
 
 /** A server-side store: field absence in the patch means "leave unchanged". */
-function patched(base: SettingsV1, patch: SettingsPatch): SettingsV1 {
+function patched(base: Settings, patch: SettingsPatch): Settings {
   const applied = applyPatch(base, patch)
   if (!applied.ok) throw new Error("test fixture sent an invalid patch")
   return applied.settings
@@ -111,14 +131,16 @@ function statusSnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
     ...overrides,
   }
 }
 
-function resource(overrides: Partial<TierResourceStatus> = {}): TierResourceStatus {
+function resource(overrides: Partial<ResourceStatus> = {}): ResourceStatus {
   return {
     ref: { providerID: "prov", id: "m1" },
     health: "rate_limited",
@@ -152,8 +174,8 @@ function fakeApi(overrides: Partial<AdaptiveApi> = {}, patches: SettingsPatch[] 
     receipts: () => Promise.resolve([] as Receipt[]),
     sessionMode: () => Promise.resolve(null),
     setSessionMode: () => Promise.resolve({ ok: true }),
-    tierRequest: () => Promise.resolve(null),
-    setTierRequest: () => Promise.resolve({ ok: true }),
+    routeRequest: () => Promise.resolve(null),
+    setRouteRequest: () => Promise.resolve({ ok: true }),
   }
   return Object.assign(api, overrides)
 }
@@ -168,8 +190,24 @@ function rejectingPatchApi(errors: string[]): AdaptiveApi {
   })
 }
 
-function resourceChoice(index: number): TierEditorChoice {
+function resourceChoice(index: number): ResourceEditorChoice {
   return { kind: "resource", index, ref: { providerID: "prov", id: "abc"[index] ?? "a" } }
+}
+
+function setChoice(id: string): { kind: "set"; id: string } {
+  return { kind: "set", id }
+}
+
+function tierChoice(tier: "quick" | "standard" | "advanced"): { kind: "tier"; tier: typeof tier } {
+  return { kind: "tier", tier }
+}
+
+function modelSet(
+  id: string,
+  label: string,
+  resources: readonly { providerID: string; id: string }[] = [],
+): ModelSet {
+  return { id, label, resources }
 }
 
 function envWith(
@@ -194,6 +232,8 @@ function env(
     models?: ModelSummary[]
     sessionID?: string
     copy?: typeof OPENCODE_COPY
+    /** False models Pi's tier-only host: no set rows and no "New model set". */
+    modelSets?: boolean
   } = {},
 ) {
   return {
@@ -201,6 +241,7 @@ function env(
     api: overrides.api ?? fakeApi(),
     view: overrides.view ?? fakeView(),
     models: () => overrides.models ?? models(),
+    modelSets: overrides.modelSets ?? true,
     ...(overrides.sessionID !== undefined ? { sessionID: overrides.sessionID } : {}),
   }
 }
@@ -210,11 +251,11 @@ const EXIT = [undefined]
 it("opens a requested shared screen before the main menu", async () => {
   const e = env()
   await runAdaptive(e, "models")
-  expect(e.view.selects).toEqual(["Tier", "Adaptive (observe)"])
+  expect(e.view.selects).toEqual(["Models", "Adaptive (observe)"])
 })
 
 describe("controller: host operations", () => {
-  const BASE_ROWS = ["Status", "Models", "Mode", "Tier", "Pin", "Receipts"]
+  const BASE_ROWS = ["Status", "Models", "Mode", "This", "Pin", "Receipts"]
   const titles = (e: ReturnType<typeof env>) =>
     e.view.selectOptions[0]?.map((option) => option.title.split(" ")[0])
 
@@ -278,7 +319,11 @@ describe("controller: host operations", () => {
       api: fakeApi({
         status: () =>
           Promise.resolve(
-            statusSnapshot({ waiting: [{ sessionID: "s1", tier: "standard", resumeAt: null }] }),
+            statusSnapshot({
+              waiting: [
+                { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
+              ],
+            }),
           ),
       }),
     })
@@ -425,6 +470,25 @@ describe("controller: status branch", () => {
     e.view.selectQueue.push("status", ...EXIT)
     await runAdaptive(e)
     expect(e.view.alerts[0]?.message).toBe(STATUS_EMPTY_MESSAGE)
+  })
+
+  it("shows a table when only a manual set has resources", async () => {
+    const snapshot = statusSnapshot({
+      sets: [
+        {
+          id: "opus",
+          label: "Opus only",
+          resources: [resource()],
+          exists: true,
+        },
+      ],
+    })
+    const e = env({ api: fakeApi({ status: () => Promise.resolve(snapshot) }) })
+    e.view.selectQueue.push("status", ...EXIT)
+    await runAdaptive(e)
+    expect(e.view.tables[0]?.title).toBe("Status")
+    expect(e.view.tables[0]?.lines).toEqual(statusTable(snapshot))
+    expect(e.view.tables[0]?.compactLines).toBeDefined()
   })
 
   it("toasts when the status page cannot load, while the menu stays silent", async () => {
@@ -806,13 +870,13 @@ describe("controller: settings fetch failures inside menu loops", () => {
         },
       }),
     })
-    e.view.selectQueue.push("tier", undefined)
+    e.view.selectQueue.push("status", undefined)
     await runAdaptive(e)
     expect(e.view.selects[0]).toBe("Adaptive (observe)")
     expect(e.view.toasts).toEqual([])
   })
 
-  it("the tier editor exits with the last confirmed save when a refetch fails", async () => {
+  it("the models editor exits with the last confirmed save when a refetch fails", async () => {
     // Entry read and the editor's first pass succeed; the editor's SECOND
     // pass (after exiting its first tier view) fails: tryApi toasts, the
     // editor returns the last confirmed snapshot, and the menu re-renders.
@@ -827,169 +891,258 @@ describe("controller: settings fetch failures inside menu loops", () => {
         },
       }),
     })
-    e.view.selectQueue.push("models", "tier", undefined, undefined)
+    e.view.selectQueue.push("models", tierChoice("standard"), undefined, undefined)
     await runAdaptive(e)
     expect(e.view.toasts).toEqual([{ message: "settings down", variant: "error" }])
     expect(e.view.selects.at(-1)).toBe("Adaptive (observe)")
   })
 })
 
-describe("controller: session tier-request branch (ADP-055)", () => {
-  it("alerts on home when Tier is picked and returns to the menu", async () => {
+describe("controller: session route branch (ADP-055, ADP-067)", () => {
+  interface RouteWrite {
+    sessionID: string
+    route: RouteRef | null
+  }
+
+  /** A stateful route store: the menu re-reads what the last write left. */
+  function routeStore(initial: RouteRef | null = null): {
+    api: AdaptiveApi
+    writes: RouteWrite[]
+    current: () => RouteRef | null
+  } {
+    let pinned = initial
+    const writes: RouteWrite[] = []
+    return {
+      writes,
+      current: () => pinned,
+      api: fakeApi({
+        routeRequest: () => Promise.resolve(pinned),
+        setRouteRequest: (sessionID, route) => {
+          pinned = route
+          writes.push({ sessionID, route })
+          return Promise.resolve({ ok: true })
+        },
+      }),
+    }
+  }
+
+  it("alerts on home when This session is picked and returns to the menu", async () => {
     const e = env({})
-    e.view.selectQueue.push("tier", undefined)
+    e.view.selectQueue.push("session", undefined)
     await runAdaptive(e)
     expect(e.view.alerts).toContainEqual({
       title: "This session",
       message:
-        "This session's tier request can only be changed inside a session. Open a session and run /adaptive from there.",
+        "This session's models can only be changed inside a session. Open a session and run /adaptive from there.",
     })
     expect(e.view.selectQueue.length).toBe(0)
+    expect(e.view.selects).toEqual(["Adaptive (observe)", "Adaptive (observe)"])
   })
 
-  it("offers Follow routing ladder first, then the tiers with the pinned one marked", async () => {
+  it("offers Automatic first, then the tiers and sets with the pinned one marked", async () => {
     const e = env({
       sessionID: "ses_1",
-      api: fakeApi({ tierRequest: () => Promise.resolve("quick" as const) }),
+      api: fakeApi({
+        settings: () => Promise.resolve(settings({ sets: [modelSet("opus", "Opus only")] })),
+        routeRequest: () => Promise.resolve({ kind: "tier", tier: "quick" }),
+      }),
     })
-    e.view.selectQueue.push("tier", undefined, undefined)
+    e.view.selectQueue.push("session", undefined, undefined)
     await runAdaptive(e)
     const options = e.view.selectOptions[1]
-    if (options === undefined) throw new Error("tier menu was not shown")
+    if (options === undefined) throw new Error("route menu was not shown")
     expect(options.map((option) => option.title)).toEqual([
-      "Follow routing ladder",
-      "quick (pinned)",
-      "standard",
-      "advanced",
+      "Automatic (recommended)",
+      "Always quick (pinned)",
+      "Always standard",
+      "Always advanced",
+      "Opus only",
     ])
     expect(options[0]?.value).toEqual({ kind: "ladder" })
+    expect(options.map((option) => option.value)).toContainEqual({
+      kind: "route",
+      route: { kind: "set", id: "opus" },
+    })
+  })
+
+  it("hides set routes on a tier-only host", async () => {
+    const e = env({
+      modelSets: false,
+      sessionID: "ses_1",
+      api: fakeApi({
+        settings: () => Promise.resolve(settings({ sets: [modelSet("opus", "Opus only")] })),
+      }),
+    })
+    e.view.selectQueue.push("session", undefined, undefined)
+    await runAdaptive(e)
+    const options = e.view.selectOptions[1]
+    if (options === undefined) throw new Error("route menu was not shown")
+    expect(options.map((option) => option.title)).toEqual([
+      "Automatic (recommended)",
+      "Always quick",
+      "Always standard",
+      "Always advanced",
+    ])
   })
 
   it("picking a tier pins the session's request and retitles the menu entry", async () => {
-    const sets: unknown[] = []
-    let pinned: TierName | null = null
-    const e = env({
-      sessionID: "ses_1",
-      api: fakeApi({
-        tierRequest: () => Promise.resolve(pinned),
-        setTierRequest: (sessionID, tier) => {
-          pinned = tier as TierName | null
-          sets.push({ sessionID, tier })
-          return Promise.resolve({ ok: true })
-        },
-      }),
-    })
-    e.view.selectQueue.push("tier", { kind: "tier", tier: "advanced" }, undefined)
+    const store = routeStore()
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "advanced" } },
+      undefined,
+    )
     await runAdaptive(e)
-    expect(sets).toEqual([{ sessionID: "ses_1", tier: "advanced" }])
+    expect(store.writes).toEqual([
+      { sessionID: "ses_1", route: { kind: "tier", tier: "advanced" } },
+    ])
     // The menu re-rendered after the pin: the last main-menu render shows it.
     const reRendered = e.view.selectOptions[2]
-    expect(reRendered?.find((option) => option.value === "tier")?.description).toBe(
-      "pinned to advanced — steers this session",
+    expect(reRendered?.find((option) => option.value === "session")?.description).toBe(
+      "always advanced — steers this session",
     )
   })
 
-  it("picking Follow routing ladder clears the request", async () => {
-    const sets: unknown[] = []
-    let pinned: TierName | null = "quick"
+  it("picking a set pins that set route and names the set in the menu", async () => {
+    const store = routeStore()
     const e = env({
       sessionID: "ses_1",
-      api: fakeApi({
-        tierRequest: () => Promise.resolve(pinned),
-        setTierRequest: (sessionID, tier) => {
-          pinned = tier as TierName | null
-          sets.push({ sessionID, tier })
-          return Promise.resolve({ ok: true })
-        },
-      }),
+      api: {
+        ...store.api,
+        settings: () => Promise.resolve(settings({ sets: [modelSet("opus", "Opus only")] })),
+      },
     })
-    e.view.selectQueue.push("tier", { kind: "ladder" }, undefined)
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "set", id: "opus" } },
+      undefined,
+    )
     await runAdaptive(e)
-    expect(sets).toEqual([{ sessionID: "ses_1", tier: null }])
+    expect(store.writes).toEqual([{ sessionID: "ses_1", route: { kind: "set", id: "opus" } }])
+    expect(e.view.selectOptions[2]?.find((option) => option.value === "session")?.description).toBe(
+      "always Opus only — steers this session",
+    )
+  })
+
+  it("picking Automatic clears the request", async () => {
+    const store = routeStore({ kind: "tier", tier: "quick" })
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push("session", { kind: "ladder" }, undefined)
+    await runAdaptive(e)
+    expect(store.writes).toEqual([{ sessionID: "ses_1", route: null }])
     // The menu re-rendered after the clear: the null result must survive the
     // per-loop fetch (not be coerced to undefined) so the description says the
     // ladder decides again.
-    const reRendered = e.view.selectOptions[2]
-    expect(reRendered?.find((option) => option.value === "tier")?.description).toBe(
-      "not pinned — the routing ladder decides",
+    expect(e.view.selectOptions[2]?.find((option) => option.value === "session")?.description).toBe(
+      "automatic — the routing ladder decides",
     )
   })
 
-  it("picking the already-pinned tier is a no-op", async () => {
-    const sets: unknown[] = []
-    const e = env({
-      sessionID: "ses_1",
-      api: fakeApi({
-        tierRequest: () => Promise.resolve("standard"),
-        setTierRequest: (sessionID, tier) => {
-          sets.push({ sessionID, tier })
-          return Promise.resolve({ ok: true })
-        },
-      }),
-    })
-    e.view.selectQueue.push("tier", { kind: "tier", tier: "standard" }, undefined)
+  it("picking Automatic when nothing is pinned writes nothing", async () => {
+    const store = routeStore()
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push("session", { kind: "ladder" }, undefined)
     await runAdaptive(e)
-    expect(sets).toEqual([])
+    expect(store.writes).toEqual([])
   })
 
-  it("toasts Settings saved only on the first tier save of a dialog session", async () => {
-    let pinned: TierName | null = null
-    const e = env({
-      sessionID: "ses_1",
-      api: fakeApi({
-        tierRequest: () => Promise.resolve(pinned),
-        setTierRequest: (_sessionID, tier) => {
-          // The controller's API surface passes the tier as a raw string; the
-          // RPC layer validates it, so this fixture narrows it to TierName.
-          pinned = tier as TierName | null
-          return Promise.resolve({ ok: true })
-        },
-      }),
-    })
+  it("picking the already-pinned tier is a no-op", async () => {
+    const store = routeStore({ kind: "tier", tier: "standard" })
+    const e = env({ sessionID: "ses_1", api: store.api })
     e.view.selectQueue.push(
-      "tier",
-      { kind: "tier", tier: "quick" },
-      "tier",
-      { kind: "tier", tier: "advanced" },
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "standard" } },
+      undefined,
+    )
+    await runAdaptive(e)
+    expect(store.writes).toEqual([])
+  })
+
+  it("picking the already-pinned set is a no-op", async () => {
+    const store = routeStore({ kind: "set", id: "opus" })
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "set", id: "opus" } },
+      undefined,
+    )
+    await runAdaptive(e)
+    expect(store.writes).toEqual([])
+  })
+
+  it("switches between a pinned tier and a set", async () => {
+    const store = routeStore({ kind: "tier", tier: "quick" })
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "set", id: "opus" } },
+      undefined,
+    )
+    await runAdaptive(e)
+    expect(store.writes).toEqual([{ sessionID: "ses_1", route: { kind: "set", id: "opus" } }])
+  })
+
+  it("toasts Settings saved only on the first route save of a dialog session", async () => {
+    const store = routeStore()
+    const e = env({ sessionID: "ses_1", api: store.api })
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "quick" } },
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "advanced" } },
       undefined,
     )
     await runAdaptive(e)
     expect(e.view.toasts.filter((t) => t.message === "Settings saved")).toHaveLength(1)
   })
 
-  it("alerts on an invalid tier-request result", async () => {
-    const sets: unknown[] = []
+  it("alerts on an invalid route result", async () => {
+    const writes: RouteWrite[] = []
     const e = env({
       sessionID: "ses_1",
       api: fakeApi({
-        setTierRequest: (sessionID, tier) => {
-          sets.push({ sessionID, tier })
-          return Promise.resolve({ ok: false, errors: ["tier refused"] })
+        setRouteRequest: (sessionID, route) => {
+          writes.push({ sessionID, route })
+          return Promise.resolve({ ok: false, errors: ["route refused"] })
         },
       }),
     })
-    e.view.selectQueue.push("tier", { kind: "tier", tier: "quick" }, undefined)
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "set", id: "opus" } },
+      undefined,
+    )
     await runAdaptive(e)
-    expect(sets).toEqual([{ sessionID: "ses_1", tier: "quick" }])
-    expect(e.view.alerts).toContainEqual({ title: "Invalid tier request", message: "tier refused" })
+    expect(writes).toEqual([{ sessionID: "ses_1", route: { kind: "set", id: "opus" } }])
+    expect(e.view.alerts).toContainEqual({
+      title: "Invalid session route",
+      message: "route refused",
+    })
   })
 
   it("toasts when the request fetch fails and skips the menu", async () => {
     const e = env({
       sessionID: "ses_1",
-      api: fakeApi({ tierRequest: () => Promise.reject(new Error("raw")) }),
+      api: fakeApi({ routeRequest: () => Promise.reject(new Error("raw")) }),
     })
-    e.view.selectQueue.push("tier", undefined)
+    e.view.selectQueue.push("session", undefined)
     await runAdaptive(e)
     expect(e.view.toasts.map((t) => t.message)).toEqual(["raw"])
+    // The route menu never opened: only the main menu was shown.
+    expect(e.view.selects).toEqual(["Adaptive (observe)", "Adaptive (observe)"])
   })
 
   it("toasts when the request write fails and stays in the menu", async () => {
     const e = env({
       sessionID: "ses_1",
-      api: fakeApi({ setTierRequest: () => Promise.reject(new Error("storage down")) }),
+      api: fakeApi({ setRouteRequest: () => Promise.reject(new Error("storage down")) }),
     })
-    e.view.selectQueue.push("tier", { kind: "tier", tier: "quick" }, undefined)
+    e.view.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "quick" } },
+      undefined,
+    )
     await runAdaptive(e)
     expect(e.view.toasts.map((t) => t.message)).toEqual(["storage down"])
   })
@@ -1019,11 +1172,11 @@ describe("controller: tiers branch", () => {
       const e = env({ api })
       e.view.selectQueue.push(
         "models",
-        "standard",
+        tierChoice("standard"),
         { kind: "add" },
         { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
-        undefined, // Escape the tier page: back to the tier list.
-        "quick",
+        undefined, // Escape the tier page: back to the model list.
+        tierChoice("quick"),
         { kind: "add" },
         { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
         undefined,
@@ -1078,7 +1231,7 @@ describe("controller: tiers branch", () => {
     const e = env({ api })
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
       ...EXIT,
@@ -1161,14 +1314,14 @@ describe("controller: tiers branch", () => {
 
   it("returns to the tier editor when the editor choice is cancelled", async () => {
     const e = env()
-    e.view.selectQueue.push("models", "standard", undefined, ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), undefined, ...EXIT)
     await runAdaptive(e)
     expect(e.view.selectQueue.length).toBe(0)
   })
 
   it("returns to the tier menu on escape", async () => {
     const e = env()
-    e.view.selectQueue.push("models", "standard", undefined, ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), undefined, ...EXIT)
     await runAdaptive(e)
     expect(e.view.selectQueue.length).toBe(0)
   })
@@ -1188,7 +1341,7 @@ describe("controller: tiers branch", () => {
     const e = env({ api })
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
       undefined, // Escape the tier page: back to the tier list.
@@ -1206,8 +1359,8 @@ describe("controller: tiers branch", () => {
       throw new Error("the tier page never re-rendered")
     }
     // Between the two page renders only the add flow appears — never the
-    // tier list ("Tier").
-    expect(e.view.selects.slice(first + 1, second)).not.toContain("Tier")
+    // model list ("Models").
+    expect(e.view.selects.slice(first + 1, second)).not.toContain("Models")
     expect(e.view.selectOptions[second]?.map((option) => option.title)).toContain("prov/b")
   })
 
@@ -1231,7 +1384,7 @@ describe("controller: tiers branch", () => {
     const e = env({ api })
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
       undefined,
@@ -1255,7 +1408,7 @@ describe("controller: tiers branch", () => {
     const { e, patches } = envWith()
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high"] },
       { variant: "high" },
@@ -1273,11 +1426,27 @@ describe("controller: tiers branch", () => {
     ])
   })
 
+  it("adds the bare model when the variant menu's default row is picked", async () => {
+    const { e, patches } = envWith()
+    e.view.selectQueue.push(
+      "models",
+      tierChoice("standard"),
+      { kind: "add" },
+      { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high"] },
+      { variant: undefined },
+      ...EXIT,
+    )
+    await runAdaptive(e)
+    expect(patches).toEqual([
+      { tiers: { quick: [], standard: [{ providerID: "prov", id: "a" }], advanced: [] } },
+    ])
+  })
+
   it("aborts when the variant choice is cancelled", async () => {
     const { e, patches } = envWith()
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high"] },
       undefined,
@@ -1291,7 +1460,7 @@ describe("controller: tiers branch", () => {
     const { e, patches } = envWith()
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
       ...EXIT,
@@ -1310,7 +1479,7 @@ describe("controller: tiers branch", () => {
 
   it("aborts when the model picker is cancelled", async () => {
     const { e, patches } = envWith()
-    e.view.selectQueue.push("models", "standard", { kind: "add" }, undefined, ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), { kind: "add" }, undefined, ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([])
   })
@@ -1319,7 +1488,7 @@ describe("controller: tiers branch", () => {
     const e = env({ api: rejectingPatchApi(["invalid tiers"]) })
     e.view.selectQueue.push(
       "models",
-      "standard",
+      tierChoice("standard"),
       { kind: "add" },
       { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
       ...EXIT,
@@ -1329,7 +1498,7 @@ describe("controller: tiers branch", () => {
     expect(e.view.alerts[0]?.message).toContain("invalid tiers")
   })
 
-  function tierSettings(refs: { providerID: string; id: string }[]): SettingsV1 {
+  function tierSettings(refs: { providerID: string; id: string }[]): Settings {
     return settings({
       mode: "active",
       tiers: { quick: [], standard: refs, advanced: [] },
@@ -1346,7 +1515,7 @@ describe("controller: tiers branch", () => {
           ]),
         ),
     })
-    e.view.selectQueue.push("models", "standard", resourceChoice(1), "up", ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(1), "up", ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([
       {
@@ -1373,7 +1542,7 @@ describe("controller: tiers branch", () => {
           ]),
         ),
     })
-    e.view.selectQueue.push("models", "standard", resourceChoice(2), "top", ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(2), "top", ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([
       {
@@ -1400,7 +1569,7 @@ describe("controller: tiers branch", () => {
           ]),
         ),
     })
-    e.view.selectQueue.push("models", "standard", resourceChoice(0), "down", ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(0), "down", ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([
       {
@@ -1421,7 +1590,7 @@ describe("controller: tiers branch", () => {
       settings: () => Promise.resolve(tierSettings([{ providerID: "prov", id: "a" }])),
     })
     e.view.confirmQueue.push(true)
-    e.view.selectQueue.push("models", "standard", resourceChoice(0), "remove", ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(0), "remove", ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([{ tiers: { quick: [], standard: [], advanced: [] } }])
   })
@@ -1431,9 +1600,471 @@ describe("controller: tiers branch", () => {
       settings: () => Promise.resolve(tierSettings([{ providerID: "prov", id: "a" }])),
     })
     e.view.confirmQueue.push(false)
-    e.view.selectQueue.push("models", "standard", resourceChoice(0), "remove", ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(0), "remove", ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([])
+  })
+})
+
+describe("controller: model sets (ADP-066)", () => {
+  const A = { providerID: "prov", id: "a" }
+  const B = { providerID: "prov", id: "b" }
+  const OPUS = modelSet("opus", "Opus only", [A])
+
+  interface Store {
+    api: AdaptiveApi
+    writes: SettingsPatch[]
+    current: () => Settings
+  }
+
+  /** A stateful settings store: every write is applied and re-read. */
+  function store(initial: Settings): Store {
+    let current = initial
+    const writes: SettingsPatch[] = []
+    const api = fakeApi({
+      settings: () => Promise.resolve(current),
+      setSettings: (patch) => {
+        writes.push(patch)
+        current = patched(current, patch)
+        return Promise.resolve({ ok: true, settings: current } satisfies PatchResult)
+      },
+    })
+    return { api, writes, current: () => current }
+  }
+
+  function setStatus(id: string, label: string): StatusSnapshot {
+    return statusSnapshot({
+      sets: [{ id, label, resources: [], exists: true }],
+    })
+  }
+
+  describe("creating a set", () => {
+    it("creates it from a typed name with a slug id and no resources", async () => {
+      const s = store(settings())
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Opus only")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [{ id: "opus-only", label: "Opus only", resources: [] }] }])
+      expect(e.view.inputSpecs).toEqual([
+        { title: "New model set", placeholder: "Set name (for example: Opus only)" },
+      ])
+    })
+
+    it("falls back to the id 'set' when the name has no usable characters", async () => {
+      const s = store(settings())
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("!!!")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes[0]).toEqual({ sets: [{ id: "set", label: "!!!", resources: [] }] })
+    })
+
+    it("suffixes a slug that a tier name or an existing set already holds", async () => {
+      const s = store(settings({ sets: [modelSet("quick-2", "Existing")] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Quick")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes[0]).toEqual({
+        sets: [
+          { id: "quick-2", label: "Existing", resources: [] },
+          { id: "quick-3", label: "Quick", resources: [] },
+        ],
+      })
+    })
+
+    it("suffixes the reserved virtual id 'auto'", async () => {
+      const s = store(settings())
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Auto")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes[0]).toEqual({ sets: [{ id: "auto-2", label: "Auto", resources: [] }] })
+    })
+
+    it("alerts on a blank name and writes nothing", async () => {
+      const s = store(settings())
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("   ")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.alerts).toEqual([{ title: "New model set", message: "A set needs a name." }])
+    })
+
+    it("rejects a duplicate set name without prompting again", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Opus only")
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.alerts).toEqual([
+        { title: "New model set", message: 'A set named "Opus only" already exists.' },
+      ])
+    })
+
+    it("stops at the set limit before prompting", async () => {
+      const sets = Array.from({ length: MAX_SETS }, (_, index) =>
+        modelSet(`set-${String(index)}`, `Set ${String(index)}`),
+      )
+      const s = store(settings({ sets }))
+      const e = env({ api: s.api })
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.inputSpecs).toEqual([])
+      expect(e.view.alerts[0]?.message).toBe(
+        `You can keep up to ${String(MAX_SETS)} model sets. Delete one before adding another.`,
+      )
+    })
+
+    it("leaves state unchanged when the name prompt is cancelled", async () => {
+      const s = store(settings())
+      const e = env({ api: s.api })
+      e.view.inputQueue.push(undefined)
+      e.view.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.alerts).toEqual([])
+    })
+  })
+
+  describe("editing a set", () => {
+    it("renames it and keeps the stable id", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Renamed")
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "rename" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [{ id: "opus", label: "Renamed", resources: [A] }] }])
+      expect(e.view.inputSpecs).toEqual([
+        { title: "Rename set", placeholder: "Set name", value: "Opus only" },
+      ])
+    })
+
+    it("ignores a rename that is cancelled, blank, or unchanged", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Opus only", "   ", undefined)
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "rename" },
+        { kind: "rename" },
+        { kind: "rename" },
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.inputSpecs).toHaveLength(3)
+    })
+
+    it("rejects a rename that collides with another set's label", async () => {
+      const s = store(settings({ sets: [OPUS, modelSet("other", "Other")] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Other")
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "rename" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.alerts).toEqual([
+        { title: "Rename set", message: 'Another set is already named "Other".' },
+      ])
+    })
+
+    it("deletes it after a single confirmation", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.confirmQueue.push(true)
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "delete" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [] }])
+      expect(e.view.confirmSpecs).toEqual([
+        {
+          title: "Delete set",
+          message:
+            'Delete "Opus only"? Models stay configured in their providers; only this set is removed.',
+          confirmLabel: "Delete",
+        },
+      ])
+    })
+
+    it("keeps the set when the deletion is withdrawn", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.confirmQueue.push(false)
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "delete" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+    })
+
+    it("warns about parked work on the set and deletes only on confirm", async () => {
+      const parked = statusSnapshot({
+        waiting: [{ sessionID: "s9", route: { kind: "set", id: "opus" }, resumeAt: null }],
+      })
+      const s = store(settings({ sets: [OPUS] }))
+      const declined = env({ api: { ...s.api, status: () => Promise.resolve(parked) } })
+      declined.view.confirmQueue.push(false)
+      declined.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "delete" },
+        undefined,
+        undefined,
+      )
+      await runAdaptive(declined)
+      expect(s.writes).toEqual([])
+      expect(declined.view.confirmSpecs[0]?.message).toBe(
+        '"Opus only" has parked work waiting on it. That work stays parked and is never rerouted; delete the set?',
+      )
+      // A second attempt that is confirmed still deletes: the warning is not a
+      // veto, the parked record is simply held.
+      const confirmed = env({ api: { ...s.api, status: () => Promise.resolve(parked) } })
+      confirmed.view.confirmQueue.push(true)
+      confirmed.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "delete" },
+        undefined,
+        undefined,
+      )
+      await runAdaptive(confirmed)
+      expect(s.writes).toEqual([{ sets: [] }])
+    })
+
+    it("warns when parked work is held on the set", async () => {
+      const held = statusSnapshot({
+        parked: 1,
+        held: [{ sessionID: "s9", route: { kind: "set", id: "opus" } }],
+      })
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: { ...s.api, status: () => Promise.resolve(held) } })
+      e.view.confirmQueue.push(false)
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "delete" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(e.view.confirmSpecs[0]?.message).toBe(
+        '"Opus only" has parked work waiting on it. That work stays parked and is never rerouted; delete the set?',
+      )
+      expect(s.writes).toEqual([])
+    })
+
+    it("adds a model to the set's resource list", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "add" },
+        { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
+        undefined,
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [{ id: "opus", label: "Opus only", resources: [A, B] }] }])
+    })
+
+    it("moves a set resource to the top", async () => {
+      const s = store(settings({ sets: [modelSet("opus", "Opus only", [A, B])] }))
+      const e = env({ api: s.api })
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        resourceChoice(1),
+        "top",
+        undefined,
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [{ id: "opus", label: "Opus only", resources: [B, A] }] }])
+    })
+
+    it("removes a set resource after confirmation", async () => {
+      const s = store(settings({ sets: [modelSet("opus", "Opus only", [A, B])] }))
+      const e = env({ api: s.api })
+      e.view.confirmQueue.push(true)
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        resourceChoice(0),
+        "remove",
+        undefined,
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([{ sets: [{ id: "opus", label: "Opus only", resources: [B] }] }])
+      expect(e.view.confirmSpecs[0]?.message).toBe("Remove prov/a from Opus only?")
+    })
+
+    it("exits when the set disappeared from settings under the editor", async () => {
+      const s = store(settings())
+      const e = env({
+        api: { ...s.api, status: () => Promise.resolve(setStatus("opus", "Opus only")) },
+      })
+      e.view.selectQueue.push("models", setChoice("opus"), undefined, undefined)
+      await runAdaptive(e)
+      expect(e.view.selects).not.toContain("Set: Opus only")
+      expect(s.writes).toEqual([])
+    })
+
+    it("exits with the last save when the set's status read fails", async () => {
+      let statusCalls = 0
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({
+        api: {
+          ...s.api,
+          status: () => {
+            statusCalls += 1
+            return statusCalls === 3
+              ? Promise.reject(new Error("status down"))
+              : Promise.resolve(setStatus("opus", "Opus only"))
+          },
+        },
+      })
+      e.view.selectQueue.push("models", setChoice("opus"), undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.toasts).toEqual([{ message: "status down", variant: "error" }])
+      expect(e.view.selects).not.toContain("Set: Opus only")
+    })
+
+    it("tags each set resource row with its live health", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({
+        api: {
+          ...s.api,
+          status: () =>
+            Promise.resolve(
+              statusSnapshot({
+                sets: [
+                  {
+                    id: "opus",
+                    label: "Opus only",
+                    resources: [resource({ ref: A, health: "rate_limited", windowed: false })],
+                    exists: true,
+                  },
+                ],
+              }),
+            ),
+        },
+      })
+      e.view.selectQueue.push("models", setChoice("opus"), undefined, undefined)
+      await runAdaptive(e)
+      const editorIndex = e.view.selects.indexOf("Set: Opus only")
+      expect(e.view.selectOptions[editorIndex]?.map((option) => option.title)).toEqual([
+        "Add model…",
+        "prov/a [rate_limited]",
+        "Rename set…",
+        "Delete set…",
+      ])
+    })
+
+    it("updates only the edited set when several are configured", async () => {
+      const s = store(settings({ sets: [modelSet("other", "Other", [B]), OPUS] }))
+      const e = env({ api: s.api })
+      e.view.inputQueue.push("Renamed")
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "rename" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.writes).toEqual([
+        {
+          sets: [
+            { id: "other", label: "Other", resources: [B] },
+            { id: "opus", label: "Renamed", resources: [A] },
+          ],
+        },
+      ])
+    })
+
+    it("cancels an add without writing", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "add" },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+    })
+
+    it("cancels a resource move without writing", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({ api: s.api })
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        resourceChoice(0),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(s.writes).toEqual([])
+      expect(e.view.selects).toContain("Resource: prov/a")
+    })
+
+    it("keeps the set when a rename write fails", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({
+        api: { ...s.api, setSettings: () => Promise.reject(new Error("write down")) },
+      })
+      e.view.inputQueue.push("Renamed")
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "rename" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.current().sets[0]?.label).toBe("Opus only")
+      expect(e.view.toasts).toEqual([{ message: "write down", variant: "error" }])
+    })
+
+    it("keeps the set when the delete write fails", async () => {
+      const s = store(settings({ sets: [OPUS] }))
+      const e = env({
+        api: { ...s.api, setSettings: () => Promise.reject(new Error("write down")) },
+      })
+      e.view.confirmQueue.push(true)
+      e.view.selectQueue.push("models", setChoice("opus"), { kind: "delete" }, undefined, undefined)
+      await runAdaptive(e)
+      expect(s.current().sets).toHaveLength(1)
+      expect(e.view.toasts).toEqual([{ message: "write down", variant: "error" }])
+    })
+
+    it("exits with the last save when settings cannot be re-read after a save", async () => {
+      let current = settings({ sets: [OPUS] })
+      let saved = 0
+      const e = env({
+        api: fakeApi({
+          settings: () =>
+            saved === 0 ? Promise.resolve(current) : Promise.reject(new Error("settings down")),
+          setSettings: (patch) => {
+            current = patched(current, patch)
+            saved += 1
+            return Promise.resolve({ ok: true, settings: current } satisfies PatchResult)
+          },
+        }),
+      })
+      e.view.selectQueue.push(
+        "models",
+        setChoice("opus"),
+        { kind: "add" },
+        { providerID: "prov", modelID: "b", name: "Beta", variants: [] },
+        undefined,
+        undefined,
+      )
+      await runAdaptive(e)
+      expect(saved).toBe(1)
+      expect(current.sets[0]?.resources).toEqual([A, B])
+      // The editor toast for the save came first, then the refusals to re-read.
+      expect(e.view.toasts[0]).toEqual({ message: "Settings saved", variant: "success" })
+      expect(e.view.toasts.filter((toast) => toast.message === "settings down")).toHaveLength(2)
+    })
   })
 })
 
@@ -1481,6 +2112,23 @@ describe("controller: pin branch", () => {
     )
     await runAdaptive(e)
     expect(patches).toEqual([{ pin: { providerID: "prov", id: "a", variant: "high" } }])
+  })
+
+  it("pins a manual-set resource, which alone counts as a configured inventory", async () => {
+    const { e, patches } = envWith({
+      settings: () =>
+        Promise.resolve(
+          settings({ sets: [modelSet("opus", "Opus only", [{ providerID: "prov", id: "a" }])] }),
+        ),
+    })
+    e.view.selectQueue.push("pin", { kind: "pin", ref: { providerID: "prov", id: "a" } }, ...EXIT)
+    await runAdaptive(e)
+    expect(patches).toEqual([{ pin: { providerID: "prov", id: "a" } }])
+    const pinIndex = e.view.selects.indexOf("Pin")
+    expect(e.view.selectOptions[pinIndex]?.map((option) => option.title)).toEqual([
+      "No pin",
+      "prov/a (Opus only)",
+    ])
   })
 
   it("returns to the menu when the pin selection is cancelled on a configured tier", async () => {
@@ -1604,7 +2252,7 @@ describe("controller: receipts branch", () => {
 })
 
 describe("controller: cancel and stale paths", () => {
-  function tierSettings(refs: { providerID: string; id: string }[]): SettingsV1 {
+  function tierSettings(refs: { providerID: string; id: string }[]): Settings {
     return settings({
       mode: "active",
       tiers: { quick: [], standard: refs, advanced: [] },
@@ -1625,7 +2273,7 @@ describe("controller: cancel and stale paths", () => {
     const { e, patches } = envWith({
       settings: () => Promise.resolve(tierSettings([{ providerID: "prov", id: "a" }])),
     })
-    e.view.selectQueue.push("models", "standard", resourceChoice(0), undefined, ...EXIT)
+    e.view.selectQueue.push("models", tierChoice("standard"), resourceChoice(0), undefined, ...EXIT)
     await runAdaptive(e)
     expect(patches).toEqual([])
   })

@@ -12,16 +12,16 @@ import type {
 import type { AdaptiveApi } from "@coool/adaptive-core/flow/controller"
 import type { DoctorCheck } from "@coool/adaptive-core/flow/doctor"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { SessionModeSetResult } from "@coool/adaptive-core/state/session-modes/types"
 import type {
   PatchResult,
+  Settings,
   SettingsPatch,
-  SettingsV1,
 } from "@coool/adaptive-core/state/settings/types"
-import type { TierRequestSetResult } from "@coool/adaptive-core/state/tier-requests/types"
+import type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import type { RpcClient } from "./rpc.js"
 
@@ -53,7 +53,7 @@ export function createAdaptiveApi(
   directory: () => string | undefined,
 ): AdaptiveApi {
   return {
-    settings: () => rpc.call<SettingsV1>("settings.get", undefined, directory()),
+    settings: () => rpc.call<Settings>("settings.get", undefined, directory()),
     setSettings: (patch) => rpc.call<PatchResult>("settings.set", patch, directory()),
     status: () => rpc.call<StatusSnapshot>("status.get", undefined, directory()),
     receipts: () => rpc.call<Receipt[]>("receipts.list", undefined, directory()),
@@ -67,12 +67,12 @@ export function createAdaptiveApi(
         .then((out) => out.mode),
     setSessionMode: (sessionID, mode) =>
       rpc.call<SessionModeSetResult>("session-mode.set", { sessionID, mode }, directory()),
-    tierRequest: (sessionID) =>
+    routeRequest: (sessionID) =>
       rpc
-        .call<{ readonly tier: TierName | null }>("tier-request.get", { sessionID }, directory())
-        .then((out) => out.tier),
-    setTierRequest: (sessionID, tier) =>
-      rpc.call<TierRequestSetResult>("tier-request.set", { sessionID, tier }, directory()),
+        .call<{ readonly route: RouteRef | null }>("route-request.get", { sessionID }, directory())
+        .then((out) => out.route),
+    setRouteRequest: (sessionID, route) =>
+      rpc.call<RouteRequestSetResult>("route-request.set", { sessionID, route }, directory()),
   }
 }
 

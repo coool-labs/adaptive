@@ -1,9 +1,9 @@
 // covers: ["ADP-002", "ADP-003", "ADP-005", "ADP-055"]
-// Tier-request wiring end to end on a real host: the agent declares a task
+// Route-request wiring end to end on a real host: the agent declares a task
 // tier through the plugin's adaptive_tier tool and the NEXT admission routes
-// into that tier (apply receipt tier "quick" — the apply reason stays the
-// health-derived preferred/fallback vocabulary) — or defers when the
-// requested tier has no configured resources.
+// into that tier (apply receipt route {kind:"tier",tier:"quick"} — the apply
+// reason stays the health-derived preferred/fallback vocabulary) — or defers
+// when the requested route has no configured resources.
 import { afterAll, expect, test } from "vitest"
 
 import { rpc, scenarioScript, startHost, type StartedHost } from "./helpers.js"
@@ -91,7 +91,7 @@ const reply = (text: string): FakeProviderScript => ({
 })
 
 test(
-  "an agent tier request steers the next admission through the adaptive_tier tool",
+  "an agent route request steers the next admission through the adaptive_tier tool",
   { timeout: 180_000 },
   async () => {
     const host = await startHost({
@@ -127,7 +127,7 @@ test(
     })
     expect(first).toBeDefined()
 
-    // The tier request steers the NEXT admission: a second turn on the same
+    // The route request steers the NEXT admission: a second turn on the same
     // session routes to the quick tier's resource.
     host.provider.setModelScripts({
       "fake-model": { behaviors: reply("second turn").behaviors },
@@ -142,7 +142,8 @@ test(
         all.some(
           (r) =>
             r.decision.kind === "apply" &&
-            r.decision.tier === "quick" &&
+            r.decision.route?.kind === "tier" &&
+            r.decision.route.tier === "quick" &&
             r.sessionID === first.sessionID,
         ),
       60_000,
@@ -150,7 +151,8 @@ test(
     const steered = list.find(
       (r) =>
         r.decision.kind === "apply" &&
-        r.decision.tier === "quick" &&
+        r.decision.route?.kind === "tier" &&
+        r.decision.route.tier === "quick" &&
         r.sessionID === first.sessionID,
     )
     expect(steered).toBeDefined()
@@ -170,7 +172,7 @@ test(
 )
 
 test(
-  "a tier request for an unconfigured tier defers with tier-not-configured",
+  "a route request for an unconfigured tier defers with tier-not-configured",
   { timeout: 180_000 },
   async () => {
     const host = await startHost({
@@ -204,7 +206,7 @@ test(
     })
     expect(first).toBeDefined()
 
-    // The one-shot tier request is evaluated at the next admission: a second
+    // The one-shot route request is evaluated at the next admission: a second
     // turn in the same session meets the unconfigured quick tier and defers.
     const second = await host.run({ text: "continue", sessionID: first.sessionID })
     expect(second).toBeDefined()

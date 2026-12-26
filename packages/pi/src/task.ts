@@ -18,7 +18,7 @@ import type { EscalationEvidence } from "@coool/adaptive-core/routing/scheduler/
 import { isTierName, nextTier } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { failureEvidence, type FailedMessage } from "./evidence.js"
 import type { VirtualID } from "./router.js"
 
@@ -360,7 +360,7 @@ export interface AfterRunInput {
   readonly id: VirtualID
   readonly escalateFromPinned: boolean
   /** The host resolves virtual selection and branch overrides before settling. */
-  readonly settings: SettingsV1
+  readonly settings: Settings
   readonly branch: readonly BranchEntry[]
   /** Physical models Pi can dispatch right now. */
   readonly available: readonly ModelRef[]

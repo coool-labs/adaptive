@@ -2,13 +2,13 @@ import { vi } from "vitest"
 import type { ModelRouteRequest } from "@earendil-works/pi-coding-agent"
 import { fauxProvider } from "@earendil-works/pi-ai"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { registerAdaptive, type AdaptiveSources } from "../src/host/extension.js"
 import { observeInput } from "../src/host/observe.js"
 import type { RouteContext } from "../src/host/routing.js"
 import { memoryFile } from "./memory-file.js"
 
-export function routingFixture(settings: SettingsV1 = defaultSettings()) {
+export function routingFixture(settings: Settings = defaultSettings()) {
   const faux = fauxProvider({
     provider: "local",
     models: [

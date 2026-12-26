@@ -162,6 +162,54 @@ describe("parent visibility", () => {
     expect(session.log).toContain("switch:s1:prov/b")
   })
 
+  it("breaks a cyclic parent chain at the repeated session", async () => {
+    const supervisor = makeSupervisor({
+      storage: activeStorage(),
+      session: new FakeSupervisorSession(),
+    })
+    for (const [child, parent] of [
+      ["c1", "c2"],
+      ["c2", "c1"],
+    ] as const) {
+      await supervisor.handleReport({
+        kind: "agent-selected",
+        sessionID: child,
+        agent: "general",
+        parentID: parent,
+      })
+    }
+    await supervisor.handleReport({ kind: "execution-started", sessionID: "c1", at: 10 })
+    expect((await supervisor.status()).mode).toBe("active")
+  })
+
+  it("ignores a session read that carries no parent link", async () => {
+    const session = new FakeSupervisorSession()
+    session.source.get = () => Promise.resolve(null)
+    const supervisor = makeSupervisor({ storage: activeStorage(), session })
+    await supervisor.handleReport({ kind: "prompt", sessionID: "c1" })
+    expect((await supervisor.status()).mode).toBe("active")
+  })
+
+  it("seeds a child's parent link from the session source when no event named it", async () => {
+    const session = new FakeSupervisorSession()
+    session.source.get = () => Promise.resolve({ sessionID: "c1", parentID: "p1" })
+    const supervisor = makeSupervisor({ storage: activeStorage(), session })
+    // The parent is off; a child that never announced its parent can only stay
+    // off if the link was seeded from the session read before admission.
+    await supervisor.setSessionMode("p1", "off")
+    await supervisor.handleReport({ kind: "execution-started", sessionID: "c1", at: 10 })
+    expect(session.log).toEqual([])
+  })
+
+  it("keeps supervising when the session lookup that seeds the parent link fails", async () => {
+    const supervisor = makeSupervisor({
+      storage: activeStorage(),
+      session: new FakeSupervisorSession({ failGet: true }),
+    })
+    await supervisor.handleReport({ kind: "prompt", sessionID: "c1" })
+    expect((await supervisor.status()).mode).toBe("active")
+  })
+
   it("stops instructing new orchestrators past the bounded parent cache", async () => {
     const { log, parent } = narration()
     const supervisor = makeSupervisor({

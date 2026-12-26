@@ -174,7 +174,9 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
     waiting.sessions = waitingSessions(next)
     waiting.now = host.system.Now()
     waiting.mode = next.mode
-    waiting.configured = TIERS.some((tier) => next.tiers[tier].length > 0)
+    waiting.configured =
+      TIERS.some((tier) => next.tiers[tier].length > 0) ||
+      next.sets.some((set) => set.resources.length > 0)
   }
 
   const refreshPage = async (): Promise<void> => {

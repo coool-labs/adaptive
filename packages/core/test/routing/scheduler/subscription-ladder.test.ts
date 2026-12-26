@@ -7,7 +7,7 @@
  * it — and parked, never misrouted, when none can (ADP-005, ADP-016,
  * ADP-019, ADP-021, ADP-022, ADP-038).
  */
-// covers: ["ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-038"]
+// covers: ["ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-038", "ADP-066"]
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
@@ -96,7 +96,7 @@ function ladderInput(states: {
   }
   return inputOf({
     inventory: LADDER.map((model) => candidateOf(model)),
-    tierCandidates: LADDER,
+    candidates: LADDER,
     health,
     capacity,
   })
@@ -200,7 +200,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
       admit(
         inputOf({
           inventory: LADDER.map((model) => candidateOf(model)),
-          tierCandidates: LADDER,
+          candidates: LADDER,
           health: {
             [schedulerHealthKey(SUB1)]: registry2.assess(keyOf(SUB1)),
             [schedulerHealthKey(SUB2)]: registry2.assess(keyOf(SUB2)),
@@ -276,7 +276,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
     const decision = admit(
       inputOf({
         inventory: [candidateOf(SUB1), candidateOf(SUB2)],
-        tierCandidates: LADDER,
+        candidates: LADDER,
         health: {
           [schedulerHealthKey(SUB1)]: {
             kind: "blocked",
@@ -309,7 +309,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
           candidateOf(SUB2),
           candidateOf(PAID, { variantAvailable: false }),
         ],
-        tierCandidates: LADDER,
+        candidates: LADDER,
       }),
     )
     expect(decision).toMatchObject({ kind: "apply", model: SUB2 })
@@ -324,7 +324,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
           candidateOf(SUB2, { limit: { context: 400_000 } }),
           candidateOf(PAID, { limit: { context: 128_000 } }),
         ],
-        tierCandidates: LADDER,
+        candidates: LADDER,
       }),
     )
     expect(decision).toMatchObject({ kind: "apply", model: SUB1 })
@@ -336,13 +336,12 @@ describe("subscription ladder — which resource runs while limits shift", () =>
         inputOf({
           routing: { kind: "pin", model: PAID },
           inventory: LADDER.map((model) => candidateOf(model)),
-          tierCandidates: LADDER,
+          candidates: LADDER,
         }),
       )
       expect(decision).toEqual({
         kind: "apply",
         model: PAID,
-        tier: undefined,
         reason: "pin",
         evidence: { skipped: [] },
       })
@@ -353,7 +352,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
         inputOf({
           routing: { kind: "pin", model: PAID },
           inventory: LADDER.map((model) => candidateOf(model)),
-          tierCandidates: LADDER,
+          candidates: LADDER,
           health: {
             [schedulerHealthKey(PAID)]: {
               kind: "blocked",
@@ -375,11 +374,30 @@ describe("subscription ladder — which resource runs while limits shift", () =>
         inputOf({
           routing: { kind: "pin", model: PAID },
           inventory: LADDER.map((model) => candidateOf(model)),
-          tierCandidates: LADDER,
+          candidates: LADDER,
           capacity: { [schedulerHealthKey(PAID)]: { exhausted: false, draining: true } },
         }),
       )
       expect(decision).toMatchObject({ kind: "apply", model: PAID, reason: "pin" })
+    })
+  })
+
+  describe("manual sets — an explicitly selected list is not a rung (ADP-066)", () => {
+    it("runs the set's own order instead of the subscription ladder", () => {
+      const decision = admit(
+        inputOf({
+          routing: { kind: "set", id: "review-depth", source: "set-request" },
+          inventory: LADDER.map((model) => candidateOf(model)),
+          candidates: [PAID, SUB1],
+        }),
+      )
+      expect(decision).toEqual({
+        kind: "apply",
+        model: PAID,
+        route: { kind: "set", id: "review-depth" },
+        reason: "preferred",
+        evidence: { skipped: [] },
+      })
     })
   })
 

@@ -201,6 +201,9 @@ export function piView(host: DialogHost): AdaptiveView {
   return {
     select: async (spec) => (await select(spec.title, spec.options)).picked,
     selectPaged: (spec) => select(spec.title, spec.options, spec.actions),
+    // Pi's host prompt has no initial buffer; the current value (rename) is
+    // shown as the placeholder hint so the user can retype it.
+    input: (spec) => host.ui.input(spec.title, spec.value ?? spec.placeholder),
     confirm: (spec) => host.ui.confirm(spec.title, spec.message),
     alert: (spec) => text(spec.title, spec.message.split("\n")),
     table: (spec) => text(spec.title, spec.lines, spec.compactLines),

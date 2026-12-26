@@ -70,10 +70,15 @@ it("binds settings, status and receipts, keeping manual observation as the defau
 it("rejects foreign sessions, busy switches, missing baselines and failed selections", async () => {
   const state = setup()
   await expect(state.api.sessionMode("other")).rejects.toThrow("sessionID")
-  await expect(state.api.tierRequest("other")).rejects.toThrow("sessionID")
+  await expect(state.api.routeRequest("other")).rejects.toThrow("sessionID")
   expect(await state.api.setSessionMode("other", "active")).toMatchObject({ ok: false })
-  expect(await state.api.setTierRequest("other", "quick")).toMatchObject({ ok: false })
-  expect(await state.api.setTierRequest("s", "bad")).toMatchObject({ ok: false })
+  expect(await state.api.setRouteRequest("other", { kind: "tier", tier: "quick" })).toMatchObject({
+    ok: false,
+  })
+  // Pi's router has no set route; it rejects one instead of storing it.
+  expect(await state.api.setRouteRequest("s", { kind: "set", id: "opus-only" })).toMatchObject({
+    ok: false,
+  })
   state.setIdle(false)
   expect(await state.api.setSessionMode("s", "active")).toMatchObject({ ok: false })
   state.setIdle(true)
@@ -89,11 +94,13 @@ it("rejects foreign sessions, busy switches, missing baselines and failed select
 
 it("records nullable tier requests as branch metadata and follows the global mode on clear", async () => {
   const state = setup()
-  expect(await state.api.tierRequest("s")).toBeNull()
-  expect(await state.api.setTierRequest("s", "advanced")).toEqual({ ok: true })
-  expect(await state.api.tierRequest("s")).toBe("advanced")
-  expect(await state.api.setTierRequest("s", null)).toEqual({ ok: true })
-  expect(await state.api.tierRequest("s")).toBeNull()
+  expect(await state.api.routeRequest("s")).toBeNull()
+  expect(await state.api.setRouteRequest("s", { kind: "tier", tier: "advanced" })).toEqual({
+    ok: true,
+  })
+  expect(await state.api.routeRequest("s")).toEqual({ kind: "tier", tier: "advanced" })
+  expect(await state.api.setRouteRequest("s", null)).toEqual({ ok: true })
+  expect(await state.api.routeRequest("s")).toBeNull()
   await state.api.setSettings({ mode: "active" })
   expect(await state.api.setSessionMode("s", null)).toEqual({ ok: true })
   expect(state.selected.at(-1)).toEqual({ providerID: "adaptive", id: "auto" })

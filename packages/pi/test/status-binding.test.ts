@@ -71,7 +71,7 @@ it("shows inherited health and fresh capacity readings, never scheduler signals 
   })
   expect(await readStatus({ ...sources, parked })).toMatchObject({
     parked: 1,
-    waiting: [{ sessionID: "s", tier: "standard", resumeAt: 6000 }],
+    waiting: [{ sessionID: "s", route: { kind: "tier", tier: "standard" }, resumeAt: 6000 }],
   })
 })
 

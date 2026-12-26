@@ -121,7 +121,9 @@ async function park(h: Harness, id = "child") {
   await start(h, id)
   await terminal(h, id)
   expect(parseParkedPayload(storedParked(h.storage))).toEqual(
-    expect.arrayContaining([expect.objectContaining({ sessionID: id, tier: "quick" })]),
+    expect.arrayContaining([
+      expect.objectContaining({ sessionID: id, route: { kind: "tier", tier: "quick" } }),
+    ]),
   )
 }
 
@@ -170,8 +172,8 @@ describe("subagent routing without a prompt hook", () => {
       ])
       expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
         sessionID: id,
-        tier: "quick",
-        decision: { kind: "apply", tier: "quick", model: A },
+        route: { kind: "tier", tier: "quick" },
+        decision: { kind: "apply", route: { kind: "tier", tier: "quick" }, model: A },
       })
     },
   )
@@ -194,8 +196,8 @@ describe("subagent routing without a prompt hook", () => {
     expect(h.session.log).toEqual(["switch:child:subscription-a/model-a"])
     expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
       sessionID: "child",
-      tier: "quick",
-      decision: { kind: "apply", tier: "quick", model: A },
+      route: { kind: "tier", tier: "quick" },
+      decision: { kind: "apply", route: { kind: "tier", tier: "quick" }, model: A },
     })
   })
 
@@ -208,7 +210,7 @@ describe("subagent routing without a prompt hook", () => {
       "switch:child:fallback/model-c",
       "switch:sibling:subscription-a/model-a",
     ])
-    expect(await h.supervisor.getTierRequest("sibling")).toBeNull()
+    expect(await h.supervisor.getRouteRequest("sibling")).toBeNull()
   })
 
   it("honors a user pin over the child's role tier", async () => {
@@ -290,7 +292,7 @@ describe("subagent horizontal recovery", () => {
     ])
     const receipts = parseReceiptsPayload(storedReceipts(h.storage))
     expect(receipts.some((entry) => entry.decision.kind === "escalate")).toBe(false)
-    expect(receipts.at(-1)).toMatchObject({ tier: "quick" })
+    expect(receipts.at(-1)).toMatchObject({ route: { kind: "tier", tier: "quick" } })
   })
 
   it("skips same-provider siblings on shared subscription exhaustion", async () => {
@@ -548,7 +550,7 @@ describe("subagent durable park and resume", () => {
     expect((await h.supervisor.status()).waiting).toEqual([
       {
         sessionID: "child",
-        tier: "quick",
+        route: { kind: "tier", tier: "quick" },
         resumeAt: h.clock.now + QUOTA_WINDOW + WAKE_GRACE_MS,
       },
     ])
@@ -564,7 +566,7 @@ describe("subagent durable park and resume", () => {
     expect(h.scheduler.pending()).toEqual([])
     expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
       sessionID: "child",
-      tier: "quick",
+      route: { kind: "tier", tier: "quick" },
       outcome: { status: "succeeded" },
     })
   })

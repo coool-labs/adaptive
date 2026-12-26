@@ -1,21 +1,33 @@
 /**
  * Status-view helpers (ADP-033): flatten the status snapshot into one page
- * showing every configured model with its state, grouped by tier in priority
- * order. Pure and deterministic; local wall-clock rendering is derived from
- * the snapshot's own timestamps.
+ * showing every configured model with its state, grouped by route (the three
+ * capability tiers, then every manual model set). Pure and deterministic;
+ * local wall-clock rendering is derived from the snapshot's own timestamps.
  */
-import { TIERS } from "../routing/tier-policy/types.js"
-import type { TierName } from "../routing/tier-policy/types.js"
-import type { StatusSnapshot, TierResourceStatus } from "../status.js"
+import { TIERS, type RouteRef, type TierName } from "../routing/tier-policy/types.js"
+import type { ResourceStatus, StatusSnapshot } from "../status.js"
 import { resourceLabel } from "./tiers.js"
 
-/** Configured resources in tier order (quick → standard → advanced). */
-export function healthEntries(
-  snapshot: StatusSnapshot,
-): { tier: TierName; status: TierResourceStatus }[] {
-  const entries: { tier: TierName; status: TierResourceStatus }[] = []
+/** One configured resource and the route it belongs to. */
+export interface HealthEntry {
+  readonly route: RouteRef
+  /** Tier name or set label, for the ROUTE column. */
+  readonly label: string
+  readonly status: ResourceStatus
+}
+
+/** Configured resources in route order (tiers first, then manual sets). */
+export function healthEntries(snapshot: StatusSnapshot): HealthEntry[] {
+  const entries: HealthEntry[] = []
   for (const tier of TIERS) {
-    for (const status of snapshot.tiers[tier]) entries.push({ tier, status })
+    for (const status of snapshot.tiers[tier]) {
+      entries.push({ route: { kind: "tier", tier }, label: tier, status })
+    }
+  }
+  for (const set of snapshot.sets) {
+    for (const status of set.resources) {
+      entries.push({ route: { kind: "set", id: set.id }, label: set.label, status })
+    }
   }
   return entries
 }
@@ -30,13 +42,13 @@ export function clockTime(until: number): string {
   return `${String(at.getFullYear())}-${month}-${day} ${hours}:${minutes}`
 }
 
-function pinnedTo(ref: TierResourceStatus["ref"], pin: StatusSnapshot["pin"]): boolean {
+function pinnedTo(ref: ResourceStatus["ref"], pin: StatusSnapshot["pin"]): boolean {
   if (pin === null) return false
   return pin.providerID === ref.providerID && pin.id === ref.id && pin.variant === ref.variant
 }
 
 /** Everything after the health state: capacity usage, window, breaker, pin. */
-function stateSuffix(status: TierResourceStatus, pin: StatusSnapshot["pin"]): string {
+function stateSuffix(status: ResourceStatus, pin: StatusSnapshot["pin"]): string {
   let suffix = ""
   if (status.windowed) {
     suffix +=
@@ -55,21 +67,21 @@ function stateSuffix(status: TierResourceStatus, pin: StatusSnapshot["pin"]): st
 }
 
 /** The STATE column of the status table: window, breaker, pin markers. */
-export function stateCell(status: TierResourceStatus, pin: StatusSnapshot["pin"]): string {
+export function stateCell(status: ResourceStatus, pin: StatusSnapshot["pin"]): string {
   return stateSuffix(status, pin).replace(/^[, ]+/, "") || "-"
 }
 
 /**
  * The whole inventory as a column-aligned table (header row first): models
- * grouped in tier order (quick → standard → advanced), one row per model,
- * columns padded to the widest cell so the grid reads at a glance. There is
- * no per-resource selection step: the table IS the view.
+ * grouped by route, one row per model, columns padded to the widest cell so
+ * the grid reads at a glance. There is no per-resource selection step: the
+ * table IS the view.
  */
 export function statusTable(snapshot: StatusSnapshot): string[] {
-  const header = ["MODEL", "TIER", "HEALTH", "STATE"]
-  const rows = healthEntries(snapshot).map(({ tier, status }) => [
+  const header = ["MODEL", "ROUTE", "HEALTH", "STATE"]
+  const rows = healthEntries(snapshot).map(({ label, status }) => [
     resourceLabel(status.ref),
-    tier,
+    label,
     status.health,
     stateCell(status, snapshot.pin),
   ])
@@ -90,9 +102,9 @@ export function statusTable(snapshot: StatusSnapshot): string[] {
 
 /** Narrow hosts keep health and capacity visible instead of clipping wide model columns. */
 export function compactStatus(snapshot: StatusSnapshot): string[] {
-  return healthEntries(snapshot).flatMap(({ tier, status }) => [
+  return healthEntries(snapshot).flatMap(({ label, status }) => [
     resourceLabel(status.ref),
-    `${tier} · ${status.health}`,
+    `${label} · ${status.health}`,
     ...stateCell(status, snapshot.pin)
       .split(", ")
       .map((part) => `  ${part}`),
@@ -102,3 +114,6 @@ export function compactStatus(snapshot: StatusSnapshot): string[] {
 
 /** Empty-state copy for the status view when nothing is configured. */
 export const STATUS_EMPTY_MESSAGE = "No models configured yet — open Models to add some."
+
+/** Re-exported for callers that group by tier name. */
+export type { TierName }

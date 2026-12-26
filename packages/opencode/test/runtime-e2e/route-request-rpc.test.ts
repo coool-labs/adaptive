@@ -1,12 +1,14 @@
 // covers: ["ADP-055"]
-// The tier-request RPC surface end to end on a real host: the control surface
-// steers one session's admissions through tier-request.set, other sessions
+// The route-request RPC surface end to end on a real host: the control surface
+// steers one session's admissions through route-request.set, other sessions
 // keep the routing ladder, and clearing the request restores it. Mirrors the
 // session-mode RPC journey (ADP-054).
 import { afterAll, describe, expect, it } from "vitest"
 
 import { rpc, rpcRaw, startHost, type StartedHost } from "./helpers.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
+import type { RouteRef, TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
 const successScript: FakeProviderScript = {
@@ -51,7 +53,33 @@ const pollReceipts = async (
   }
 }
 
-describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)", () => {
+/** Route-request RPC over the raw transport; steers a sticky per-session route. */
+const routeRequest = (host: StartedHost) => ({
+  get: async (sessionID: string): Promise<RouteRef | null> => {
+    const response = await rpcRaw(host, "route-request.get", { input: { sessionID } })
+    if (!response.ok)
+      throw new Error(
+        `route-request.get failed: ${String(response.status)} ${await response.text()}`,
+      )
+    const payload = (await response.json()) as { output: { route: RouteRef | null } }
+    return payload.output.route
+  },
+  set: async (sessionID: string, route: RouteRef | null): Promise<RouteRequestSetResult> => {
+    const response = await rpcRaw(host, "route-request.set", { input: { sessionID, route } })
+    if (!response.ok)
+      throw new Error(
+        `route-request.set failed: ${String(response.status)} ${await response.text()}`,
+      )
+    const payload = (await response.json()) as { output: RouteRequestSetResult }
+    return payload.output
+  },
+})
+
+/** True when a route names the given capability tier. */
+const isTier = (route: RouteRef | undefined, tier: TierName): boolean =>
+  route?.kind === "tier" && route.tier === tier
+
+describe("runtime e2e: per-session route requests over the RPC surface (ADP-055)", () => {
   const hosts: StartedHost[] = []
 
   const start = async (): Promise<StartedHost> => {
@@ -67,7 +95,7 @@ describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)"
   })
 
   it(
-    "steers one session's next admissions through tier-request.set and clears on null",
+    "steers one session's next admissions through route-request.set and clears on null",
     { timeout: 180_000 },
     async () => {
       const host = await start()
@@ -88,11 +116,9 @@ describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)"
       const sessionA = first.sessionID
 
       // The surface pins the quick tier for session A only.
-      const pinned = (await rpc(host).tierRequest.set(sessionA, "quick")) as { ok: boolean }
+      const pinned = await routeRequest(host).set(sessionA, { kind: "tier", tier: "quick" })
       expect(pinned.ok).toBe(true)
-      expect(((await rpc(host).tierRequest.get(sessionA)) as { tier: string | null }).tier).toBe(
-        "quick",
-      )
+      expect(await routeRequest(host).get(sessionA)).toEqual({ kind: "tier", tier: "quick" })
 
       // The NEXT admission in session A routes into the quick tier.
       const second = await host.run({
@@ -104,12 +130,16 @@ describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)"
       const steered = await pollReceipts(host, (all) =>
         all.some(
           (r) =>
-            r.sessionID === sessionA && r.decision.kind === "apply" && r.decision.tier === "quick",
+            r.sessionID === sessionA &&
+            r.decision.kind === "apply" &&
+            isTier(r.decision.route, "quick"),
         ),
       )
       const steeredApply = steered.find(
         (r) =>
-          r.sessionID === sessionA && r.decision.kind === "apply" && r.decision.tier === "quick",
+          r.sessionID === sessionA &&
+          r.decision.kind === "apply" &&
+          isTier(r.decision.route, "quick"),
       )
       expect(steeredApply).toBeDefined()
       if (steeredApply?.decision.kind === "apply") {
@@ -128,15 +158,13 @@ describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)"
       )
       expect(ordinaryApply).toBeDefined()
       if (ordinaryApply?.decision.kind === "apply") {
-        expect(ordinaryApply.decision.tier).not.toBe("quick")
+        expect(isTier(ordinaryApply.decision.route, "quick")).toBe(false)
       }
 
       // Clearing the request restores the ordinary ladder for session A.
-      const cleared = (await rpc(host).tierRequest.set(sessionA, null)) as { ok: boolean }
+      const cleared = await routeRequest(host).set(sessionA, null)
       expect(cleared.ok).toBe(true)
-      expect(
-        ((await rpc(host).tierRequest.get(sessionA)) as { tier: string | null }).tier,
-      ).toBeNull()
+      expect(await routeRequest(host).get(sessionA)).toBeNull()
       const third = await host.run({
         text: "after clearing",
         sessionID: sessionA,
@@ -146,39 +174,59 @@ describe("runtime e2e: per-session tier requests over the RPC surface (ADP-055)"
       const restored = await pollReceipts(host, (all) =>
         all.some(
           (r) =>
-            r.sessionID === sessionA && r.decision.kind === "apply" && r.decision.tier !== "quick",
+            r.sessionID === sessionA &&
+            r.decision.kind === "apply" &&
+            !isTier(r.decision.route, "quick"),
         ),
       )
       const restoredApply = restored.find(
         (r) =>
-          r.sessionID === sessionA && r.decision.kind === "apply" && r.decision.tier !== "quick",
+          r.sessionID === sessionA &&
+          r.decision.kind === "apply" &&
+          !isTier(r.decision.route, "quick"),
       )
       expect(restoredApply).toBeDefined()
     },
   )
 
   it(
-    "rejects an unknown tier and a malformed wire input without a write",
+    "rejects an unknown tier, a malformed wire input and a bad sessionID without a write",
     { timeout: 60_000 },
     async () => {
       const host = await start()
-      // Vocabulary failure: the handler reports a per-field error, no write.
-      const badTier = await rpcRaw(host, "tier-request.set", {
-        input: { sessionID: "ses_1", tier: "bogus" },
+      // Vocabulary failure: the wire gate rejects an unknown tier, no write.
+      const badTier = await rpcRaw(host, "route-request.set", {
+        input: { sessionID: "ses_1", route: { kind: "tier", tier: "bogus" } },
       })
-      expect(badTier.ok).toBe(true)
-      const badTierOutput = (await badTier.json()) as { output: { ok: boolean; errors: string[] } }
-      expect(badTierOutput.output).toEqual({
-        ok: false,
-        errors: ["tier must be one of quick, standard, advanced or null"],
-      })
-      expect(
-        ((await rpc(host).tierRequest.get("ses_1")) as { tier: string | null }).tier,
-      ).toBeNull()
+      expect(badTier.ok).toBe(false)
+      expect(await routeRequest(host).get("ses_1")).toBeNull()
 
-      // Wire-gate failure: the tier type is wrong, so the transport rejects it.
-      const badWire = await rpcRaw(host, "tier-request.set", {
-        input: { sessionID: "ses_1", tier: 7 },
+      // Per-field failure: a valid route with an empty sessionID reaches the
+      // handler, which names the offending field and writes nothing.
+      const badSession = await rpcRaw(host, "route-request.set", {
+        input: { sessionID: "", route: { kind: "tier", tier: "quick" } },
+      })
+      expect(badSession.ok).toBe(true)
+      const badSessionOutput = (await badSession.json()) as {
+        output: { ok: boolean; errors: string[] }
+      }
+      expect(badSessionOutput.output).toEqual({
+        ok: false,
+        errors: ["sessionID must be a non-empty string of at most 128 characters"],
+      })
+
+      // A shape-valid set id that names no live set is a per-field error and
+      // still writes nothing (ADP-067), unlike a persisted request whose set is
+      // deleted later (that one defers instead of rejecting).
+      expect(await routeRequest(host).set("ses_1", { kind: "set", id: "missing" })).toEqual({
+        ok: false,
+        errors: ['route.id: no model set "missing"'],
+      })
+      expect(await routeRequest(host).get("ses_1")).toBeNull()
+
+      // Wire-gate failure: the route is not an object, so the transport rejects it.
+      const badWire = await rpcRaw(host, "route-request.set", {
+        input: { sessionID: "ses_1", route: 7 },
       })
       expect(badWire.ok).toBe(false)
     },

@@ -39,8 +39,10 @@ function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
     ...overrides,
   }
@@ -434,6 +436,36 @@ describe("Desktop window registration", () => {
       tone: "success",
     })
 
+    // A configured manual set counts as setup: the chip must not offer the
+    // first-run hint on a host that only uses sets.
+    current = snapshot({
+      mode: "observe",
+      sets: [
+        {
+          id: "opus",
+          label: "Opus only",
+          resources: [
+            {
+              ref: FAKE,
+              health: "healthy",
+              breaker: "closed",
+              windowed: false,
+              windowUntil: null,
+              usedPercent: null,
+              resetAt: null,
+            },
+          ],
+          exists: true,
+        },
+      ],
+    })
+    f.events.fire({})
+    await flush()
+    expect((slot.render(fakeView(), {}) as UiNodeRecord).props).toMatchObject({
+      text: "Adaptive · observe",
+    })
+    expect((slot.render(fakeView(), {}) as UiNodeRecord).props).not.toHaveProperty("tone")
+
     current = snapshot()
     f.events.fire({})
     await flush()
@@ -445,7 +477,7 @@ describe("Desktop window registration", () => {
     const resumeAt = Date.now() + 3_600_000
     current = configuredSnapshot({
       mode: "off",
-      waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt }],
+      waiting: [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt }],
     })
     f.events.fire({})
     await flush()
@@ -618,7 +650,7 @@ describe("Desktop window registration", () => {
   it("shows a waiting composer pill only for parked sessions and updates it from polling", async () => {
     vi.useFakeTimers()
     let waiting: StatusSnapshot["waiting"] = [
-      { sessionID: "ses_1", tier: "standard", resumeAt: null },
+      { sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
     ]
     let failing = false
     const f = fakeHost({
@@ -649,7 +681,7 @@ describe("Desktop window registration", () => {
     })
     f.setNow(new Date(2026, 10, 7, 18, 41).getTime())
     const resumeAt = new Date(2026, 10, 8, 18, 42).getTime()
-    waiting = [{ sessionID: "ses_1", tier: "standard", resumeAt }]
+    waiting = [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt }]
     await vi.advanceTimersByTimeAsync(10_000)
     await flush()
     expect(pill.show({ sessionId: "ses_1" })?.label).toMatch(/^Waiting · resumes /)
@@ -799,7 +831,13 @@ describe("Desktop window registration", () => {
     for (let index = 0; index < count; index += 1) {
       const entry = pending2[index]
       entry?.resolve(
-        ok(snapshot({ waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt: 1 }] })),
+        ok(
+          snapshot({
+            waiting: [
+              { sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: 1 },
+            ],
+          }),
+        ),
       )
     }
     pending2.splice(0)

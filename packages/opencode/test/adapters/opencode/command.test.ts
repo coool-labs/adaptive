@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { adaptiveCommand } from "../../../src/adapters/opencode/command.js"
 import type { CommandSource } from "../../../src/adapters/opencode/command.js"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { StatusSnapshot, TierResourceStatus } from "@coool/adaptive-core/status"
+import type { StatusSnapshot, ResourceStatus } from "@coool/adaptive-core/status"
 
 const HELP = [
   "Switch the mode:",
@@ -29,7 +29,7 @@ const REF = { providerID: "prov", id: "a" }
 
 function snapshot(
   mode: OperatingMode,
-  resources: readonly Partial<TierResourceStatus>[],
+  resources: readonly Partial<ResourceStatus>[],
   pin: StatusSnapshot["pin"] = null,
 ): StatusSnapshot {
   return {
@@ -49,8 +49,10 @@ function snapshot(
       })),
       advanced: [],
     },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
   }
 }

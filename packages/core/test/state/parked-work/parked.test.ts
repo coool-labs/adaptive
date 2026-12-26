@@ -1,13 +1,15 @@
 /**
- * Parked-work module tests (ADP-024): durable park/resume records keyed by
- * unit id, bounded retention with oldest-eviction, restart round-trips, and
- * total read-side parsing (ADP-031 discipline for state).
+ * Parked-work module tests (ADP-024, ADP-068): durable park/resume records
+ * keyed by unit id, bounded retention with oldest-eviction, restart
+ * round-trips, tier and manual-set routes, v1 migration, and total read-side
+ * parsing (ADP-031 discipline for state).
  */
-// covers: ["ADP-024"]
+// covers: ["ADP-024", "ADP-068"]
 import fc from "fast-check"
 import { describe, expect, test } from "vitest"
 import { PARK_REASONS } from "../../../src/routing/scheduler/types.js"
 import { TIERS } from "../../../src/routing/tier-policy/types.js"
+import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
 import {
   MAX_PARKED,
   MAX_PARKED_TEXT,
@@ -55,7 +57,24 @@ class FakeParkedStorage implements ParkedStorage {
   }
 }
 
+const TIER: RouteRef = { kind: "tier", tier: "standard" }
+const ADVANCED: RouteRef = { kind: "tier", tier: "advanced" }
+const SET: RouteRef = { kind: "set", id: "coding" }
+
 function record(overrides: Partial<ParkedRecord> = {}): ParkedRecord {
+  return {
+    id: "s#1",
+    sessionID: "s",
+    route: TIER,
+    reason: "all-blocked",
+    detail: "rate-limited,breaker-open",
+    parkedAt: 1_000,
+    ...overrides,
+  }
+}
+
+/** The same record as written by v1: a bare tier, no route object. */
+function v1Record(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: "s#1",
     sessionID: "s",
@@ -81,23 +100,45 @@ test("accepts nonnegative whole wake counts and drops invalid persisted counts",
 describe("parked constants", () => {
   test("pinned product constants", () => {
     expect(PARKED_KEY).toBe("coool.adaptive/parked")
-    expect(PARKED_VERSION).toBe(1)
+    expect(PARKED_VERSION).toBe(2)
     expect(MAX_PARKED).toBe(64)
     expect(MAX_PARKED_TEXT).toBe(128)
   })
 })
 
 describe("parseParkedPayload", () => {
-  test("round-trips a versioned payload and versionless drafts", () => {
+  test("round-trips a v2 payload and versionless drafts", () => {
     const valid = record()
-    expect(parseParkedPayload({ version: 1, parked: [valid] })).toEqual([valid])
+    expect(parseParkedPayload({ version: 2, parked: [valid] })).toEqual([valid])
     expect(parseParkedPayload([valid])).toEqual([valid])
+    expect(parseParkedPayload({ parked: [valid] })).toEqual([valid])
+  })
+
+  test("round-trips set-route records", () => {
+    const setRecord = record({ route: SET })
+    expect(parseParkedPayload({ version: 2, parked: [setRecord] })).toEqual([setRecord])
+    expect(parseParkedPayload([setRecord])).toEqual([setRecord])
+  })
+
+  test("migrates a v1 payload's bare tier to a tier route", () => {
+    const parsed = parseParkedPayload({ version: 1, parked: [v1Record()] })
+    expect(parsed).toEqual([record()])
+  })
+
+  test("also migrates a legacy bare tier nested in a v2 payload", () => {
+    const parsed = parseParkedPayload({ version: 2, parked: [v1Record({ tier: "advanced" })] })
+    expect(parsed).toEqual([record({ route: ADVANCED })])
+  })
+
+  test("keeps a set route whose set has been deleted (shape-only validation)", () => {
+    const parsed = parseParkedPayload([record({ route: { kind: "set", id: "deleted-set" } })])
+    expect(parsed).toEqual([record({ route: { kind: "set", id: "deleted-set" } })])
   })
 
   test("rejects other versions, non-payloads, and non-array lists", () => {
-    expect(parseParkedPayload({ version: 2, parked: [] })).toEqual([])
-    expect(parseParkedPayload({ version: "1", parked: [] })).toEqual([])
-    expect(parseParkedPayload({ version: 1, parked: "nope" })).toEqual([])
+    expect(parseParkedPayload({ version: 3, parked: [] })).toEqual([])
+    expect(parseParkedPayload({ version: "2", parked: [] })).toEqual([])
+    expect(parseParkedPayload({ version: 2, parked: "nope" })).toEqual([])
     expect(parseParkedPayload("junk")).toEqual([])
     expect(parseParkedPayload(null)).toEqual([])
     expect(parseParkedPayload(undefined)).toEqual([])
@@ -108,8 +149,10 @@ describe("parseParkedPayload", () => {
       { ...record(), id: "" },
       { ...record(), id: undefined },
       { ...record(), sessionID: "" },
-      { ...record(), tier: "massive" },
-      { ...record(), tier: undefined },
+      { ...record(), route: { kind: "tier", tier: "massive" } },
+      { ...record(), route: { kind: "set", id: "Bad Id" } },
+      { ...record(), route: { kind: "bogus" } },
+      { ...record(), route: undefined },
       { ...record(), reason: "because" },
       { ...record(), parkedAt: -1 },
       { ...record(), parkedAt: Number.NaN },
@@ -117,7 +160,7 @@ describe("parseParkedPayload", () => {
       null,
       7,
     ]
-    expect(parseParkedPayload({ version: 1, parked: broken })).toEqual([])
+    expect(parseParkedPayload({ version: 2, parked: broken })).toEqual([])
   })
 
   test("drops records with an invalid optional detail but keeps the rest", () => {
@@ -134,7 +177,7 @@ describe("parseParkedPayload", () => {
     const many = Array.from({ length: MAX_PARKED + 5 }, (_, index) =>
       record({ id: `s#${String(index)}`, parkedAt: index }),
     )
-    const parsed = parseParkedPayload({ version: 1, parked: many })
+    const parsed = parseParkedPayload({ version: 2, parked: many })
     expect(parsed).toHaveLength(MAX_PARKED)
     expect(parsed[0]?.id).toBe("s#5")
     expect(parsed[MAX_PARKED - 1]?.id).toBe(`s#${String(MAX_PARKED + 4)}`)
@@ -162,6 +205,16 @@ describe("ParkedWorkStore", () => {
     expect(store.count()).toBe(1)
     expect(store.list()[0]?.reason).toBe("no-compatible-resource")
     expect(store.list()[0]?.parkedAt).toBe(2_000)
+  })
+
+  test("parks a set-route record and round-trips it through restart", async () => {
+    const storage = new FakeParkedStorage()
+    const store = new ParkedWorkStore(storage)
+    await store.park(record({ route: SET }))
+    expect(store.list()[0]?.route).toEqual({ kind: "set", id: "coding" })
+    const restarted = new ParkedWorkStore(storage)
+    await restarted.load()
+    expect(restarted.list()[0]?.route).toEqual(SET)
   })
 
   test("bounds the persisted detail", async () => {
@@ -224,7 +277,7 @@ describe("ParkedWorkStore", () => {
     const storage = new FakeParkedStorage()
     const store = new ParkedWorkStore(storage)
     await store.park(record())
-    await store.park(record({ id: "s#2", tier: "advanced", reason: "pin-blocked" }))
+    await store.park(record({ id: "s#2", route: ADVANCED, reason: "pin-blocked" }))
     const restarted = new ParkedWorkStore(storage)
     await restarted.load()
     expect(restarted.list()).toEqual(store.list())
@@ -275,14 +328,19 @@ describe("parked properties", () => {
 
   test("parking stays bounded, id-unique, and round-trips through storage", async () => {
     const reasonArb = fc.constantFrom(...PARK_REASONS)
-    const tierArb = fc.constantFrom(...TIERS)
+    const routeArb = fc.oneof(
+      fc.constantFrom(...TIERS).map((tier): RouteRef => ({ kind: "tier", tier })),
+      fc
+        .constantFrom("coding", "review", "deleted-set")
+        .map((id): RouteRef => ({ kind: "set", id })),
+    )
     await fc.assert(
       fc.asyncProperty(
         fc.array(
           fc.record({
             id: fc.nat({ max: 20 }),
             reason: reasonArb,
-            tier: tierArb,
+            route: routeArb,
             parkedAt: fc.nat({ max: 2 ** 40 }),
             detail: fc.option(fc.string({ maxLength: 300 }), { nil: undefined }),
           }),
@@ -296,7 +354,7 @@ describe("parked properties", () => {
               record({
                 id: `s#${String(park.id)}`,
                 reason: park.reason,
-                tier: park.tier,
+                route: park.route,
                 parkedAt: park.parkedAt,
                 ...(park.detail !== undefined ? { detail: park.detail } : {}),
               }),

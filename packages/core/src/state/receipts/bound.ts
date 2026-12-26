@@ -38,7 +38,14 @@ function boundApply(decision: ApplyDecision): ApplyDecision {
   return {
     kind: "apply",
     model: boundRef(decision.model),
-    ...(decision.tier !== undefined ? { tier: decision.tier } : {}),
+    ...(decision.route !== undefined
+      ? {
+          route:
+            decision.route.kind === "tier"
+              ? decision.route
+              : { kind: "set" as const, id: boundText(decision.route.id) },
+        }
+      : {}),
     reason: decision.reason,
     evidence: {
       skipped: decision.evidence.skipped.map((skip) => ({

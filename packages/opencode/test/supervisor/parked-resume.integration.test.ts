@@ -30,7 +30,13 @@ describe("parked continuation admission", () => {
         seed(storage, PARKED_KEY, {
           version: 1,
           parked: [
-            { id: "s1#1", sessionID: "s1", tier: "standard", reason: "all-blocked", parkedAt: 0 },
+            {
+              id: "s1#1",
+              sessionID: "s1",
+              route: { kind: "tier", tier: "standard" },
+              reason: "all-blocked",
+              parkedAt: 0,
+            },
           ],
         })
         const session = new FakeSupervisorSession({ failPrompt: scenario === "prompt-failed" })
@@ -90,17 +96,23 @@ describe("parked continuation admission", () => {
     seed(storage, PARKED_KEY, {
       version: 1,
       parked: [
-        { id: "s1#1", sessionID: "s1", tier: "standard", reason: "all-blocked", parkedAt: 0 },
+        {
+          id: "s1#1",
+          sessionID: "s1",
+          route: { kind: "tier", tier: "standard" },
+          reason: "all-blocked",
+          parkedAt: 0,
+        },
       ],
     })
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
-    await supervisor.setTierRequest("s1", "quick")
+    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
     expect(session.log).toContain("switch:s1:prov/b")
     expect((await supervisor.receipts())[0]?.decision).toMatchObject({
       kind: "apply",
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
     })
   })
 })

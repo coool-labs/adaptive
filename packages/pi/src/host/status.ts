@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import { buildStatus, type StatusSnapshot } from "@coool/adaptive-core/status"
 import { DEFAULT_HEALTH_CONFIG, ResourceHealthRegistry } from "@coool/adaptive-core/health/index"
 import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import { readCapacity, type SharedCapacity } from "../capacity.js"
 import { readSharedHealth } from "../health-actions.js"
@@ -24,7 +24,7 @@ export async function readParked(file: Pick<JsonFile, "read">): Promise<Parked[]
 }
 
 interface StatusSources {
-  settings(): Promise<SettingsV1>
+  settings(): Promise<Settings>
   readonly health: SharedHealth
   readonly capacity: SharedCapacity
   readonly receipts: JsonTransactionFile
@@ -66,9 +66,11 @@ export async function readStatus(sources: StatusSources): Promise<StatusSnapshot
     parked: parked.length,
     waiting: parked.map((record) => ({
       sessionID: record.session,
-      tier: record.tier,
+      route: { kind: "tier", tier: record.tier },
       resumeAt: record.due,
     })),
+    held: [],
+    requestedRoutes: [],
     receipts: receipts.length,
   })
 }

@@ -54,13 +54,24 @@ export const typeInto = async (locator: Locator, text: string): Promise<void> =>
   await locator.page().keyboard.type(text)
 }
 
+/** True once the Home view is on screen (desktop or narrow layout). */
+const onHome = async (page: Page): Promise<boolean> =>
+  (await page
+    .getByRole("heading", { name: "Home", exact: true })
+    .isVisible()
+    .catch(() => false)) ||
+  (await page
+    .getByText("Nothing here yet")
+    .isVisible()
+    .catch(() => false))
+
 const appShell = (page: Page) =>
   page
     .getByRole("button", { name: "Home" })
     .or(page.getByRole("button", { name: "Tabs" }))
     .first()
 
-const watchPluginPrompt = async (page: Page): Promise<void> => {
+export const watchPluginPrompt = async (page: Page): Promise<void> => {
   // The host asks once per browser profile to enable a third-party plugin with
   // capabilities. Accept it through the accessibility mirror button so the
   // dialog never covers the page; observe once the document exists.
@@ -110,23 +121,37 @@ export const waitForPluginEnabled = async (page: Page): Promise<void> => {
 
 /** Navigate back to the Home view on either the desktop or narrow layout. */
 export const goHome = async (page: Page): Promise<void> => {
+  if (await onHome(page)) return
+  // Narrow width collapses the banner into a Tabs dialog; its Home entry is a
+  // button, so the layout must be identified before looking for "Home".
+  const tabs = page.getByRole("button", { name: "Tabs" }).first()
+  if (await tabs.isVisible().catch(() => false)) {
+    if ((await tabs.getAttribute("aria-expanded")) !== "true") await clickElement(tabs)
+    await clickElement(page.getByRole("dialog").getByRole("button", { name: "Home" }))
+    return
+  }
   const home = page.getByRole("button", { name: "Home" }).first()
   if (await home.isVisible().catch(() => false)) {
     await clickElement(home)
     return
   }
-  const tabs = page.getByRole("button", { name: "Tabs" }).first()
-  await clickElement(tabs)
-  await clickElement(page.getByRole("dialog").getByRole("button", { name: "Home" }))
+  // The shell may still be booting (a fresh connection opens a session tab
+  // first); wait for either layout to appear, then retry once.
+  await expect(home.or(tabs)).toBeVisible()
+  await goHome(page)
 }
 
 /** Connect the SPA to the test host through its own password form. */
 export const connect = async (page: Page, password: string, url = hostUrl()): Promise<void> => {
   await signIn(page, password, url)
-  await goHome(page)
-  // The success signal is viewport-neutral ("Nothing here yet" renders on
-  // desktop and narrow); the Projects sidebar is desktop-only.
-  await expect(page.getByText("Nothing here yet")).toBeVisible()
+  // The host may switch to a freshly opened session tab right after the
+  // connection lands, so reaching Home is retried rather than raced.
+  await expect(async () => {
+    await goHome(page)
+    // The success signal is viewport-neutral ("Nothing here yet" renders on
+    // desktop and narrow); the Projects sidebar is desktop-only.
+    await expect(page.getByText("Nothing here yet")).toBeVisible({ timeout: 1_000 })
+  }).toPass({ timeout: 30_000 })
 }
 
 /** POST the plugin RPC from inside the page (same origin, basic auth). */

@@ -1,6 +1,6 @@
 // covers: ["ADP-004", "ADP-005", "ADP-063"]
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 
 export interface ProposalModel {
   readonly ref: ModelRef
@@ -39,7 +39,7 @@ function order(left: ProposalModel, right: ProposalModel): number {
 const PROPOSAL_TIER_CAP = 2
 
 /** Settings bootstrap only: never consulted during routing, and never persists. */
-export function proposeTiers(models: readonly ProposalModel[]): SettingsV1["tiers"] {
+export function proposeTiers(models: readonly ProposalModel[]): Settings["tiers"] {
   const unique = new Map<string, ProposalModel>()
   for (const model of [...models].sort(order)) unique.set(identity(model), model)
   const ordered = [...unique.values()]

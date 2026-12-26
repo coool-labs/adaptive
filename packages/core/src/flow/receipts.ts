@@ -9,15 +9,15 @@ import type {
   ParkReason,
   SchedulerDeferReason,
 } from "../routing/scheduler/types.js"
-import { resourceLabel } from "./tiers.js"
+import { resourceLabel, routeLabel } from "./tiers.js"
 import type { Receipt, ReceiptOutcome } from "../state/receipts/types.js"
 import type { HostCopy, HostDeferReason } from "./host-copy.js"
 
 export function summarizeDecision(decision: Decision): string {
   switch (decision.kind) {
     case "apply": {
-      const tier = decision.tier === undefined ? "" : ` [${decision.tier}]`
-      return `apply ${resourceLabel(decision.model)}${tier} (${decision.reason})`
+      const route = decision.route === undefined ? "" : ` [${routeLabel(decision.route)}]`
+      return `apply ${resourceLabel(decision.model)}${route} (${decision.reason})`
     }
     case "defer": {
       const detail = decision.detail === undefined ? "" : ` — ${decision.detail}`
@@ -53,7 +53,7 @@ export function receiptDetail(receipt: Receipt, copy: HostCopy, now: number = Da
     `when: ${relativeTime(receipt.at, now)} (${new Date(receipt.at).toISOString()})`,
     `session: ${receipt.sessionID}`,
     `unit: ${receipt.unitID ?? "-"}`,
-    `tier: ${receipt.tier ?? "-"}`,
+    `route: ${receipt.route === undefined ? "-" : routeLabel(receipt.route)}`,
     `decision: ${summarizeDecision(receipt.decision)}`,
     `outcome: ${outcomeLine(receipt.outcome)}`,
     "",
@@ -102,9 +102,9 @@ export function whatHappened(receipt: Receipt, copy: HostCopy): string {
 const applyExplanation: Record<ApplyReason, string> = {
   pin: "Adaptive routed to the resource you pinned.",
   preferred:
-    "Adaptive chose this resource: it is the preferred resource for the tier and was available.",
+    "Adaptive chose this resource: it is the preferred resource for the route and was available.",
   fallback:
-    "The preferred resource was unavailable, so Adaptive moved the turn to the next resource in the tier.",
+    "The preferred resource was unavailable, so Adaptive moved the turn to the next resource in the route.",
   probe:
     "Adaptive sent this turn as a recovery probe after an outage, to check whether the resource works again.",
   draining: "Adaptive routed to this resource while its provider was draining capacity.",
@@ -123,9 +123,9 @@ const deferExplanation: Record<Exclude<SchedulerDeferReason, HostDeferReason>, s
 
 const parkExplanation: Record<ParkReason, string> = {
   "all-blocked":
-    "Every resource in the tier is currently unavailable, so the turn ran without Adaptive routing.",
+    "Every resource in the route is currently unavailable, so the turn ran without Adaptive routing.",
   "no-candidates":
-    "There are no models configured for this tier, so the turn ran without Adaptive routing.",
+    "There are no models configured for this route, so the turn ran without Adaptive routing.",
   "no-compatible-resource":
     "No configured resource fits this turn's requirements, so the turn ran without Adaptive routing.",
   "pin-blocked": "The pinned resource is unavailable and no fallback is allowed while pinned.",

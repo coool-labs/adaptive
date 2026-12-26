@@ -21,6 +21,7 @@ It is set up entirely from the `/adaptive` menu in OpenCode. There are no config
 
 - **Menu setup.** Models, order and mode are set in `/adaptive` with model search. No config files.
 - **Tiers.** Quick, standard and advanced work each get their own list, and a failure stays inside the tier the work needs. The agent can ask for a tier for its next task with the `adaptive_tier` tool; only your own pick pins a tier or model. Routing follows fixed rules, not a prompt the model may or may not obey.
+- **Model sets.** Make a named, ordered list of models (for example "Opus only") in **Models** and pick it for a session. A set is used only where you choose it: it never enters the automatic ladder, never escalates, and never borrows another set's models. If every model in it is out of quota, the work parks and resumes on that set when quota resets.
 - **Quota awareness.** It reads usage from provider response headers. When a subscription is nearly used up (about 10% left), new tasks go to the next ready model in the tier, and it is used again after the reset time when the provider reports one.
 - **Recovery that survives a restart.** If work is interrupted and cannot continue right away because no model in its tier is ready, it is saved and resumes by itself when the first one returns (for example when a quota resets), without a new prompt and without repeating finished tool calls — even after an OpenCode restart. Meanwhile the footer shows `Adaptive · waiting · resumes 18:42`.
 - **Dry run.** In `observe` mode it records what it would have done, with the reason, before it changes anything. A session can have its own mode.
@@ -58,7 +59,7 @@ If a plugin update does not appear in Desktop, update it from a terminal with `o
 ## Set up
 
 1. Start OpenCode and run `/adaptive`.
-2. Open **Models**, pick a tier, and choose **Add model…**. Search for a model and select it. Repeat, best first. If the tier a task needs is empty, OpenCode's own model runs it.
+2. Open **Models**, pick a tier, and choose **Add model…**. Search for a model and select it. Repeat, best first. If the tier a task needs is empty, OpenCode's own model runs it. **New model set…** creates a named list you can give one session instead.
 3. Open **Mode** and choose `active`.
 
 New installs start in `observe` mode: Adaptive records what it would do but changes nothing. Look at **Receipts** to check its decisions, then switch to `active`.
@@ -75,17 +76,17 @@ To reorder or remove a model, select it in the tier list. **Status** shows each 
 
 Everything lives in the `/adaptive` menu:
 
-| Entry           | Purpose                                                                         |
-| --------------- | ------------------------------------------------------------------------------- |
-| **Status**      | Tiers, resource health, capacity evidence.                                      |
-| **Models**      | Edit ordered tier membership.                                                   |
-| **Mode**        | `off`, `observe` or `active`, globally or for this session.                     |
-| **Tier**        | This session's tier request.                                                    |
-| **Pin**         | Pin one model.                                                                  |
-| **Receipts**    | Every routing decision, with the reason.                                        |
-| **Health**      | Mark a model healthy again after a cooldown or quota reset.                     |
-| **Parked work** | Resume this session's parked work now (bypasses the give-up budget), or cancel. |
-| **Doctor**      | Check tiers, model availability, tool support, health, and parked work.         |
+| Entry            | Purpose                                                                         |
+| ---------------- | ------------------------------------------------------------------------------- |
+| **Status**       | Tiers, resource health, capacity evidence.                                      |
+| **Models**       | Edit ordered tier membership and your named model sets.                         |
+| **Mode**         | `off`, `observe` or `active`, globally or for this session.                     |
+| **This session** | This session's route: the automatic ladder, a tier, or one of your model sets.  |
+| **Pin**          | Pin one model.                                                                  |
+| **Receipts**     | Every routing decision, with the reason.                                        |
+| **Health**       | Mark a model healthy again after a cooldown or quota reset.                     |
+| **Parked work**  | Resume this session's parked work now (bypasses the give-up budget), or cancel. |
+| **Doctor**       | Check tiers, model availability, tool support, health, and parked work.         |
 
 ## Tiers
 
@@ -97,10 +98,19 @@ A tier is an ordered list of models. The order is your policy, and Adaptive neve
 
 A model can be in more than one tier.
 
+### Model sets
+
+A model set is a named, ordered list of models that you pick for a session. Unlike tiers it never runs automatically: the only way onto a set is **/adaptive → This session →** that set. It is useful when a task must stay on one vendor or one model family.
+
+- A set never escalates and never falls back into a tier. If its models cannot take the work, the session defers to OpenCode's own choice or parks.
+- If every model in the set is out of quota, the work parks and resumes on that same set when the first quota resets.
+- Deleting a set while work waits on it holds that work instead of rerouting it. Restore the set (or pick another route for the session) to let it continue.
+- Model health, capacity and Doctor work the same for sets as for tiers.
+
 The tier for a task is the first of these that applies:
 
 1. A pinned model (`/adaptive` → **Pin**).
-2. A tier request for the session: you set it inside a session with `/adaptive` → **Tier**, and it stays until you clear it.
+2. A route request for the session: you set it inside a session with `/adaptive` → **This session**, choosing a tier or one of your model sets. It stays until you clear it.
 3. The agent declaring a tier for its next task with the `adaptive_tier` tool. That request applies to one admission and is then spent; it never pins the session.
 4. A per-agent tier from the `agentTiers` setting (RPC only).
 5. `standard`.

@@ -1,4 +1,4 @@
-// covers: ["ADP-002", "ADP-003", "ADP-004", "ADP-005", "ADP-006", "ADP-027"]
+// covers: ["ADP-002", "ADP-003", "ADP-004", "ADP-005", "ADP-006", "ADP-027", "ADP-066", "ADP-067"]
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 import {
@@ -7,6 +7,8 @@ import {
   DEFAULT_TIER,
   isAuxiliary,
   nextTier,
+  type RouteRef,
+  type RouteRequest,
   type RoutingInput,
   type RoutingDecision,
   type RoutingSource,
@@ -16,12 +18,22 @@ import {
   normalizeTierList,
 } from "../../../src/routing/tier-policy/index.js"
 import { sameModelRef, type ModelRef } from "../../../src/routing/work-unit/types.js"
+import { oracleTierLadder } from "../scheduler/helpers.js"
 
 const PIN: ModelRef = { providerID: "anthropic", id: "claude-x", variant: "high" }
 const ALL_TIERS: readonly TierName[] = [...TIERS]
+const SETS = ["fast-draft", "review-depth"] as const
 
 function input(overrides: Partial<RoutingInput> = {}): RoutingInput {
-  return { configuredTiers: ALL_TIERS, ...overrides }
+  return { configuredTiers: ALL_TIERS, configuredSets: [], ...overrides }
+}
+
+function tierRequest(tier: TierName, via: RouteRequest["via"]): RouteRequest {
+  return { route: { kind: "tier", tier }, via }
+}
+
+function setRequest(id: string, via: RouteRequest["via"] = "manual-command"): RouteRequest {
+  return { route: { kind: "set", id }, via }
 }
 
 describe("resolveRouting — pin level (ADP-002)", () => {
@@ -29,9 +41,20 @@ describe("resolveRouting — pin level (ADP-002)", () => {
     const decision = resolveRouting(
       input({
         pin: PIN,
-        tierRequest: { tier: "advanced", via: "manual-command" },
+        routeRequest: tierRequest("advanced", "manual-command"),
         agent: "build",
         requestKind: "title",
+      }),
+    )
+    expect(decision).toEqual({ kind: "pin", model: PIN })
+  })
+
+  it("wins over an explicit manual set request too", () => {
+    const decision = resolveRouting(
+      input({
+        pin: PIN,
+        routeRequest: setRequest("review-depth"),
+        configuredSets: ["review-depth"],
       }),
     )
     expect(decision).toEqual({ kind: "pin", model: PIN })
@@ -51,7 +74,7 @@ describe("resolveRouting — pin level (ADP-002)", () => {
 describe("resolveRouting — explicit tier request level", () => {
   it("resolves to the requested tier when configured", () => {
     for (const via of ["manual-command", "session-setting"] as const) {
-      expect(resolveRouting(input({ tierRequest: { tier: "advanced", via } }))).toEqual({
+      expect(resolveRouting(input({ routeRequest: tierRequest("advanced", via) }))).toEqual({
         kind: "tier",
         tier: "advanced",
         source: "tier-request",
@@ -62,24 +85,91 @@ describe("resolveRouting — explicit tier request level", () => {
   it("defers instead of borrowing when the requested tier has no resources", () => {
     const decision = resolveRouting(
       input({
-        tierRequest: { tier: "standard", via: "manual-command" },
+        routeRequest: tierRequest("standard", "manual-command"),
         configuredTiers: ["quick"],
       }),
     )
-    expect(decision).toEqual({ kind: "defer", tier: "standard", reason: "tier-not-configured" })
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "tier", tier: "standard" },
+      reason: "tier-not-configured",
+    })
   })
 
   it("an unhonorable request defers rather than falling through to lower levels", () => {
     const decision = resolveRouting(
       input({
-        tierRequest: { tier: "advanced", via: "session-setting" },
+        routeRequest: tierRequest("advanced", "session-setting"),
         agent: "build",
         agentTiers: { build: "quick" },
         requestKind: "title",
         configuredTiers: ["quick", "standard"],
       }),
     )
-    expect(decision).toEqual({ kind: "defer", tier: "advanced", reason: "tier-not-configured" })
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "tier", tier: "advanced" },
+      reason: "tier-not-configured",
+    })
+  })
+
+  it("keeps its precedence above the agent hint after the route-request migration", () => {
+    const decision = resolveRouting(
+      input({
+        routeRequest: tierRequest("advanced", "recovery"),
+        agent: "build",
+        agentTiers: { build: "quick" },
+      }),
+    )
+    expect(decision).toEqual({ kind: "tier", tier: "advanced", source: "tier-request" })
+  })
+})
+
+describe("resolveRouting — explicit manual set request level (ADP-066/067)", () => {
+  it("routes to the configured set", () => {
+    const decision = resolveRouting(
+      input({ routeRequest: setRequest("review-depth"), configuredSets: ["review-depth"] }),
+    )
+    expect(decision).toEqual({ kind: "set", id: "review-depth", source: "set-request" })
+  })
+
+  it("wins over an agent role hint and auxiliary evidence", () => {
+    const decision = resolveRouting(
+      input({
+        routeRequest: setRequest("review-depth"),
+        agent: "build",
+        agentTiers: { build: "advanced" },
+        requestKind: "title",
+        configuredSets: ["review-depth"],
+      }),
+    )
+    expect(decision).toEqual({ kind: "set", id: "review-depth", source: "set-request" })
+  })
+
+  it("defers with the set route when the set has no configured resources", () => {
+    const decision = resolveRouting(
+      input({
+        routeRequest: setRequest("review-depth", "session-setting"),
+        agent: "build",
+        agentTiers: { build: "advanced" },
+        requestKind: "title",
+      }),
+    )
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "set", id: "review-depth" },
+      reason: "set-not-configured",
+    })
+  })
+
+  it("never silently downgrades an unconfigured set to a configured tier", () => {
+    const decision = resolveRouting(input({ routeRequest: setRequest("review-depth") }))
+    expect(decision.kind).toBe("defer")
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "set", id: "review-depth" },
+      reason: "set-not-configured",
+    })
   })
 })
 
@@ -126,7 +216,19 @@ describe("resolveRouting — agent role hint level", () => {
     const decision = resolveRouting(
       input({ agent: "build", agentTiers: { build: "quick" }, configuredTiers: ["standard"] }),
     )
-    expect(decision).toEqual({ kind: "defer", tier: "quick", reason: "tier-not-configured" })
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "tier", tier: "quick" },
+      reason: "tier-not-configured",
+    })
+  })
+
+  it("never resolves to a set: only an explicit set request can select one", () => {
+    expect(
+      resolveRouting(
+        input({ agent: "build", agentTiers: { build: "quick" }, configuredSets: ["fast-draft"] }),
+      ),
+    ).toEqual({ kind: "tier", tier: "quick", source: "agent-role" })
   })
 })
 
@@ -152,7 +254,7 @@ describe("resolveRouting — deterministic auxiliary evidence level", () => {
   it("defers when quick has no resources instead of borrowing standard", () => {
     expect(resolveRouting(input({ requestKind: "title", configuredTiers: ["standard"] }))).toEqual({
       kind: "defer",
-      tier: "quick",
+      route: { kind: "tier", tier: "quick" },
       reason: "tier-not-configured",
     })
   })
@@ -175,7 +277,11 @@ describe("resolveRouting — ambiguity within a level (ADP-002)", () => {
         configuredTiers: ["quick"],
       }),
     )
-    expect(decision).toEqual({ kind: "defer", tier: DEFAULT_TIER, reason: "tier-not-configured" })
+    expect(decision).toEqual({
+      kind: "defer",
+      route: { kind: "tier", tier: DEFAULT_TIER },
+      reason: "tier-not-configured",
+    })
   })
 
   it("agreeing signals keep the tier with the more specific agent-role source", () => {
@@ -198,7 +304,7 @@ describe("resolveRouting — default level", () => {
   it("defers on a fresh configuration with no resources anywhere", () => {
     expect(resolveRouting(input({ configuredTiers: [] }))).toEqual({
       kind: "defer",
-      tier: DEFAULT_TIER,
+      route: { kind: "tier", tier: DEFAULT_TIER },
       reason: "tier-not-configured",
     })
   })
@@ -226,10 +332,22 @@ describe("resolveRouting — properties (fast-check)", () => {
     id: fc.constantFrom("claude-x", "gpt-y"),
     variant: fc.option(fc.constantFrom("low", "high"), { nil: undefined }),
   })
-  const inputArb = fc.record({
+  const setArb = fc.constantFrom(...SETS)
+  const routeRefArb: fc.Arbitrary<RouteRef> = fc.oneof(
+    tierArb.map((tier): RouteRef => ({ kind: "tier", tier })),
+    setArb.map((id): RouteRef => ({ kind: "set", id })),
+  )
+  const routeRequestArb: fc.Arbitrary<RouteRequest> = fc.record({
+    route: routeRefArb,
+    via: fc.constantFrom("manual-command", "session-setting", "agent-tool", "recovery"),
+  })
+  const ladderInputArb: fc.Arbitrary<RoutingInput> = fc.record({
     pin: fc.option(modelRefArb, { nil: undefined }),
-    tierRequest: fc.option(
-      fc.record({ tier: tierArb, via: fc.constantFrom("manual-command", "session-setting") }),
+    routeRequest: fc.option(
+      fc.record({
+        route: tierArb.map((tier): RouteRef => ({ kind: "tier", tier })),
+        via: fc.constantFrom("manual-command", "session-setting", "agent-tool", "recovery"),
+      }),
       { nil: undefined },
     ),
     agent: fc.option(fc.constantFrom("build", "review"), { nil: undefined }),
@@ -238,6 +356,18 @@ describe("resolveRouting — properties (fast-check)", () => {
       nil: undefined,
     }),
     configuredTiers: fc.array(tierArb),
+    configuredSets: fc.array(setArb),
+  })
+  const inputArb: fc.Arbitrary<RoutingInput> = fc.record({
+    pin: fc.option(modelRefArb, { nil: undefined }),
+    routeRequest: fc.option(routeRequestArb, { nil: undefined }),
+    agent: fc.option(fc.constantFrom("build", "review"), { nil: undefined }),
+    requestKind: fc.option(fc.constantFrom("primary", ...AUXILIARY_KINDS), { nil: undefined }),
+    agentTiers: fc.option(fc.dictionary(fc.constantFrom("build", "review"), tierArb), {
+      nil: undefined,
+    }),
+    configuredTiers: fc.array(tierArb),
+    configuredSets: fc.array(setArb),
   })
 
   // Oracle written from ADP-002/003 requirements, independent of resolve.ts.
@@ -249,9 +379,15 @@ describe("resolveRouting — properties (fast-check)", () => {
     const asTier = (tier: TierName, source: RoutingSource): RoutingDecision =>
       configured(tier)
         ? { kind: "tier", tier, source }
-        : { kind: "defer", tier, reason: "tier-not-configured" }
-    if (r.tierRequest !== undefined) {
-      return asTier(r.tierRequest.tier, "tier-request")
+        : { kind: "defer", route: { kind: "tier", tier }, reason: "tier-not-configured" }
+    if (r.routeRequest !== undefined) {
+      const route = r.routeRequest.route
+      if (route.kind === "set") {
+        return r.configuredSets.includes(route.id)
+          ? { kind: "set", id: route.id, source: "set-request" }
+          : { kind: "defer", route, reason: "set-not-configured" }
+      }
+      return asTier(route.tier, "tier-request")
     }
     const agentTier =
       r.agent !== undefined &&
@@ -288,7 +424,7 @@ describe("resolveRouting — properties (fast-check)", () => {
         const first = resolveRouting(r)
         const again = seed >= 0 ? resolveRouting(r) : first
         expect(again).toEqual(first)
-        expect(["pin", "tier", "defer"]).toContain(first.kind)
+        expect(["pin", "tier", "set", "defer"]).toContain(first.kind)
       }),
     )
   })
@@ -300,9 +436,41 @@ describe("resolveRouting — properties (fast-check)", () => {
         if (decision.kind === "tier") {
           expect(r.configuredTiers).toContain(decision.tier)
         }
-        if (decision.kind === "defer") {
-          expect(r.configuredTiers).not.toContain(decision.tier)
+        if (decision.kind === "set") {
+          expect(r.configuredSets).toContain(decision.id)
         }
+        if (decision.kind === "defer") {
+          if (decision.route.kind === "tier") {
+            expect(r.configuredTiers).not.toContain(decision.route.tier)
+          } else {
+            expect(r.configuredSets).not.toContain(decision.route.id)
+          }
+        }
+      }),
+    )
+  })
+
+  it("a set decision is never produced without an explicit set routeRequest", () => {
+    fc.assert(
+      fc.property(inputArb, (r) => {
+        const decision = resolveRouting(r)
+        if (decision.kind !== "set") {
+          return
+        }
+        const requested = r.routeRequest
+        expect(requested?.route.kind).toBe("set")
+        if (requested?.route.kind === "set") {
+          expect(decision.id).toBe(requested.route.id)
+        }
+        expect(decision.source).toBe("set-request")
+      }),
+    )
+  })
+
+  it("is byte-identical to the independent tier ladder when no set is requested", () => {
+    fc.assert(
+      fc.property(ladderInputArb, (r) => {
+        expect(JSON.stringify(resolveRouting(r))).toBe(JSON.stringify(oracleTierLadder(r)))
       }),
     )
   })

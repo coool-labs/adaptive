@@ -12,7 +12,7 @@
  */
 import { checkCompatibility } from "../compatibility/gate.js"
 import type { CandidateModel } from "../compatibility/types.js"
-import type { RoutingDecision, TierName } from "../tier-policy/types.js"
+import type { RouteRef, RoutingDecision } from "../tier-policy/types.js"
 import { sameModelRef, type ModelRef } from "../work-unit/types.js"
 import type { Assessment } from "../../health/resource-health/types.js"
 import type { CapacitySignals } from "../../health/capacity/types.js"
@@ -68,7 +68,7 @@ function classify(
 
 function apply(
   model: ModelRef,
-  tier: TierName | undefined,
+  route: RouteRef | undefined,
   reason: ApplyReason,
   skipped: readonly SkippedCandidate[],
   probeId: string | undefined,
@@ -76,7 +76,7 @@ function apply(
   return {
     kind: "apply",
     model,
-    ...(tier === undefined ? {} : { tier }),
+    ...(route === undefined ? {} : { route }),
     reason,
     evidence: {
       skipped: skipped.slice(0, MAX_EVIDENCE_SKIPPED),
@@ -104,9 +104,9 @@ function admitPin(input: SchedulerInput, pin: ModelRef): AdmissionDecision {
   return apply(pin, undefined, "pin", [], bucket.kind === "probe" ? bucket.probeId : undefined)
 }
 
-function admitTier(input: SchedulerInput, tier: TierName): AdmissionDecision {
-  if (input.tierCandidates.length === 0) {
-    // The tier was reported configured but has an empty list — a configuration
+function admitRouted(input: SchedulerInput, route: RouteRef): AdmissionDecision {
+  if (input.candidates.length === 0) {
+    // The route was reported configured but has an empty list — a configuration
     // discrepancy; park rather than invent resources (ADP-005).
     return { kind: "park", reason: "no-candidates" }
   }
@@ -115,7 +115,7 @@ function admitTier(input: SchedulerInput, tier: TierName): AdmissionDecision {
   let gateSkipped = 0
   const skipWhys: string[] = []
   let chosen: { ref: ModelRef; bucket: Extract<Bucket, { kind: "ready" | "probe" }> } | undefined
-  for (const ref of input.tierCandidates) {
+  for (const ref of input.candidates) {
     const entry = lookup(input.inventory, ref)
     if (entry === undefined) {
       seen.push({ ref, bucket: { kind: "skip", why: "not-in-inventory" } })
@@ -148,19 +148,19 @@ function admitTier(input: SchedulerInput, tier: TierName): AdmissionDecision {
       skipWhys.push(bucket.why)
     }
   }
-  const first = input.tierCandidates[0]
+  const first = input.candidates[0]
   const evidenceBefore = (until: number): SkippedCandidate[] =>
     seen.slice(0, until).map((e): SkippedCandidate => ({
       ref: e.ref,
       why: e.bucket.kind === "skip" ? e.bucket.why : "draining",
     }))
   if (chosen?.bucket.kind === "probe") {
-    return apply(chosen.ref, tier, "probe", evidenceBefore(seen.length), chosen.bucket.probeId)
+    return apply(chosen.ref, route, "probe", evidenceBefore(seen.length), chosen.bucket.probeId)
   }
   if (chosen !== undefined) {
     return apply(
       chosen.ref,
-      tier,
+      route,
       first !== undefined && sameModelRef(chosen.ref, first) ? "preferred" : "fallback",
       evidenceBefore(seen.length),
       undefined,
@@ -169,7 +169,7 @@ function admitTier(input: SchedulerInput, tier: TierName): AdmissionDecision {
   const drainIndex = seen.findIndex((e) => e.bucket.kind === "draining")
   const drainEntry = drainIndex >= 0 ? seen[drainIndex] : undefined
   if (drainEntry !== undefined) {
-    return apply(drainEntry.ref, tier, "draining", evidenceBefore(drainIndex), undefined)
+    return apply(drainEntry.ref, route, "draining", evidenceBefore(drainIndex), undefined)
   }
   const summary = skipWhys.slice(0, 3).join(",")
   return {
@@ -191,5 +191,8 @@ export function admit(input: SchedulerInput): AdmissionDecision {
   if (routing.kind === "pin") {
     return admitPin(input, routing.model)
   }
-  return admitTier(input, routing.tier)
+  if (routing.kind === "tier") {
+    return admitRouted(input, { kind: "tier", tier: routing.tier })
+  }
+  return admitRouted(input, { kind: "set", id: routing.id })
 }

@@ -9,6 +9,7 @@
  * disk never diverge.
  */
 import { boundDecision, boundText } from "./bound.js"
+import { isRouteRef } from "../../routing/tier-policy/types.js"
 import { parseReceiptsPayload } from "./parse.js"
 import { MAX_RECEIPTS, RECEIPTS_VERSION } from "./types.js"
 import type {
@@ -66,6 +67,13 @@ export class ReceiptStore {
     if (input.sessionID.trim() === "") {
       throw new Error("invalid receipt: sessionID must be a non-empty string")
     }
+    // Same rule as the parked and route-request stores: the read path drops a
+    // malformed route (a set id must be shape-valid to survive deletion), so
+    // persisting one would break the "what is written is what comes back"
+    // invariant. Throw instead; the wiring layer fail-open-catches.
+    if (input.route !== undefined && !isRouteRef(input.route)) {
+      throw new Error("invalid receipt: route must be a tier or model-set reference")
+    }
     const id = this.#counter + 1
     const receipt: Receipt = {
       id,
@@ -74,7 +82,7 @@ export class ReceiptStore {
       // what is persisted is exactly what comes back (types.ts invariant).
       sessionID: boundText(input.sessionID),
       ...(input.unitID !== undefined ? { unitID: boundText(input.unitID) } : {}),
-      ...(input.tier !== undefined ? { tier: input.tier } : {}),
+      ...(input.route !== undefined ? { route: input.route } : {}),
       decision: boundDecision(input.decision),
     }
     const next =

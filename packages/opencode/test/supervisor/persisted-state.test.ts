@@ -15,7 +15,7 @@ import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
 import { RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/types"
 import { SESSION_MODES_KEY } from "@coool/adaptive-core/state/session-modes/types"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
-import { TIER_REQUESTS_KEY } from "@coool/adaptive-core/state/tier-requests/types"
+import { ROUTE_REQUESTS_KEY } from "@coool/adaptive-core/state/route-requests/types"
 import {
   FakeSupervisorSession,
   KeyFailStorage,
@@ -31,7 +31,7 @@ const KEYS = [
   HEALTH_KEY,
   CAPACITY_KEY,
   SESSION_MODES_KEY,
-  TIER_REQUESTS_KEY,
+  ROUTE_REQUESTS_KEY,
 ]
 
 const GARBAGE: readonly unknown[] = [
@@ -66,11 +66,11 @@ async function exercise(storage: { source: StorageSource; data: Map<string, unkn
     storage: storage as unknown as KeyFailStorage,
     session,
   })
-  await expect(supervisor.settings()).resolves.toMatchObject({ version: 1 })
+  await expect(supervisor.settings()).resolves.toMatchObject({ version: 2 })
   await expect(supervisor.status()).resolves.toHaveProperty("mode")
   await expect(supervisor.receipts()).resolves.toBeInstanceOf(Array)
   await expect(supervisor.getSessionMode("s1")).resolves.toBeNull()
-  await expect(supervisor.getTierRequest("s1")).resolves.toBeNull()
+  await expect(supervisor.getRouteRequest("s1")).resolves.toBeNull()
   await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 1 })
   await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
   return { supervisor, session }

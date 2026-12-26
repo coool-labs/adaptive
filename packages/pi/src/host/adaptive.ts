@@ -105,6 +105,7 @@ export function adaptiveSurface(
       copy: PI_COPY,
       api,
       view,
+      modelSets: false,
       models: () => modelSummaries(availablePhysicalModels(ctx.modelRegistry)),
       sessionID: ctx.sessionManager.getSessionId(),
       clock: sources.parking.clock,

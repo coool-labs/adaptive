@@ -18,6 +18,7 @@ import {
   rpcRaw,
   typeInto,
   waitForPluginEnabled,
+  watchPluginPrompt,
 } from "./app.js"
 
 /** Open the host settings from the home view, on either viewport layout. */
@@ -93,6 +94,9 @@ test.describe("connection journeys", () => {
   })
 
   test("the connect form is keyboard-operable", async ({ page }) => {
+    // The host asks to enable the plugin once per profile; without this the
+    // dialog covers the shell and the Enter key never looks connected.
+    await watchPluginPrompt(page)
     await page.goto(hostUrl())
     await clickElement(page.getByRole("button", { name: "Use password" }))
     await clickElement(page.getByRole("textbox", { name: "Password", exact: true }))
@@ -156,7 +160,9 @@ test.describe("settings surfaces", () => {
   test("the settings page renders at every viewport width", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
     await openSettings(page)
-    await expect(page.getByRole("button", { name: "Back to app" })).toBeVisible()
+    // The host also mirrors dialog actions as focus proxies with the same
+    // accessible name, so the real button is the first match.
+    await expect(page.getByRole("button", { name: "Back to app" }).first()).toBeVisible()
     await expect(
       page.getByRole("region", { name: "Settings" }).or(page.getByRole("tabpanel")).first(),
     ).toBeVisible()
@@ -189,7 +195,9 @@ test.describe("server disconnect", () => {
         return
       }
       await clickElement(addProject).catch(() => undefined)
-      await expect(page.getByText("Unable to read this folder")).toBeVisible({
+      // The host renders the same sentence in the dialog body and in the
+      // alert; the dialog body is the exact match.
+      await expect(page.getByText("Couldn't load Folder picker", { exact: true })).toBeVisible({
         timeout: 30_000,
       })
     } finally {
@@ -202,6 +210,9 @@ test.describe("plugin GUI in browser web app", () => {
   test("enabling the plugin mounts the Adaptive settings page", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
     await waitForPluginEnabled(page)
+    // The run host is shared across viewport projects, so a status assertion
+    // normalizes the mode it is about to read instead of trusting test order.
+    await rpc(page, "settings.set", { mode: "observe" })
     await openSettingsTab(page, "OpenCode Adaptive")
     await expect(page.getByText("Global operating mode")).toBeVisible()
     await expect(page.getByText("observe (current)").first()).toBeVisible()
@@ -212,6 +223,8 @@ test.describe("plugin GUI in browser web app", () => {
 test.describe("plugin RPC integration", () => {
   test("settings read, patch, and reload persistence over the plugin RPC", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
+    // Normalize: the run host is shared across viewport projects.
+    await rpc(page, "settings.set", { mode: "observe" })
     const before = await rpc(page, "settings.get")
     expect(before["mode"]).toBe("observe")
 
@@ -235,6 +248,7 @@ test.describe("plugin RPC integration", () => {
 
   test("status mirrors the configured state", async ({ page }) => {
     await connect(page, HOST_PASSWORD)
+    await rpc(page, "settings.set", { mode: "observe" })
     const status = await rpc(page, "status.get")
     expect(status["mode"]).toBe("observe")
     expect(status["tiers"]).toEqual({ quick: [], standard: [], advanced: [] })

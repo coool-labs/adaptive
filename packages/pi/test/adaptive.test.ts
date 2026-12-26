@@ -4,7 +4,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux"
 import type { AdaptiveEnv } from "@coool/adaptive-core/flow/controller"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { adaptiveSurface } from "../src/host/adaptive.js"
 import { DEFAULT_MODEL_HELP } from "../src/host/actions.js"
 import type { AdaptiveSources } from "../src/host/extension.js"
@@ -34,14 +34,14 @@ const [a] = faux.models
 const virtual = { ...a, provider: "adaptive", id: "auto", api: "pi-virtual" }
 const models = faux.models
 const everything = [...models, virtual]
-const configured: SettingsV1 = {
+const configured: Settings = {
   ...defaultSettings(),
   inviteDismissed: true,
   tiers: { quick: [], standard: [{ providerID: "local", id: "a" }], advanced: [] },
 }
 
 function setup(
-  options: { settings?: SettingsV1; branch?: unknown[]; hasUI?: boolean; find?: boolean } = {},
+  options: { settings?: Settings; branch?: unknown[]; hasUI?: boolean; find?: boolean } = {},
 ) {
   const settings = memoryFile(options.settings ?? configured)
   const sources: AdaptiveSources = {
@@ -182,8 +182,8 @@ it("reports parked work for this and other sessions through the status snapshot"
     result: undefined,
   }))
   expect((await api.status()).waiting).toEqual([
-    { sessionID: "s", tier: "standard", resumeAt: 5_000 },
-    { sessionID: "other", tier: "quick", resumeAt: 6_000 },
+    { sessionID: "s", route: { kind: "tier", tier: "standard" }, resumeAt: 5_000 },
+    { sessionID: "other", route: { kind: "tier", tier: "quick" }, resumeAt: 6_000 },
   ])
 })
 

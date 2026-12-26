@@ -1,10 +1,10 @@
 import { expect, it } from "vitest"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { escalationTool, selectedVirtual, tierTool, type ToolContext } from "../src/host/tools.js"
 import type { BranchEntry } from "../src/task.js"
 
-const active: SettingsV1 = { ...defaultSettings(), mode: "active" }
+const active: Settings = { ...defaultSettings(), mode: "active" }
 const auto = { provider: "adaptive", id: "auto" }
 
 function context(model: ToolContext["model"], branch: readonly BranchEntry[] = []): ToolContext {

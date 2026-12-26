@@ -36,6 +36,41 @@ on their resource. Infrastructure failures recover within the required tier;
 only a failed unit plus structured capability evidence can justify escalation.
 Durable recovery continues from session/workspace state, never the original prompt.
 
+## Routing vocabulary
+
+A routing target is a discriminant `RouteRef`: `{kind:"tier", tier}` for the
+closed automatic ladder, or `{kind:"set", id}` for a user-defined manual model
+set. The ladder names stay fixed; sets are settings data, addressed by a stable
+slug id. Admission, route requests, parked work, receipts, status and RPC all
+carry the same union, so a destination cannot be half-a-tier and half-a-set.
+Tier-only agent declarations (`adaptive_tier`) remain tier-shaped: the ladder is
+the only capability model an agent may request.
+
+Precedence is unchanged: pin → sticky route request → one-shot agent tier →
+role hint → deterministic evidence → `standard`. A set route is never selected
+without an explicit request, never escalates, and never borrows across sets or
+tiers. A set deleted while work is parked stays referenced (status shows it as
+missing) and holds the work instead of silently falling back.
+
+## State and migration
+
+Settings v2 adds `sets` and migrates v1 to `sets: []`; a newer version reads as
+defaults. Parked work v2 and receipts v2 store `route`, with v1 bare-tier records
+migrating to a tier route on read. Route requests v2 store `route`, with v1
+tiers migrating in place. Storage keys are persisted identifiers and never
+change with a schema bump: `coool.adaptive/settings`, `coool.adaptive/parked`,
+`coool.adaptive/receipts`, and `coool.adaptive/tier-requests` (the route-request
+store kept its original key so existing requests are not orphaned). Every
+reader is total and repairs invalid entries; the write paths that replace a
+collection (settings patches) are strict and name the offending field.
+
+The status snapshot separates `waiting` (parked work the next sweep can wake)
+from `held` (parked work the wake cannot resume, such as a deleted set or spent
+attempts), so a nonzero `parked` count never hides behind an empty waiting list.
+A set named by waiting work, held work, or a live per-session route request but
+absent from settings is listed with `exists: false`, which is how the surfaces
+explain why a session keeps deferring after its set was deleted.
+
 ## State and concurrency
 
 Core defines bounded, versioned data and defensive readers. Plugins provide

@@ -1,7 +1,7 @@
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent"
 import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
 import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { ToolCapability } from "../capabilities.js"
 import { VIRTUAL_IDS } from "../router.js"
 import { statusChecks, type DoctorCheck } from "@coool/adaptive-core/flow/doctor"
@@ -16,7 +16,7 @@ export interface DoctorOptions {
     ModelRegistry,
     "getAll" | "find" | "hasConfiguredAuth" | "getRegisteredProviderConfig"
   >
-  readonly settings: () => Promise<SettingsV1>
+  readonly settings: () => Promise<Settings>
   readonly capabilities: () => Promise<readonly ToolCapability[]>
   readonly storage: () => Promise<void>
   readonly status: () => Promise<StatusSnapshot>

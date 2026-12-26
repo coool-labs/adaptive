@@ -15,6 +15,9 @@ Completed tool calls are never repeated.
 
 - **No classifier, no prompt sniffing.** Routing follows fixed rules over tier lists you
   own — not an extra LLM call that may misread the prompt.
+- **Pin a whole model set, not just one model.** Name an ordered list (for example
+  "Opus only") and give it to one session. It never auto-routes, never escalates, and
+  waits out quota on its own models; deleting it holds that work instead of rerouting it.
 - **Availability is not capability.** A 429 or a dead provider never silently moves work
   to a stronger or weaker tier. Moving up requires real evidence, and it is budgeted.
 - **Fail-open by design.** If Adaptive itself malfunctions, your agent keeps working as it

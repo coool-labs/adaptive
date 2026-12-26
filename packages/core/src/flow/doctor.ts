@@ -19,7 +19,7 @@ function plural(count: number, noun: string): string {
   return `${String(count)} ${noun}${count === 1 ? "" : "s"}`
 }
 
-/** Empty tiers, limited models and parked work, from one status snapshot. */
+/** Empty tiers/sets, deleted sets, limited models and parked work, from one status snapshot. */
 export function statusChecks(snapshot: StatusSnapshot): DoctorCheck[] {
   const empty: DoctorCheck[] = TIERS.filter((tier) => snapshot.tiers[tier].length === 0).map(
     (tier) => ({
@@ -28,6 +28,24 @@ export function statusChecks(snapshot: StatusSnapshot): DoctorCheck[] {
       action: "Add a model in /adaptive → Models.",
     }),
   )
+  // A set that lost its models is a valid editing state, but selecting it can
+  // only defer — say so before the user relies on it for a session.
+  const emptySets: DoctorCheck[] = snapshot.sets
+    .filter((set) => set.exists && set.resources.length === 0)
+    .map((set) => ({
+      state: "warning",
+      message: `set "${set.label}": no configured models`,
+      action: "Add a model in /adaptive → Models.",
+    }))
+  // A waiting record whose set was deleted is held, never rerouted. It stays
+  // parked until the set returns or the user cancels it.
+  const missingSets: DoctorCheck[] = snapshot.sets
+    .filter((set) => !set.exists)
+    .map((set) => ({
+      state: "error",
+      message: `set "${set.id}": deleted but still referenced by parked work or a session route`,
+      action: "Recreate the set, clear the session route, or cancel the parked work.",
+    }))
   // A model listed in two tiers is one resource with one health state.
   const limited = new Set(
     healthEntries(snapshot)
@@ -36,6 +54,8 @@ export function statusChecks(snapshot: StatusSnapshot): DoctorCheck[] {
   ).size
   return [
     ...empty,
+    ...emptySets,
+    ...missingSets,
     limited === 0
       ? { state: "ok", message: "Health: no models limited" }
       : {

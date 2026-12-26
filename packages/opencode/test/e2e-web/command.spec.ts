@@ -56,11 +56,10 @@ async function openComposer(page: Page): Promise<void> {
 }
 
 /** Type `/web-adaptive` into the composer and wait for the menu to offer it. */
+// The host 2.6 composer renders its editable field outside the `Prompt` form
+// (the form holds the controls), so the field is matched by role alone.
 const promptField = (page: Page) =>
-  page
-    .getByRole("form", { name: "Prompt" })
-    .getByRole("combobox", { name: "Prompt" })
-    .or(page.getByRole("form", { name: "Prompt" }).getByRole("textbox", { name: "Prompt" }))
+  page.getByRole("textbox", { name: "Prompt", exact: true }).first()
 
 async function typeSlash(page: Page): Promise<void> {
   await clickElement(promptField(page))
@@ -77,7 +76,10 @@ async function typeSlash(page: Page): Promise<void> {
 async function runCommand(page: Page, argument = ""): Promise<void> {
   await typeSlash(page)
   await page.keyboard.press("Enter")
-  await expect(promptField(page)).toHaveText(/^\/web-adaptive/)
+  // Selecting the menu entry fills the composer with the command. The 2.6
+  // composer field is a <textarea>, whose text content stays empty — the
+  // command lives in its value.
+  await expect(promptField(page)).toHaveValue(/^\/web-adaptive/)
   if (argument !== "") await page.keyboard.type(argument)
   await page.keyboard.press("Enter")
 }

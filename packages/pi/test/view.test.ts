@@ -52,6 +52,7 @@ function host(mode: string, inputs: string[][] = [], rows = 8) {
   const rendered: string[][] = []
   const answers: (string | undefined)[] = []
   const searches: (string | undefined)[] = []
+  const prompts: string[] = []
   let refreshes = 0
   const ctx: Parameters<typeof piView>[0] = {
     mode,
@@ -60,7 +61,10 @@ function host(mode: string, inputs: string[][] = [], rows = 8) {
         selections.push(options)
         return Promise.resolve(answers.shift())
       },
-      input: () => Promise.resolve(searches.shift()),
+      input: (_title, placeholder) => {
+        prompts.push(placeholder ?? "")
+        return Promise.resolve(searches.shift())
+      },
       confirm: () => Promise.resolve(true),
       notify: (message) => notices.push(message),
       custom: (factory) =>
@@ -86,7 +90,16 @@ function host(mode: string, inputs: string[][] = [], rows = 8) {
         }),
     },
   }
-  return { ctx, notices, selections, rendered, answers, searches, refreshes: () => refreshes }
+  return {
+    ctx,
+    notices,
+    selections,
+    rendered,
+    answers,
+    searches,
+    prompts,
+    refreshes: () => refreshes,
+  }
 }
 
 it("adapts all shared view operations to TUI components at actual terminal widths", async () => {
@@ -106,6 +119,11 @@ it("adapts all shared view operations to TUI components at actual terminal width
     }),
   ).toEqual({ picked: undefined, action: "next" })
   expect(await view.confirm({ title: "Confirm", message: "yes?" })).toBe(true)
+  expect(await view.input({ title: "New model set", placeholder: "Set name" })).toBeUndefined()
+  expect(
+    await view.input({ title: "Rename set", placeholder: "Set name", value: "Opus only" }),
+  ).toBeUndefined()
+  expect(fake.prompts).toEqual(["Set name", "Opus only"])
   await view.alert({ title: "Detail", message: "界".repeat(100) })
   await view.table({
     title: "Table",

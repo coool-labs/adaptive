@@ -35,7 +35,7 @@ interface ShownOption {
   value: unknown
 }
 
-type Kind = "select" | "confirm" | "alert" | "custom"
+type Kind = "select" | "confirm" | "alert" | "custom" | "input"
 
 /** A dialog the flow put on screen, with the ways a user can answer it. */
 export interface Shown {
@@ -61,6 +61,10 @@ export interface Shown {
   escape(): void
   /** Type into the flow's search field (model picker) and refresh its options. */
   search(text: string): void
+  /** Type into the flow's text field (model-set names) without submitting it. */
+  fill(text: string): void
+  /** Submit an input screen with its primary Save button. */
+  submit(): void
 }
 
 interface CatalogModel {
@@ -72,7 +76,7 @@ interface CatalogModel {
 
 interface FlowNodeState {
   readonly nodes: readonly UiNodeRecord[]
-  readonly kind: "select" | "confirm" | "alert" | "table"
+  readonly kind: "select" | "confirm" | "alert" | "table" | "input"
   readonly title: string
   readonly description: string | undefined
   readonly placeholder: string | undefined
@@ -514,8 +518,11 @@ export class StandIn {
         value: node.props["key"],
       }
     })
-    let kind: "select" | "confirm" | "alert" | "table" = "confirm"
-    if (field !== undefined || nodes.some((node) => node.kind === "listbox")) {
+    let kind: "select" | "confirm" | "alert" | "table" | "input" = "confirm"
+    if (field?.props["key"] === "adaptive-flow-input") {
+      // A single-line text prompt: no options, no listbox.
+      kind = "input"
+    } else if (field !== undefined || nodes.some((node) => node.kind === "listbox")) {
       kind = "select"
     } else if (nodes.some((node) => node.props["key"] === "adaptive-flow-table-scroll")) {
       kind = "table"
@@ -615,6 +622,12 @@ export class StandIn {
       search: (text) => {
         this.searchEditor?.SetText(text)
       },
+      fill: (text) => {
+        this.searchEditor?.SetText(text)
+      },
+      submit: () => {
+        pressButton("Save")
+      },
     }
   }
 
@@ -698,6 +711,8 @@ export class StandIn {
             this.closeOpenDialog()
           },
           search: () => undefined,
+          fill: () => undefined,
+          submit: () => undefined,
         })
       },
       Close: () => {
@@ -721,7 +736,7 @@ export class StandIn {
       OnEvent: (prefix) => {
         const eventSignal = signal<[unknown]>()
         const rpc = this.client.rpc(adaptiveRpc)
-        const names = ["settings-changed", "session-mode-changed", "tier-request-changed"] as const
+        const names = ["settings-changed", "session-mode-changed", "route-request-changed"] as const
         for (const name of names) {
           if (`rpc.coool.adaptive.${name}`.startsWith(prefix)) {
             const off = rpc.events.on(name, () => {

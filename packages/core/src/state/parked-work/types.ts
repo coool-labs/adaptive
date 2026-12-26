@@ -1,15 +1,18 @@
 /**
- * Durable parked work (ADP-024): admission-time records for work with no
- * compatible healthy resource, persisted so they survive restart. A parked
- * record carries only identity and routing context — resumption (T-13) is a
- * clean continuation that re-runs routing fresh; it is never the resurrection
- * of a failed network call.
+ * Durable parked work (ADP-024, ADP-068): admission-time records for work
+ * with no compatible healthy resource, persisted so they survive restart. A
+ * parked record carries only identity and routing context — resumption (T-13)
+ * is a clean continuation that re-runs routing fresh; it is never the
+ * resurrection of a failed network call.
+ *
+ * v2 replaced the bare tier with a route so a manually selected model set
+ * parks, wakes and resumes through the same machinery (ADP-066).
  */
 import type { ParkReason } from "../../routing/scheduler/types.js"
-import type { TierName } from "../../routing/tier-policy/types.js"
+import type { RouteRef } from "../../routing/tier-policy/types.js"
 
 export const PARKED_KEY = "coool.adaptive/parked"
-export const PARKED_VERSION = 1
+export const PARKED_VERSION = 2
 /** Product bound — not a user knob. Eviction drops the oldest parkedAt. */
 export const MAX_PARKED = 64
 /** Free-text detail is bounded like every other persisted string. */
@@ -19,8 +22,8 @@ export interface ParkedRecord {
   /** Unit id (`${sessionID}#${episode}`) — one parked record per unit. */
   readonly id: string
   readonly sessionID: string
-  /** Required tier at park time; resumption re-runs routing fresh. */
-  readonly tier: TierName
+  /** Required route at park time; resumption re-runs routing fresh. */
+  readonly route: RouteRef
   readonly reason: ParkReason
   readonly detail?: string | undefined
   /** Park timestamp (adapter clock, ms epoch). */

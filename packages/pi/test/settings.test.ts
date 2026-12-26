@@ -33,7 +33,7 @@ it("rejects corrupt, unknown-version and malformed settings without rewriting", 
     null,
     [],
     1,
-    { version: 2 },
+    { version: 3 },
     { extra: true },
     { mode: "bad" },
     { inviteDismissed: "true" },
@@ -116,10 +116,44 @@ it("keeps Pi-only preferences separate and patches without lost updates", async 
   for (const raw of [
     null,
     [],
-    { version: 2 },
+    { version: 3 },
     { verbosity: 1 },
     { escalateFromPinned: "yes" },
     { version: 1, extra: true },
   ])
     expect(() => parsePreferences(raw)).toThrow("Adaptive preferences")
+})
+
+it("reads v2 model sets, refuses to write them from Pi, and rejects malformed entries", async () => {
+  const ref = { providerID: "p", id: "m" }
+  const set = { id: "opus-only", label: "Opus only", resources: [ref] }
+  expect(parseSettings({ version: 2, sets: [set] })).toMatchObject({
+    version: 2,
+    sets: [{ id: "opus-only", label: "Opus only", resources: [ref] }],
+  })
+  expect(await updateSettings(memoryFile(), { sets: [set] })).toEqual({
+    ok: false,
+    errors: ["model sets are not supported in Pi yet"],
+  })
+  for (const raw of [
+    null,
+    { id: "a", label: "A", resources: [], extra: true },
+    { id: "Not A Slug", label: "A", resources: [] },
+    { id: "standard", label: "A", resources: [] },
+    { id: "auto", label: "A", resources: [] },
+    { id: "a", label: "", resources: [] },
+    { id: "a", label: "x".repeat(49), resources: [] },
+    { id: "a", label: "A", resources: null },
+    { id: "a", label: "A", resources: [{ providerID: "p", id: "m", secret: true }] },
+    { id: "a", label: "A", resources: [ref, ref] },
+    { id: "a", label: "A", resources: Array.from({ length: 33 }, () => ref) },
+  ])
+    expect(() => parseSettings({ sets: [raw] })).toThrow("sets")
+  expect(() => parseSettings({ sets: null })).toThrow("sets")
+  expect(() =>
+    parseSettings({
+      sets: Array.from({ length: 17 }, (_, index) => ({ ...set, id: `s${String(index)}` })),
+    }),
+  ).toThrow("sets")
+  expect(() => parseSettings({ sets: [set, set] })).toThrow("sets")
 })

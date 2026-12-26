@@ -1,4 +1,4 @@
-// covers: ["ADP-030", "ADP-036"]
+// covers: ["ADP-030", "ADP-036", "ADP-066", "ADP-068"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 import { buildStatus } from "../src/status.js"
@@ -6,9 +6,10 @@ import type { ResourceRecord } from "../src/health/resource-health/types.js"
 import { resourceKeyID } from "../src/health/resource-health/index.js"
 import type { CapacityReading } from "../src/health/capacity/types.js"
 import { schedulerHealthKey } from "../src/routing/scheduler/index.js"
-import type { SettingsV1 } from "../src/state/settings/index.js"
+import type { Settings } from "../src/state/settings/index.js"
 import { defaultSettings } from "../src/state/settings/index.js"
 import type { ModelRef } from "../src/routing/work-unit/types.js"
+import type { RouteRef } from "../src/routing/tier-policy/types.js"
 
 function ref(providerID: string, id: string, variant?: string): ModelRef {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
@@ -31,9 +32,12 @@ function reading(overrides: Partial<CapacityReading> = {}): CapacityReading {
   return { confidence: "high", observedAt: 5, ...overrides }
 }
 
+const TIER: RouteRef = { kind: "tier", tier: "standard" }
+const SET: RouteRef = { kind: "set", id: "coding" }
+
 describe("buildStatus", () => {
   it("defaults missing records to healthy/closed/unwindowed", () => {
-    const settings: SettingsV1 = {
+    const settings: Settings = {
       ...defaultSettings(),
       tiers: { ...defaultSettings().tiers, standard: [ref("prov", "a")] },
     }
@@ -43,6 +47,8 @@ describe("buildStatus", () => {
       capacity: {},
       parked: 0,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 0,
     })
     expect(snapshot.mode).toBe("observe")
@@ -60,10 +66,11 @@ describe("buildStatus", () => {
     ])
     expect(snapshot.tiers.quick).toEqual([])
     expect(snapshot.tiers.advanced).toEqual([])
+    expect(snapshot.sets).toEqual([])
   })
 
   it("maps health, breaker, and window state by scheduler key", () => {
-    const settings: SettingsV1 = {
+    const settings: Settings = {
       ...defaultSettings(),
       tiers: { ...defaultSettings().tiers, standard: [ref("prov", "a"), ref("prov", "b", "high")] },
     }
@@ -83,6 +90,8 @@ describe("buildStatus", () => {
       capacity: {},
       parked: 2,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 7,
     })
     const [a, b] = snapshot.tiers.standard
@@ -110,7 +119,7 @@ describe("buildStatus", () => {
   })
 
   it("keys records with the same canonical key the scheduler uses", () => {
-    const settings: SettingsV1 = {
+    const settings: Settings = {
       ...defaultSettings(),
       tiers: { ...defaultSettings().tiers, quick: [ref("p", "m", "v")] },
     }
@@ -121,13 +130,15 @@ describe("buildStatus", () => {
       capacity: {},
       parked: 0,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 0,
     })
     expect(snapshot.tiers.quick[0]?.health).toBe("degraded")
   })
 
   it("prefers the last record for a duplicated key (snapshot has unique keys)", () => {
-    const settings: SettingsV1 = {
+    const settings: Settings = {
       ...defaultSettings(),
       tiers: { ...defaultSettings().tiers, standard: [ref("p", "m")] },
     }
@@ -141,9 +152,148 @@ describe("buildStatus", () => {
       capacity: {},
       parked: 0,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 0,
     })
     expect(snapshot.tiers.standard[0]?.health).toBe("unavailable")
+  })
+
+  it("lists manual sets with the health of their resources", () => {
+    const settings: Settings = {
+      ...defaultSettings(),
+      sets: [
+        { id: "coding", label: "Coding", resources: [ref("prov", "a")] },
+        { id: "empty", label: "Empty", resources: [] },
+      ],
+    }
+    const health = [record({ providerID: "prov", modelID: "a" }, { health: "rate_limited" })]
+    const snapshot = buildStatus({
+      settings,
+      health,
+      capacity: {},
+      parked: 0,
+      waiting: [],
+      held: [],
+      requestedRoutes: [],
+      receipts: 0,
+    })
+    expect(snapshot.sets).toEqual([
+      {
+        id: "coding",
+        label: "Coding",
+        resources: [
+          {
+            ref: ref("prov", "a"),
+            health: "rate_limited",
+            breaker: "closed",
+            windowed: false,
+            windowUntil: null,
+            usedPercent: null,
+            resetAt: null,
+          },
+        ],
+        exists: true,
+      },
+      {
+        id: "empty",
+        label: "Empty",
+        resources: [],
+        exists: true,
+      },
+    ])
+  })
+
+  it("injects a set still referenced by parked work with exists:false", () => {
+    const settings: Settings = defaultSettings()
+    const route = { kind: "set" as const, id: "deleted" }
+    const waiting = [{ sessionID: "ses_1", route, resumeAt: 50 }]
+    const snapshot = buildStatus({
+      settings,
+      health: [],
+      capacity: {},
+      parked: 1,
+      waiting,
+      // Held work the wake cannot resume: the set was deleted under it.
+      held: [],
+      requestedRoutes: [route],
+      receipts: 0,
+    })
+    expect(snapshot.sets).toEqual([
+      {
+        id: "deleted",
+        label: "deleted",
+        resources: [],
+        exists: false,
+      },
+    ])
+    expect(snapshot.waiting).toEqual(waiting)
+  })
+
+  it("does not duplicate a parked set that is still configured", () => {
+    const settings: Settings = {
+      ...defaultSettings(),
+      sets: [{ id: "coding", label: "Coding", resources: [ref("prov", "a")] }],
+    }
+    const waiting = [{ sessionID: "ses_1", route: SET, resumeAt: 50 }]
+    const snapshot = buildStatus({
+      settings,
+      health: [],
+      capacity: {},
+      parked: 1,
+      waiting,
+      held: [],
+      requestedRoutes: [SET],
+      receipts: 0,
+    })
+    expect(snapshot.sets.map((set) => set.id)).toEqual(["coding"])
+    expect(snapshot.waiting).toEqual(waiting)
+  })
+
+  it("surfaces a deleted set named only by a live route request", () => {
+    const snapshot = buildStatus({
+      settings: defaultSettings(),
+      health: [],
+      capacity: {},
+      parked: 0,
+      waiting: [],
+      held: [],
+      requestedRoutes: [SET],
+      receipts: 0,
+    })
+    expect(snapshot.sets).toEqual([{ id: "coding", label: "coding", resources: [], exists: false }])
+  })
+
+  it("surfaces a deleted set named by held work and reports the held route", () => {
+    const held = [{ sessionID: "ses_1", route: SET }]
+    const snapshot = buildStatus({
+      settings: defaultSettings(),
+      health: [],
+      capacity: {},
+      parked: 1,
+      waiting: [],
+      held,
+      requestedRoutes: [],
+      receipts: 0,
+    })
+    expect(snapshot.sets.map((set) => set.exists)).toEqual([false])
+    expect(snapshot.held).toEqual(held)
+  })
+
+  it("preserves parked tier routes without injecting a set", () => {
+    const waiting = [{ sessionID: "ses_1", route: TIER, resumeAt: null }]
+    const snapshot = buildStatus({
+      settings: defaultSettings(),
+      health: [],
+      capacity: {},
+      parked: 1,
+      waiting,
+      held: [],
+      requestedRoutes: [TIER],
+      receipts: 0,
+    })
+    expect(snapshot.sets).toEqual([])
+    expect(snapshot.waiting).toEqual(waiting)
   })
 
   it("is total over arbitrary record lists", () => {
@@ -177,7 +327,7 @@ describe("buildStatus", () => {
     }) as fc.Arbitrary<ModelRef>
     fc.assert(
       fc.property(fc.array(refArb, { maxLength: 5 }), healthArb, (refs, records) => {
-        const settings: SettingsV1 = {
+        const settings: Settings = {
           ...defaultSettings(),
           tiers: { ...defaultSettings().tiers, standard: refs },
         }
@@ -200,6 +350,8 @@ describe("buildStatus", () => {
           capacity: {},
           parked: 1,
           waiting: [],
+          held: [],
+          requestedRoutes: [],
           receipts: 2,
         })
         expect(snapshot.tiers.standard).toHaveLength(refs.length)
@@ -220,7 +372,7 @@ describe("buildStatus", () => {
   })
 
   it("maps capacity readings into usedPercent and resetAt", () => {
-    const settings: SettingsV1 = {
+    const settings: Settings = {
       ...defaultSettings(),
       tiers: {
         ...defaultSettings().tiers,
@@ -238,6 +390,8 @@ describe("buildStatus", () => {
       },
       parked: 0,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 0,
     })
     const [a, b, c, d] = snapshot.tiers.standard

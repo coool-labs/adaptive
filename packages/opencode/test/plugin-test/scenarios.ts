@@ -8,7 +8,7 @@
  * The file is loaded by the plugin-test runner via Node type stripping, so it
  * must stick to erasable TypeScript syntax (no enums, no namespaces).
  */
-// covers: ["ADP-029", "ADP-030", "ADP-036", "ADP-040"]
+// covers: ["ADP-029", "ADP-030", "ADP-036", "ADP-040", "ADP-066", "ADP-067"]
 import { definePluginTestSuite } from "@coool/opencode-plugin-test"
 
 const PLUGIN_ID = "coool.adaptive"
@@ -84,7 +84,7 @@ export default definePluginTestSuite({
         await callRpc(ctx, "settings.get", undefined),
         "settings.get returned a non-object output",
       )
-      assert(body["version"] === 1, "settings version is not 1")
+      assert(body["version"] === 2, "settings version is not 2")
       assert(body["mode"] === "observe", "fresh install must default to observe mode")
       assert(body["pin"] === null, "fresh install must have no pin")
       assert(body["inviteDismissed"] === false, "fresh install must show the invite")
@@ -95,6 +95,8 @@ export default definePluginTestSuite({
           `tier ${tier} must be an array`,
         )
       }
+      assert(Array.isArray(body["sets"]), "fresh install must have an empty sets array")
+      assert((body["sets"] as unknown[]).length === 0, "fresh install must have no model sets")
     },
     "typed rpc applies a settings patch": async (ctx) => {
       const set = assertRecord(
@@ -128,10 +130,61 @@ export default definePluginTestSuite({
           `status tier ${tier} must be an array`,
         )
       }
+      assert(Array.isArray(body["sets"]), "status sets must be an array")
       assert(
         typeof body["parked"] === "number" && typeof body["receipts"] === "number",
         "parked/receipts counts must be numbers",
       )
+    },
+    "typed rpc stores a manual model set and routes a session onto it": async (ctx) => {
+      // A set is a named ordered resource list the user selects explicitly
+      // (ADP-066/067). The packed artifact must persist it and route a session
+      // onto it by id, then clear the request.
+      const set = {
+        id: "opus-only",
+        label: "Opus only",
+        resources: [{ providerID: "fake", id: "fake-model" }],
+      }
+      const applied = assertRecord(
+        await callRpc(ctx, "settings.set", { sets: [set] }),
+        "settings.set returned a non-object output",
+      )
+      assert(applied["ok"] === true, "a valid model set must apply")
+      const settings = assertRecord(applied["settings"], "applied settings must be a record")
+      const sets = settings["sets"]
+      if (!Array.isArray(sets) || sets.length !== 1)
+        throw new Error("the model set must round-trip")
+      const storedSet = assertRecord(sets[0], "the stored set must be a record")
+      assert(storedSet["label"] === "Opus only", "the stored set must keep its label")
+
+      const routeSet = assertRecord(
+        await callRpc(ctx, "route-request.set", {
+          sessionID: "ses_1",
+          route: { kind: "set", id: "opus-only" },
+        }),
+        "route-request.set returned a non-object output",
+      )
+      assert(routeSet["ok"] === true, "a configured set route must be accepted")
+      const routed = assertRecord(
+        await callRpc(ctx, "route-request.get", { sessionID: "ses_1" }),
+        "route-request.get returned a non-object output",
+      )
+      const route = assertRecord(routed["route"], "route-request.get must return the route")
+      assert(
+        route["kind"] === "set" && route["id"] === "opus-only",
+        "the set route must round-trip",
+      )
+
+      const cleared = assertRecord(
+        await callRpc(ctx, "route-request.set", { sessionID: "ses_1", route: null }),
+        "route-request.set returned a non-object output",
+      )
+      assert(cleared["ok"] === true, "clearing the route must succeed")
+      const after = assertRecord(
+        await callRpc(ctx, "route-request.get", { sessionID: "ses_1" }),
+        "route-request.get returned a non-object output",
+      )
+      assert(after["route"] === null, "the cleared route must read back as null")
     },
     "typed rpc receipts.list starts empty": async (ctx) => {
       const output = await callRpc(ctx, "receipts.list", undefined)

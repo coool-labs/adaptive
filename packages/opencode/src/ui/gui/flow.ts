@@ -101,6 +101,7 @@ export function guiView(host: HostServices, flow: FlowDialog): AdaptiveView {
     select: (spec) => flow.select(spec),
     selectPaged: (spec) => flow.selectPaged(spec),
     confirm: (spec) => flow.confirm(spec),
+    input: (spec) => flow.input(spec),
     alert: (spec) => flow.alert(spec),
     table: (spec) => flow.table({ title: spec.title, lines: spec.lines }),
     toast: (message, variant) => {
@@ -122,6 +123,7 @@ export async function openAdaptive(host: HostServices, flow: FlowDialog): Promis
       copy: OPENCODE_COPY,
       api: createAdaptiveApi(rpc, directory),
       view,
+      modelSets: true,
       clock: () => host.system.Now(),
       actions: createAdaptiveActions(rpc, directory),
       models: () => models,

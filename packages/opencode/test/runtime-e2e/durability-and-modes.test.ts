@@ -2,7 +2,7 @@
  * Runtime E2E: durable state and operating modes on a real OpenCode host.
  * Covers: settings persistence across restart, per-session overrides and
  * receipts surviving restart, OFF-mode inertness, pin precedence over the
- * tier request and agent hint, and a runtime active→observe mode switch
+ * route request and agent hint, and a runtime active→observe mode switch
  * applied at the next admission without a restart.
  */
 // covers: ["ADP-024","ADP-028","ADP-029","ADP-030","ADP-031","ADP-036","ADP-054","ADP-055"]
@@ -10,12 +10,36 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { rpc, scenarioScript, startHost, type StartedHost } from "./helpers.js"
+import { rpc, rpcRaw, scenarioScript, startHost, type StartedHost } from "./helpers.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
 const hosts: StartedHost[] = []
+
+/** Route-request RPC over the raw transport; writes a sticky per-session route. */
+const routeRequest = (host: StartedHost) => ({
+  get: async (sessionID: string): Promise<RouteRef | null> => {
+    const response = await rpcRaw(host, "route-request.get", { input: { sessionID } })
+    if (!response.ok)
+      throw new Error(
+        `route-request.get failed: ${String(response.status)} ${await response.text()}`,
+      )
+    const payload = (await response.json()) as { output: { route: RouteRef | null } }
+    return payload.output.route
+  },
+  set: async (sessionID: string, route: RouteRef | null): Promise<RouteRequestSetResult> => {
+    const response = await rpcRaw(host, "route-request.set", { input: { sessionID, route } })
+    if (!response.ok)
+      throw new Error(
+        `route-request.set failed: ${String(response.status)} ${await response.text()}`,
+      )
+    const payload = (await response.json()) as { output: RouteRequestSetResult }
+    return payload.output
+  },
+})
 
 afterAll(async () => {
   for (const host of [...hosts].reverse()) await host.close()
@@ -112,13 +136,13 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
           pin: null,
         })) as { ok: boolean }
         expect(patch.ok).toBe(true)
-        const before = (await rpc(first).settings.get()) as SettingsV1
+        const before = (await rpc(first).settings.get()) as Settings
         expect(before.mode).toBe("active")
         await first.close()
 
         const second = await startHost({ paths: { home: paths.home, project: paths.project } })
         hosts.push(second)
-        const after = (await rpc(second).settings.get()) as SettingsV1
+        const after = (await rpc(second).settings.get()) as Settings
         expect(after).toEqual(before)
         // The restarted host serves with the restored mode, not the safe default.
         expect((await status(second)).mode).toBe("active")
@@ -129,7 +153,7 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
   )
 
   it(
-    "persists a per-session mode override and tier request across a host restart",
+    "persists a per-session mode override and route request across a host restart",
     { timeout: 180_000 },
     async () => {
       const paths = makePaths()
@@ -141,8 +165,29 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
           ok: boolean
         }
         expect(override.ok).toBe(true)
-        const tier = (await rpc(first).tierRequest.set(warm.sessionID, "quick")) as { ok: boolean }
-        expect(tier.ok).toBe(true)
+        const route = await routeRequest(first).set(warm.sessionID, {
+          kind: "tier",
+          tier: "quick",
+        })
+        expect(route.ok).toBe(true)
+        // A manual-set request is the other persisted shape: it must survive the
+        // restart with the set itself still present.
+        const other = await first.run({ text: "second session", script: successScript })
+        const setsPatch = (await rpc(first).settings.set({
+          sets: [
+            {
+              id: "durable",
+              label: "Durable",
+              resources: [{ providerID: "fake", id: "fake-model" }],
+            },
+          ],
+        })) as { ok: boolean }
+        expect(setsPatch.ok).toBe(true)
+        const setRoute = await routeRequest(first).set(other.sessionID, {
+          kind: "set",
+          id: "durable",
+        })
+        expect(setRoute.ok).toBe(true)
         await first.close()
 
         const second = await startHost({ paths: { home: paths.home, project: paths.project } })
@@ -151,10 +196,12 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
           mode: string | null
         }
         expect(modeAfter.mode).toBe("active")
-        const tierAfter = (await rpc(second).tierRequest.get(warm.sessionID)) as {
-          tier: string | null
-        }
-        expect(tierAfter.tier).toBe("quick")
+        const routeAfter = await routeRequest(second).get(warm.sessionID)
+        expect(routeAfter).toEqual({ kind: "tier", tier: "quick" })
+        expect(await routeRequest(second).get(other.sessionID)).toEqual({
+          kind: "set",
+          id: "durable",
+        })
       } finally {
         paths.cleanup()
       }
@@ -239,7 +286,7 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
   )
 
   it(
-    "applies the pin ahead of the tier request and the agent tier hint",
+    "applies the pin ahead of the route request and the agent tier hint",
     { timeout: 120_000 },
     async () => {
       const host = await startHost({
@@ -257,8 +304,8 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
 
       // Both weaker signals point at the quick tier; the pin must win anyway.
       const session = await host.client.session.create()
-      const tier = (await rpc(host).tierRequest.set(session.id, "quick")) as { ok: boolean }
-      expect(tier.ok).toBe(true)
+      const route = await routeRequest(host).set(session.id, { kind: "tier", tier: "quick" })
+      expect(route.ok).toBe(true)
       await host.client.session.prompt({ sessionID: session.id, text: "pinned work" })
       await host.client.session.wait({ sessionID: session.id })
 
@@ -272,9 +319,9 @@ describe("runtime e2e: durability across restarts and operating modes", () => {
       if (applied?.decision.kind !== "apply") return
       expect(applied.decision.reason).toBe("pin")
       expect(applied.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
-      // A pin is not a tier: the receipt carries no tier even though a tier
+      // A pin is not a route: the receipt carries no route even though a route
       // request was active.
-      expect(applied.decision.tier).toBeUndefined()
+      expect(applied.decision.route).toBeUndefined()
     },
   )
 

@@ -178,7 +178,7 @@ describe("runtime e2e: manual selection, breaker counting, escalation budget", (
 
       // A tier request is the user/agent steering Adaptive back (ADP-028):
       // suppression lifts and the next admission routes the standard tier.
-      await rpc(host).tierRequest.set(session.id, "standard")
+      await rpc(host).routeRequest.set(session.id, { kind: "tier", tier: "standard" })
       const steered = await host.run({ text: "route again", sessionID: session.id })
       const steeredList = await pollReceipts(
         host,
@@ -385,7 +385,7 @@ describe("runtime e2e: manual selection, breaker counting, escalation budget", (
       // Pin the task to the quick tier through the control surface: the
       // sticky request routes this prompt's admission into the quick tier,
       // whose failure starts the escalation ladder.
-      await rpc(host).tierRequest.set(session.id, "quick")
+      await rpc(host).routeRequest.set(session.id, { kind: "tier", tier: "quick" })
 
       await host.run({ text: "escalate the corpus", sessionID: session.id })
 
@@ -499,7 +499,7 @@ describe("runtime e2e: manual selection, breaker counting, escalation budget", (
       while (host.provider.requestCount() === before && Date.now() < deadline) await settle(50)
       expect(host.provider.requestCount()).toBeGreaterThan(before)
       const prior = (await receipts(host)).filter((r) => r.sessionID === session.sessionID).length
-      await rpc(host).tierRequest.set(session.sessionID, "advanced")
+      await rpc(host).routeRequest.set(session.sessionID, { kind: "tier", tier: "advanced" })
       await host.client.session.prompt({
         sessionID: session.sessionID,
         text: "steering-marker: finish this too",

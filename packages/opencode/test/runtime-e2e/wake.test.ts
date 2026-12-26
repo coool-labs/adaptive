@@ -135,7 +135,9 @@ describe("runtime e2e: parked work wakes when quota returns", () => {
       hosts.push(host)
       const { sessionID, snap: waiting } = await parkSession(host)
       const entry = waiting.waiting.find((item) => item.sessionID === sessionID)
-      expect(entry, JSON.stringify(waiting)).toMatchObject({ tier: "standard" })
+      expect(entry, JSON.stringify(waiting)).toMatchObject({
+        route: { kind: "tier", tier: "standard" },
+      })
       expect(entry?.resumeAt).toEqual(expect.any(Number))
       expect(entry?.resumeAt ?? 0).toBeLessThan(Date.now() + 60_000)
       expect(

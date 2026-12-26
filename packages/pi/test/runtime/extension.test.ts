@@ -17,7 +17,7 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
 import { registerAdaptive } from "../../src/host/extension.js"
 import { jsonFile, type JsonFile } from "../../src/store.js"
@@ -58,7 +58,7 @@ interface Dialogs {
 }
 
 interface SessionOptions {
-  readonly settings?: SettingsV1
+  readonly settings?: Settings
   readonly dialogs?: Dialogs
   /** Pi's native retry; off unless a scenario exercises it. */
   readonly retry?: boolean
@@ -854,7 +854,7 @@ it("saves nothing but the dismissal when the user declines the first-run proposa
   )
 })
 
-const dismissed = (patch: Partial<SettingsV1>): SettingsV1 => ({ ...settings, ...patch })
+const dismissed = (patch: Partial<Settings>): Settings => ({ ...settings, ...patch })
 const preferB = {
   ...settings.tiers,
   standard: [
@@ -875,7 +875,7 @@ it("observes a manual model with a receipt and an 'Observing · would' note, the
       expect(await receipts(harness)).toMatchObject({
         receipts: [
           {
-            tier: "standard",
+            route: { kind: "tier", tier: "standard" },
             decision: {
               kind: "observe-only",
               would: { kind: "apply", model: { id: "standard-b" } },

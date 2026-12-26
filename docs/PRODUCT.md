@@ -24,22 +24,24 @@ private scheduling, health, state and recovery library, bundled into each plugin
 ## v1 scope
 
 - Three capability tiers (`quick`, `standard`, `advanced`) as ordered user-configured resource lists (provider / account / model / variant).
+- Manual model sets: user-named, ordered resource lists that a session selects explicitly. A set never auto-routes, never escalates, never borrows, and parks/wakes/resumes on quota like a tier.
 - Event-driven work-unit tracking, deterministic routing with priority ladder and `defer`, compatibility gate, hierarchical resource health, error classification, circuit breaker with single half-open probe, draining, durable park/resume, native-retry-aware horizontal recovery, evidence-driven escalation with finite budgets, decision receipts, modes off/observe/active (observe default), typed RPC, `/adaptive` TUI command, GUI SettingsPage.
 
 ## Non-goals (v1)
 
 - No agent framework, planner, task manager, memory, goal engine, coding methodology, prompt framework, or provider marketplace.
 - No LLM-based routing classifier; no keyword-soup classifiers; no cost-optimizing reordering of user lists.
-- No cross-tier borrowing, no failback mode, no de-escalation engine, no threshold sliders.
+- No cross-tier or cross-set borrowing, no failback mode, no de-escalation engine, no threshold sliders.
+- No set ranking, no automatic selection of a set, no profiles or per-project set switching.
 - No self-learning routing (receipts and scheduler interfaces are shaped so it can be added later without a core rewrite).
 - No telemetry, ever.
 
 ## User experience
 
 - **First install:** observe mode, one dismissible invitation to configure.
-- **TUI:** `/adaptive` — mode switch, tiered model editor (search real models, variants, reorder, remove, validation), status and decision inspection.
+- **TUI:** `/adaptive` — mode switch, automatic-tier and manual-set model editors (search real models, variants, reorder, remove, validation), per-session Models entry (Automatic or a named set), status and decision inspection.
 - **GUI:** native SettingsPage on OpenCode's experimental GUI surface — the same settings, same server truth. Works on desktop and narrow widths.
-- **Copy** is short and human ("Unavailable until 18:42", "Using GLM while Codex is unavailable").
+- **Copy** is short and human ("Unavailable until 18:42", "Using GLM while Codex is unavailable", "Waiting for Opus only until 18:42").
 
 ### Pi integration target
 

@@ -4,8 +4,9 @@
  * they fetch snapshots, patch settings, and re-fetch on the `settings-changed`
  * event (the server is the single source of truth). Session-mode overrides
  * follow the same contract via `session-mode.get/set` and the
- * `session-mode-changed` event (ADP-054); sticky per-session tier requests
- * follow it via `tier-request.get/set` and `tier-request-changed` (ADP-055).
+ * `session-mode-changed` event (ADP-054); sticky per-session route requests
+ * follow it via `route-request.get/set` and `route-request-changed`
+ * (ADP-055/067).
  *
  * Schema note: input schemas gate the wire shape (non-object patches are
  * rejected as rpc.invalid_input); deeper validation happens in the handlers
@@ -20,11 +21,12 @@
 import { Rpc } from "@opencode/schema/rpc"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { SettingsPatch, SettingsV1 } from "@coool/adaptive-core/state/settings/index"
+import type { SettingsPatch, Settings } from "@coool/adaptive-core/state/settings/index"
 import type { PatchResult } from "@coool/adaptive-core/state/settings/types"
 import type { SessionModeSetResult } from "@coool/adaptive-core/state/session-modes/index"
-import type { TierRequestSetResult } from "./handlers.js"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRequestSetResult } from "./handlers.js"
+import { TIERS, isModelSetId } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import { MAX_SESSION_ID_LENGTH } from "@coool/adaptive-core/state/session-modes/types"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
@@ -99,11 +101,22 @@ const isSessionModeSet = (value: unknown): boolean =>
   isString(value["sessionID"]) &&
   (value["mode"] === null || isString(value["mode"]))
 
-/** `{ sessionID: string, tier: string | null }` wire shape. */
-const isTierRequestSet = (value: unknown): boolean =>
-  isRecord(value) &&
-  isString(value["sessionID"]) &&
-  (value["tier"] === null || isString(value["tier"]))
+/**
+ * `{ sessionID: string, route: RouteRef | null }` wire shape. A route names a
+ * capability tier or a manual model set (ADP-067); a set id is checked by shape
+ * here, and the handler additionally requires a live set so a typo or deleted
+ * set is a per-field error on write. Persisted requests stay shape-only so a
+ * request naming a set deleted later still parses and defers.
+ */
+const isRouteRequestSet = (value: unknown): boolean => {
+  if (!(isRecord(value) && isString(value["sessionID"]))) return false
+  const route = value["route"]
+  if (route === null) return true
+  if (!isRecord(route)) return false
+  return route["kind"] === "tier"
+    ? TIERS.some((tier) => tier === route["tier"])
+    : route["kind"] === "set" && isString(route["id"]) && isModelSetId(route["id"])
+}
 
 export const adaptiveRpc = Rpc.define({
   id: ADAPTIVE_RPC_ID,
@@ -140,7 +153,7 @@ export const adaptiveRpc = Rpc.define({
     "settings.get": {
       errors: INTERNAL_ERROR,
       input: voidSchema(),
-      output: schema<SettingsV1>(isRecord, "output must be an object"),
+      output: schema<Settings>(isRecord, "output must be an object"),
     },
     "settings.set": {
       errors: INTERNAL_ERROR,
@@ -173,21 +186,21 @@ export const adaptiveRpc = Rpc.define({
       ),
       output: schema<SessionModeSetResult>(isRecord, "output must be an object"),
     },
-    "tier-request.get": {
+    "route-request.get": {
       errors: INTERNAL_ERROR,
       input: schema<{ sessionID: string }>(
         hasSessionID,
         "input must be an object with a sessionID string",
       ),
-      output: schema<{ tier: TierName | null }>(isRecord, "output must be an object"),
+      output: schema<{ route: RouteRef | null }>(isRecord, "output must be an object"),
     },
-    "tier-request.set": {
+    "route-request.set": {
       errors: INTERNAL_ERROR,
-      input: schema<{ sessionID: string; tier: string | null }>(
-        isTierRequestSet,
-        "input must be an object with a sessionID string and a tier string or null",
+      input: schema<{ sessionID: string; route: RouteRef | null }>(
+        isRouteRequestSet,
+        'input must be an object with a sessionID string and a route {kind:"tier",tier} | {kind:"set",id} | null',
       ),
-      output: schema<TierRequestSetResult>(isRecord, "output must be an object"),
+      output: schema<RouteRequestSetResult>(isRecord, "output must be an object"),
     },
   },
   events: {
@@ -200,7 +213,7 @@ export const adaptiveRpc = Rpc.define({
         "event data must be an object with a sessionID string",
       ),
     },
-    "tier-request-changed": {
+    "route-request-changed": {
       schema: schema<{ sessionID: string }>(
         hasSessionID,
         "event data must be an object with a sessionID string",

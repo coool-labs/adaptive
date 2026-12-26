@@ -21,7 +21,7 @@ describe("adaptiveRpc definition", () => {
   it("rejects empty and oversized session identifiers on read methods", () => {
     for (const name of [
       "session-mode.get",
-      "tier-request.get",
+      "route-request.get",
       "parked.resume",
       "parked.cancel",
     ] as const) {
@@ -46,18 +46,18 @@ describe("adaptiveRpc definition", () => {
       "parked.cancel",
       "parked.resume",
       "receipts.list",
+      "route-request.get",
+      "route-request.set",
       "session-mode.get",
       "session-mode.set",
       "settings.get",
       "settings.set",
       "status.get",
-      "tier-request.get",
-      "tier-request.set",
     ])
     expect(Object.keys(adaptiveRpc.events)).toEqual([
       "settings-changed",
       "session-mode-changed",
-      "tier-request-changed",
+      "route-request-changed",
     ])
   })
 
@@ -166,29 +166,43 @@ describe("adaptiveRpc definition", () => {
     expect("issues" in validate(schema, 3)).toBe(true)
   })
 
-  it("the tier-request.set gate requires a sessionID string and a tier string or null", () => {
-    const input = adaptiveRpc.methods["tier-request.set"].input
-    expect(validate(input, { sessionID: "ses_1", tier: null })).toEqual({
-      value: { sessionID: "ses_1", tier: null },
+  it("the route-request.set gate requires a sessionID and a tier route, set route, or null", () => {
+    const input = adaptiveRpc.methods["route-request.set"].input
+    expect(validate(input, { sessionID: "ses_1", route: null })).toEqual({
+      value: { sessionID: "ses_1", route: null },
     })
-    expect(validate(input, { sessionID: "ses_1", tier: "quick" })).toEqual({
-      value: { sessionID: "ses_1", tier: "quick" },
-    })
-    expect("issues" in validate(input, { sessionID: "ses_1", tier: 7 })).toBe(true)
-    expect("issues" in validate(input, { sessionID: "ses_1" })).toBe(true)
-    expect("issues" in validate(input, "x")).toBe(true)
+    for (const route of [
+      { kind: "tier", tier: "quick" },
+      { kind: "set", id: "opus-only" },
+    ] as const) {
+      expect(validate(input, { sessionID: "ses_1", route })).toEqual({
+        value: { sessionID: "ses_1", route },
+      })
+    }
+    for (const value of [
+      { sessionID: "ses_1" },
+      { sessionID: "ses_1", route: { kind: "tier", tier: "bogus" } },
+      { sessionID: "ses_1", route: { kind: "tier" } },
+      { sessionID: "ses_1", route: { kind: "set", id: "Not A Slug" } },
+      { sessionID: "ses_1", route: { kind: "set", id: "x".repeat(65) } },
+      { sessionID: "ses_1", route: "quick" },
+      { sessionID: "ses_1", route: 7 },
+      { sessionID: "ses_1", route: { kind: "other", tier: "quick" } },
+      "x",
+    ])
+      expect("issues" in validate(input, value)).toBe(true)
   })
 
-  it("the tier-request.get gate requires a sessionID string", () => {
-    const input = adaptiveRpc.methods["tier-request.get"].input
+  it("the route-request.get gate requires a sessionID string", () => {
+    const input = adaptiveRpc.methods["route-request.get"].input
     expect(validate(input, { sessionID: "ses_1" })).toEqual({ value: { sessionID: "ses_1" } })
     expect("issues" in validate(input, {})).toBe(true)
     expect("issues" in validate(input, { sessionID: 7 })).toBe(true)
     expect("issues" in validate(input, null)).toBe(true)
   })
 
-  it("the tier-request-changed event schema validates its data object", () => {
-    const schema = adaptiveRpc.events["tier-request-changed"].schema
+  it("the route-request-changed event schema validates its data object", () => {
+    const schema = adaptiveRpc.events["route-request-changed"].schema
     expect(validate(schema, { sessionID: "ses_1" })).toEqual({ value: { sessionID: "ses_1" } })
     expect("issues" in validate(schema, { version: 1 })).toBe(true)
     expect("issues" in validate(schema, 3)).toBe(true)

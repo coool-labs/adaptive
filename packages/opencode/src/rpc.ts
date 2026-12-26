@@ -9,7 +9,7 @@ export type {
   AdaptiveRpcSource,
   AdaptiveRpcEmit,
   SettingsChangedEmit,
-  TierRequestSetResult,
+  RouteRequestSetResult,
 } from "./rpc/handlers.js"
 export { buildStatus } from "@coool/adaptive-core/status"
-export type { StatusSnapshot, TierResourceStatus } from "@coool/adaptive-core/status"
+export type { StatusSnapshot, ResourceStatus } from "@coool/adaptive-core/status"

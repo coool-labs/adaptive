@@ -51,11 +51,13 @@ describe("waitingSessions", () => {
       mode: "active",
       pin: null,
       tiers: { quick: [], standard: [], advanced: [] },
+      sets: [],
       parked: 2,
       waiting: [
-        { sessionID: "s1", tier: "standard", resumeAt: 5000 },
-        { sessionID: "s2", tier: "advanced", resumeAt: null },
+        { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: 5000 },
+        { sessionID: "s2", route: { kind: "set", id: "opus" }, resumeAt: null },
       ],
+      held: [],
       receipts: 0,
     }
     expect(waitingSessions(snapshot)).toEqual({ s1: 5000, s2: null })

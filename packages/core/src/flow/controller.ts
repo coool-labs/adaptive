@@ -1,21 +1,26 @@
 /**
- * The `/adaptive` keyboard-flow controller (ADP-033): a pure-ish state machine
- * over two seams — the typed RPC API and the host dialogs/toasts. It holds no
- * local settings state: every mutation goes through `settings.set` and the
- * returned snapshot becomes the new local view (the server is the single
- * source of truth, ADP-036).
+ * The `/adaptive` keyboard-flow controller (ADP-033, ADP-066): a pure-ish
+ * state machine over two seams — the typed RPC API and the host dialogs.
+ * It holds no local settings state: every mutation goes through
+ * `settings.set` and the returned snapshot becomes the new local view (the
+ * server is the single source of truth, ADP-036).
+ *
+ * Two routing concepts are edited here: the automatic capability tiers and
+ * the user's manual model sets. A set is a named ordered list the user
+ * chooses for a session; it is never auto-selected.
  *
  * Flow contract: `undefined` selections always mean "cancel this step" — the
  * menu loop continues or exits; API failures toast and keep the loop alive.
  */
 import type { OperatingMode } from "../routing/scheduler/types.js"
-import type { TierName } from "../routing/tier-policy/types.js"
-import { TIERS } from "../routing/tier-policy/types.js"
+import type { RouteRef, TierName } from "../routing/tier-policy/types.js"
+import { MAX_MODEL_SET_ID, TIERS, isTierName } from "../routing/tier-policy/types.js"
 import type { ModelRef } from "../routing/work-unit/types.js"
-import type { SettingsPatch, SettingsV1 } from "../state/settings/index.js"
+import { MAX_SETS } from "../state/settings/index.js"
+import type { ModelSet, Settings, SettingsPatch } from "../state/settings/index.js"
 import type { PatchResult } from "../state/settings/types.js"
 import type { SessionModeSetResult } from "../state/session-modes/index.js"
-import type { TierRequestSetResult } from "../state/tier-requests/types.js"
+import type { RouteRequestSetResult } from "../state/route-requests/types.js"
 import type { Receipt } from "../state/receipts/types.js"
 import type { StatusSnapshot } from "../status.js"
 import { STATUS_EMPTY_MESSAGE, statusTable, compactStatus } from "./status.js"
@@ -24,18 +29,21 @@ import {
   modeOptions,
   modeTargetOptions,
   sessionModeOptions,
-  sessionTierOptions,
+  sessionRouteOptions,
   type MainMenuChoice,
 } from "./menu.js"
 import {
+  modelsMenuOptions,
   modelPickerOptions,
   moveResource,
   moveResourceToTop,
   removeResource,
   resourceLabel,
+  setEditorOptions,
   tierEditorOptions,
-  tierMenuOptions,
   variantOptions,
+  type ModelsMenuChoice,
+  type ResourceEditorChoice,
   type ModelSummary,
 } from "./tiers.js"
 import { errorText, type SelectOption } from "./options.js"
@@ -61,6 +69,12 @@ export interface AdaptiveView {
     message: string
     confirmLabel?: string
   }): Promise<boolean | undefined>
+  /** A single-line text prompt (set names). `undefined` = cancelled. */
+  input(options: {
+    title: string
+    placeholder: string
+    value?: string
+  }): Promise<string | undefined>
   alert(options: { title: string; message: string }): Promise<void>
   /** A column-aligned text table (header row first); Escape closes it. */
   table(spec: { title: string; lines: string[]; compactLines?: string[] }): Promise<void>
@@ -68,16 +82,16 @@ export interface AdaptiveView {
 }
 
 export interface AdaptiveApi {
-  settings: () => Promise<SettingsV1>
+  settings: () => Promise<Settings>
   setSettings: (patch: SettingsPatch) => Promise<PatchResult>
   status: () => Promise<StatusSnapshot>
   receipts: () => Promise<Receipt[]>
   /** The session's mode override (`null` = follows the global mode). */
   sessionMode: (sessionID: string) => Promise<OperatingMode | null>
   setSessionMode: (sessionID: string, mode: OperatingMode | null) => Promise<SessionModeSetResult>
-  /** The session's pinned tier request (`null` = follows the routing ladder). */
-  tierRequest: (sessionID: string) => Promise<TierName | null>
-  setTierRequest: (sessionID: string, tier: string | null) => Promise<TierRequestSetResult>
+  /** The session's pinned route (`null` = automatic routing ladder). */
+  routeRequest: (sessionID: string) => Promise<RouteRef | null>
+  setRouteRequest: (sessionID: string, route: RouteRef | null) => Promise<RouteRequestSetResult>
 }
 
 export type ModelLister = () => readonly ModelSummary[]
@@ -89,19 +103,25 @@ export interface AdaptiveEnv {
   models: ModelLister
   /**
    * The session the command was opened from (ADP-054). Present only when the
-   * palette command ran inside a session screen — the mode menu then steers
-   * that session's override instead of the global mode.
+   * palette command ran inside a session screen — the mode and route menus
+   * then steer that session instead of the global defaults.
    */
   sessionID?: string | undefined
   /** Local operations; each menu row appears only when its operation is wired. */
   actions?: AdaptiveActions
+  /**
+   * Whether the host can route a session onto a manual model set (ADP-066).
+   * Pi is tier-only this release, so it must not offer set rows or the
+   * "New model set" editor its API would reject.
+   */
+  modelSets: boolean
   /** Wall clock for relative times; injected so views are deterministic in tests. */
   clock?: () => number
 }
 
 export const INVITE_MESSAGE =
   "Adaptive starts in Observe mode: routing decisions are recorded as receipts, " +
-  "but no model is switched. Open /adaptive to configure tiers or switch to Active."
+  "but no model is switched. Open /adaptive to configure models or switch to Active."
 
 /** Tracks whether this dialog session already showed the save toast. */
 export interface SaveFeedback {
@@ -128,7 +148,7 @@ async function applySettings(
   env: AdaptiveEnv,
   patch: SettingsPatch,
   feedback: SaveFeedback,
-): Promise<SettingsV1 | undefined> {
+): Promise<Settings | undefined> {
   const result = await tryApi(env, () => env.api.setSettings(patch))
   if (result === undefined) return undefined
   if (!result.ok) {
@@ -144,8 +164,7 @@ async function applySettings(
 
 /**
  * Persist one session-mode override; alert on errors, toast on success. Same
- * once-toast semantics as `applySettings` — the success toast is shown only
- * on the first successful save of a dialog session.
+ * once-toast semantics as `applySettings`.
  */
 async function applySessionMode(
   env: AdaptiveEnv,
@@ -167,20 +186,18 @@ async function applySessionMode(
 }
 
 /**
- * Persist one session tier request; alert on errors, toast on success. Same
- * once-toast semantics as `applySettings` — the success toast is shown only
- * on the first successful save of a dialog session.
+ * Persist one session route request; alert on errors, toast on success.
  */
-async function applyTierRequest(
+async function applyRouteRequest(
   env: AdaptiveEnv,
   sessionID: string,
-  tier: string | null,
+  route: RouteRef | null,
   feedback: SaveFeedback,
-): Promise<TierRequestSetResult | undefined> {
-  const result = await tryApi(env, () => env.api.setTierRequest(sessionID, tier))
+): Promise<RouteRequestSetResult | undefined> {
+  const result = await tryApi(env, () => env.api.setRouteRequest(sessionID, route))
   if (result === undefined) return undefined
   if (!result.ok) {
-    await env.view.alert({ title: "Invalid tier request", message: result.errors.join("; ") })
+    await env.view.alert({ title: "Invalid session route", message: result.errors.join("; ") })
     return undefined
   }
   if (!feedback.once) {
@@ -226,7 +243,7 @@ function actionOptions(env: AdaptiveEnv): SelectOption<ActionRun>[] {
     preferences !== undefined && {
       title: "Preferences",
       value: done(preferences),
-      description: "transcript notes and pinned-tier escalation",
+      description: "transcript notes and pinned-route escalation",
     },
     defaults !== undefined && {
       title: "Use Adaptive for new sessions",
@@ -271,26 +288,24 @@ export async function runAdaptive(env: AdaptiveEnv, initial?: MainMenuChoice): P
     // Fresh status and settings on every pass: the menu rows pair the two,
     // and the server is the single source of truth (ADP-036). A failed read
     // degrades silently to the last known values — the menu descriptions
-    // must not spam a toast on every loop iteration (the flows that need
-    // status toast through tryApi themselves).
+    // must not spam a toast on every loop iteration.
     const [freshSettings, status] = await Promise.all([
       env.api.settings().catch(() => undefined),
       env.api.status().catch(() => undefined),
     ])
     if (freshSettings !== undefined) settings = freshSettings
-    // The session's pinned tier request: fetched per loop so the entry
-    // description tracks the latest request; a failure degrades to the
-    // generic description (the menu still works).
-    const tierPinned =
+    // The session's pinned route: fetched per loop so the entry description
+    // tracks the latest request; a failure degrades to the generic text.
+    const routePinned =
       sessionID === undefined
         ? undefined
-        : await env.api.tierRequest(sessionID).catch(() => undefined)
+        : await env.api.routeRequest(sessionID).catch(() => undefined)
     const choice =
       next ??
       (await env.view.select<MainMenuChoice | ActionRun>({
         title: `Adaptive (${override ?? settings.mode})`,
         options: [
-          ...mainMenuOptions(settings, status, tierPinned, override ?? settings.mode),
+          ...mainMenuOptions(settings, status, routePinned, override ?? settings.mode),
           ...actionOptions(env),
         ],
       }))
@@ -306,7 +321,7 @@ export async function runAdaptive(env: AdaptiveEnv, initial?: MainMenuChoice): P
       continue
     }
     if (choice === "models") {
-      settings = (await runTierEditor(env, feedback)) ?? settings
+      settings = (await runModelsEditor(env, feedback)) ?? settings
       continue
     }
     if (choice === "mode") {
@@ -317,18 +332,18 @@ export async function runAdaptive(env: AdaptiveEnv, initial?: MainMenuChoice): P
       }
       continue
     }
-    if (choice === "tier") {
+    if (choice === "session") {
       if (sessionID === undefined) {
-        // The tier request only exists inside a session; on home the pick is
+        // The route request only exists inside a session; on home the pick is
         // explained (not silently dropped) and the menu re-opens.
         await env.view.alert({
           title: "This session",
           message:
-            "This session's tier request can only be changed inside a session. Open a session and run /adaptive from there.",
+            "This session's models can only be changed inside a session. Open a session and run /adaptive from there.",
         })
         continue
       }
-      await runTierRequestMenu(env, sessionID, feedback)
+      await runSessionRouteMenu(env, sessionID, settings, feedback)
       continue
     }
     if (choice === "pin") {
@@ -341,13 +356,13 @@ export async function runAdaptive(env: AdaptiveEnv, initial?: MainMenuChoice): P
 
 /** What one mode-menu pass changed (settings and/or the session override). */
 interface ModeMenuOutcome {
-  settings: SettingsV1
+  settings: Settings
   override: OperatingMode | null
 }
 
 async function runModeMenu(
   env: AdaptiveEnv,
-  settings: SettingsV1,
+  settings: Settings,
   feedback: SaveFeedback,
   sessionID: string | undefined,
   override: OperatingMode | null,
@@ -402,34 +417,319 @@ async function runModeMenu(
   }
 }
 
-/** The per-session tier-request menu (ADP-055): pin a tier or clear it. */
-async function runTierRequestMenu(
+/** The per-session route menu (ADP-055/067): automatic, a tier, or a model set. */
+async function runSessionRouteMenu(
   env: AdaptiveEnv,
   sessionID: string,
+  settings: Settings,
   feedback: SaveFeedback,
 ): Promise<void> {
-  const pinned = await tryApi(env, () => env.api.tierRequest(sessionID))
+  const pinned = await tryApi(env, () => env.api.routeRequest(sessionID))
   if (pinned === undefined) return
   const pick = await env.view.select({
-    title: "This session's tier",
-    options: sessionTierOptions({ pinned }),
+    title: "This session's models",
+    options: sessionRouteOptions({ pinned, settings, modelSets: env.modelSets }),
   })
   if (pick === undefined) return
-  const next = pick.kind === "ladder" ? null : pick.tier
-  if (next === pinned) return
-  await applyTierRequest(env, sessionID, next, feedback)
+  const next: RouteRef | null = pick.kind === "ladder" ? null : pick.route
+  const unchanged = pinned === null ? next === null : next !== null && sameRoute(pinned, next)
+  if (unchanged) return
+  await applyRouteRequest(env, sessionID, next, feedback)
+}
+
+function sameRoute(left: RouteRef, right: RouteRef): boolean {
+  if (left.kind === "tier") return right.kind === "tier" && left.tier === right.tier
+  return right.kind === "set" && left.id === right.id
+}
+
+/**
+ * The Models screen: the three automatic tiers, every manual model set, and
+ * "New model set". The page owns its loop until Escape.
+ */
+async function runModelsEditor(
+  env: AdaptiveEnv,
+  feedback: SaveFeedback,
+): Promise<Settings | undefined> {
+  let saved: Settings | undefined
+  for (;;) {
+    const settings = await tryApi(env, () => env.api.settings())
+    if (settings === undefined) return saved
+    const status = await tryApi(env, () => env.api.status())
+    if (status === undefined) return saved
+    const choice = await env.view.select<ModelsMenuChoice>({
+      title: "Models",
+      options: modelsMenuOptions(status, env.modelSets),
+    })
+    if (choice === undefined) return saved
+    if (choice.kind === "tier") {
+      saved = (await runTierPage(env, choice.tier, settings, status, feedback)) ?? saved
+    } else if (choice.kind === "set") {
+      saved = (await runSetEditor(env, choice.id, feedback)) ?? saved
+    } else {
+      saved = (await runCreateSet(env, settings, feedback)) ?? saved
+    }
+  }
+}
+
+async function runTierPage(
+  env: AdaptiveEnv,
+  tier: TierName,
+  settings: Settings,
+  status: StatusSnapshot,
+  feedback: SaveFeedback,
+): Promise<Settings | undefined> {
+  let saved: Settings | undefined
+  let pageStatus = status
+  let pageSettings = settings
+  // The tier page owns the loop until Escape: an add, move, or remove
+  // re-opens this page instead of bouncing back to the model list.
+  for (;;) {
+    const choice = await env.view.select<ResourceEditorChoice>({
+      title: `Tier: ${tier}`,
+      options: tierEditorOptions(pageSettings, tier, pageStatus, env.copy.modelSearchPlaceholder),
+    })
+    if (choice === undefined) return saved
+    const applyList = (list: readonly ModelRef[]) =>
+      applySettings(env, { tiers: { ...pageSettings.tiers, [tier]: list } }, feedback)
+    const next =
+      choice.kind === "add"
+        ? await runAddModel(env, pageSettings.tiers[tier], applyList)
+        : await runResourceMenu(env, pageSettings.tiers[tier], tier, choice, applyList)
+    saved = next ?? saved
+    pageSettings = next ?? pageSettings
+    // The rows re-pair with the server after every action; a failed read
+    // keeps the last known values so the page still renders.
+    const [freshSettings, freshStatus] = await Promise.all([
+      env.api.settings().catch(() => undefined),
+      env.api.status().catch(() => undefined),
+    ])
+    if (freshSettings !== undefined) {
+      saved = freshSettings
+      pageSettings = freshSettings
+    }
+    if (freshStatus !== undefined) pageStatus = freshStatus
+  }
+}
+
+/** Ask for one model (and variant) from the host catalog. */
+async function pickModelRef(env: AdaptiveEnv): Promise<ModelRef | undefined> {
+  const pick = await env.view.select({
+    title: "Add model",
+    placeholder: "Search provider / model / name",
+    options: modelPickerOptions(env.models()),
+  })
+  if (pick === undefined) return undefined
+  const variants = pick.variants
+  if (variants.length === 0) return { providerID: pick.providerID, id: pick.modelID }
+  const choice = await env.view.select({
+    title: `Variant: ${pick.providerID}/${pick.modelID}`,
+    options: variantOptions(variants),
+  })
+  if (choice === undefined) return undefined
+  return choice.variant === undefined
+    ? { providerID: pick.providerID, id: pick.modelID }
+    : { providerID: pick.providerID, id: pick.modelID, variant: choice.variant }
+}
+
+async function runAddModel(
+  env: AdaptiveEnv,
+  list: readonly ModelRef[],
+  applyList: (list: readonly ModelRef[]) => Promise<Settings | undefined>,
+): Promise<Settings | undefined> {
+  const ref = await pickModelRef(env)
+  if (ref === undefined) return undefined
+  return applyList([...list, ref])
+}
+
+type ResourceMenuChoice = "top" | "up" | "down" | "remove"
+
+function resourceMenuOptions(): SelectOption<ResourceMenuChoice>[] {
+  return [
+    { title: "Move to top", value: "top", description: "Make this the primary resource" },
+    { title: "Move up", value: "up", description: "Higher priority within the route" },
+    { title: "Move down", value: "down", description: "Lower priority within the route" },
+    { title: "Remove", value: "remove" },
+  ]
+}
+
+async function runResourceMenu(
+  env: AdaptiveEnv,
+  list: readonly ModelRef[],
+  routeLabelText: string,
+  { index, ref }: { index: number; ref: ModelRef },
+  applyList: (list: readonly ModelRef[]) => Promise<Settings | undefined>,
+): Promise<Settings | undefined> {
+  const pick = await env.view.select({
+    title: `Resource: ${resourceLabel(ref)}`,
+    options: resourceMenuOptions(),
+  })
+  if (pick === undefined) return undefined
+  if (pick === "remove") {
+    const confirmed = await env.view.confirm({
+      title: "Remove resource",
+      message: `Remove ${resourceLabel(ref)} from ${routeLabelText}?`,
+      confirmLabel: "Remove",
+    })
+    if (confirmed !== true) return undefined
+    return applyList(removeResource(list, index))
+  }
+  const next =
+    pick === "top"
+      ? moveResourceToTop(list, index)
+      : moveResource(list, index, pick === "up" ? -1 : 1)
+  return applyList(next)
+}
+
+/**
+ * One manual model set: its resources, rename and delete. Renaming keeps the
+ * id stable because parked work and receipts reference it.
+ */
+async function runSetEditor(
+  env: AdaptiveEnv,
+  setId: string,
+  feedback: SaveFeedback,
+): Promise<Settings | undefined> {
+  let saved: Settings | undefined
+  for (;;) {
+    const settings = await tryApi(env, () => env.api.settings())
+    if (settings === undefined) return saved
+    const set = settings.sets.find((entry) => entry.id === setId)
+    if (set === undefined) return saved
+    const status = await tryApi(env, () => env.api.status())
+    if (status === undefined) return saved
+    const setStatus = status.sets.find((entry) => entry.id === setId)
+    const choice = await env.view.select({
+      title: `Set: ${set.label}`,
+      options: setEditorOptions(set, setStatus, env.copy.modelSearchPlaceholder),
+    })
+    if (choice === undefined) return saved
+    const applySet = async (next: ModelSet, patchFeedback = feedback) =>
+      applySettings(
+        env,
+        { sets: settings.sets.map((entry) => (entry.id === setId ? next : entry)) },
+        patchFeedback,
+      )
+    if (choice.kind === "add") {
+      saved =
+        (await runAddModel(env, set.resources, (list) => applySet({ ...set, resources: list }))) ??
+        saved
+    } else if (choice.kind === "resource") {
+      saved =
+        (await runResourceMenu(env, set.resources, set.label, choice, (list) =>
+          applySet({ ...set, resources: list }),
+        )) ?? saved
+    } else if (choice.kind === "rename") {
+      const label = await env.view.input({
+        title: "Rename set",
+        placeholder: "Set name",
+        value: set.label,
+      })
+      if (label !== undefined) {
+        const trimmed = label.trim()
+        if (trimmed !== "" && trimmed !== set.label) {
+          if (settings.sets.some((entry) => entry.id !== setId && entry.label === trimmed)) {
+            await env.view.alert({
+              title: "Rename set",
+              message: `Another set is already named "${trimmed}".`,
+            })
+          } else {
+            saved = (await applySet({ ...set, label: trimmed })) ?? saved
+          }
+        }
+      }
+    } else {
+      const parked = [...status.waiting, ...status.held].some(
+        (entry) => entry.route.kind === "set" && entry.route.id === setId,
+      )
+      const confirmed = await env.view.confirm({
+        title: "Delete set",
+        message: parked
+          ? `"${set.label}" has parked work waiting on it. That work stays parked and is never rerouted; delete the set?`
+          : `Delete "${set.label}"? Models stay configured in their providers; only this set is removed.`,
+        confirmLabel: "Delete",
+      })
+      if (confirmed !== true) return saved
+      return (
+        (await applySettings(
+          env,
+          { sets: settings.sets.filter((entry) => entry.id !== setId) },
+          feedback,
+        )) ?? saved
+      )
+    }
+  }
+}
+
+function slugify(label: string): string {
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_MODEL_SET_ID)
+  return slug === "" ? "set" : slug
+}
+
+/** A slug id that is not a tier name, `auto`, or an existing set id. */
+function uniqueSetId(label: string, existing: readonly ModelSet[]): string {
+  const base = slugify(label)
+  const taken = (id: string): boolean =>
+    isTierName(id) || id === "auto" || existing.some((set) => set.id === id)
+  if (!taken(base)) return base
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${base.slice(0, MAX_MODEL_SET_ID - String(suffix).length - 1)}-${String(suffix)}`
+    if (!taken(candidate)) return candidate
+  }
+}
+
+async function runCreateSet(
+  env: AdaptiveEnv,
+  settings: Settings,
+  feedback: SaveFeedback,
+): Promise<Settings | undefined> {
+  if (settings.sets.length >= MAX_SETS) {
+    await env.view.alert({
+      title: "New model set",
+      message: `You can keep up to ${String(MAX_SETS)} model sets. Delete one before adding another.`,
+    })
+    return undefined
+  }
+  const label = await env.view.input({
+    title: "New model set",
+    placeholder: "Set name (for example: Opus only)",
+  })
+  if (label === undefined) return undefined
+  const trimmed = label.trim()
+  if (trimmed === "") {
+    await env.view.alert({ title: "New model set", message: "A set needs a name." })
+    return undefined
+  }
+  if (settings.sets.some((set) => set.label === trimmed)) {
+    await env.view.alert({
+      title: "New model set",
+      message: `A set named "${trimmed}" already exists.`,
+    })
+    return undefined
+  }
+  const id = uniqueSetId(trimmed, settings.sets)
+  return applySettings(
+    env,
+    { sets: [...settings.sets, { id, label: trimmed, resources: [] }] },
+    feedback,
+  )
 }
 
 /**
  * The status view: every configured model with its state as a column-aligned
- * table (header row, tier order, priority order within tiers). No
+ * table (header row, route order, priority order within routes). No
  * per-resource selection step — the table IS the view; Escape returns to the
  * menu.
  */
 async function runStatusView(env: AdaptiveEnv): Promise<void> {
   const snapshot = await tryApi(env, () => env.api.status())
   if (snapshot === undefined) return
-  const configured = TIERS.some((tier) => snapshot.tiers[tier].length > 0)
+  const configured =
+    TIERS.some((tier) => snapshot.tiers[tier].length > 0) ||
+    snapshot.sets.some((set) => set.resources.length > 0)
   if (!configured) {
     await env.view.alert({ title: "Status", message: STATUS_EMPTY_MESSAGE })
     return
@@ -441,145 +741,9 @@ async function runStatusView(env: AdaptiveEnv): Promise<void> {
   })
 }
 
-type TierEditorOutcome = SettingsV1 | undefined
-
-async function runTierEditor(env: AdaptiveEnv, feedback: SaveFeedback): Promise<TierEditorOutcome> {
-  // The last confirmed server snapshot from this editor session, returned
-  // when the editor closes so the menu view stays in sync with the server.
-  let saved: SettingsV1 | undefined
-  for (;;) {
-    // The server is the single source of truth (ADP-036): settings and
-    // status are re-fetched on every tier-list pass — entering the editor
-    // and after each Escape out of a tier page — so an edit can never
-    // clobber a change made outside this dialog. A failed read toasts and
-    // closes the editor: the tier list cannot render meaningfully without
-    // them.
-    const settings = await tryApi(env, () => env.api.settings())
-    if (settings === undefined) return saved
-    const status = await tryApi(env, () => env.api.status())
-    if (status === undefined) return saved
-    const tier = await env.view.select({ title: "Tier", options: tierMenuOptions(status) })
-    if (tier === undefined) return saved
-    let pageStatus = status
-    let pageSettings = settings
-    // The tier page owns the loop until Escape: an add, move, or remove
-    // re-opens this page instead of bouncing back to the tier list, so
-    // consecutive edits on one tier stay in context. The page's settings
-    // and status carry across iterations: each action's save response
-    // updates them for the next render.
-    for (;;) {
-      const choice = await env.view.select({
-        title: `Tier: ${tier}`,
-        options: tierEditorOptions(pageSettings, tier, pageStatus, env.copy.modelSearchPlaceholder),
-      })
-      if (choice === undefined) break
-      if (choice.kind === "add") {
-        const next = await runAddModel(env, pageSettings, tier, feedback)
-        if (next !== undefined) {
-          saved = next
-          pageSettings = next
-        }
-      } else {
-        const next = await runResourceMenu(env, pageSettings, tier, choice, feedback)
-        if (next !== undefined) {
-          saved = next
-          pageSettings = next
-        }
-      }
-      // The rows re-pair with the server after every action; a failed read
-      // keeps the last known values so the page still renders (the save
-      // already reported itself — a failed cosmetic refresh must neither
-      // spam a toast nor bounce the page).
-      const [freshSettings, freshStatus] = await Promise.all([
-        env.api.settings().catch(() => undefined),
-        env.api.status().catch(() => undefined),
-      ])
-      if (freshSettings !== undefined) {
-        saved = freshSettings
-        pageSettings = freshSettings
-      }
-      if (freshStatus !== undefined) pageStatus = freshStatus
-    }
-  }
-}
-
-async function runAddModel(
-  env: AdaptiveEnv,
-  settings: SettingsV1,
-  tier: TierName,
-  feedback: SaveFeedback,
-): Promise<SettingsV1 | undefined> {
-  const models = env.models()
-  const pick = await env.view.select({
-    title: "Add model",
-    placeholder: "Search provider / model / name",
-    options: modelPickerOptions(models),
-  })
-  if (pick === undefined) return undefined
-  const variants = pick.variants
-  let variant: string | undefined
-  if (variants.length > 0) {
-    const choice = await env.view.select({
-      title: `Variant: ${pick.providerID}/${pick.modelID}`,
-      options: variantOptions(variants),
-    })
-    if (choice === undefined) return undefined
-    variant = choice.variant
-  }
-  const ref: ModelRef =
-    variant === undefined
-      ? { providerID: pick.providerID, id: pick.modelID }
-      : { providerID: pick.providerID, id: pick.modelID, variant }
-  const list = [...settings.tiers[tier], ref]
-  return applySettings(env, { tiers: { ...settings.tiers, [tier]: list } }, feedback)
-}
-
-type ResourceMenuChoice = "top" | "up" | "down" | "remove"
-
-function resourceMenuOptions(): SelectOption<ResourceMenuChoice>[] {
-  return [
-    { title: "Move to top", value: "top", description: "Make this the primary resource" },
-    { title: "Move up", value: "up", description: "Higher priority within the tier" },
-    { title: "Move down", value: "down", description: "Lower priority within the tier" },
-    { title: "Remove", value: "remove" },
-  ]
-}
-
-async function runResourceMenu(
-  env: AdaptiveEnv,
-  settings: SettingsV1,
-  tier: TierName,
-  { index, ref }: { index: number; ref: ModelRef },
-  feedback: SaveFeedback,
-): Promise<SettingsV1 | undefined> {
-  const pick = await env.view.select({
-    title: `Resource: ${resourceLabel(ref)}`,
-    options: resourceMenuOptions(),
-  })
-  if (pick === undefined) return undefined
-  if (pick === "remove") {
-    const confirmed = await env.view.confirm({
-      title: "Remove resource",
-      message: `Remove ${resourceLabel(ref)} from ${tier}?`,
-      confirmLabel: "Remove",
-    })
-    if (confirmed !== true) return undefined
-    return applySettings(
-      env,
-      { tiers: { ...settings.tiers, [tier]: removeResource(settings.tiers[tier], index) } },
-      feedback,
-    )
-  }
-  const list =
-    pick === "top"
-      ? moveResourceToTop(settings.tiers[tier], index)
-      : moveResource(settings.tiers[tier], index, pick === "up" ? -1 : 1)
-  return applySettings(env, { tiers: { ...settings.tiers, [tier]: list } }, feedback)
-}
-
 type PinChoice = { kind: "clear" } | { kind: "pin"; ref: ModelRef }
 
-function pinOptions(settings: SettingsV1): SelectOption<PinChoice>[] {
+function pinOptions(settings: Settings): SelectOption<PinChoice>[] {
   const options: SelectOption<PinChoice>[] = [
     { title: "No pin", value: { kind: "clear" }, description: "clear the pin" },
   ]
@@ -592,15 +756,26 @@ function pinOptions(settings: SettingsV1): SelectOption<PinChoice>[] {
       })
     }
   }
+  for (const set of settings.sets) {
+    for (const ref of set.resources) {
+      options.push({
+        title: `${resourceLabel(ref)} (${set.label})`,
+        description: "route every turn to this resource, even in active mode",
+        value: { kind: "pin", ref },
+      })
+    }
+  }
   return options
 }
 
 async function runPinMenu(
   env: AdaptiveEnv,
-  settings: SettingsV1,
+  settings: Settings,
   feedback: SaveFeedback,
-): Promise<SettingsV1 | undefined> {
-  const configured = TIERS.some((tier) => settings.tiers[tier].length > 0)
+): Promise<Settings | undefined> {
+  const configured =
+    TIERS.some((tier) => settings.tiers[tier].length > 0) ||
+    settings.sets.some((set) => set.resources.length > 0)
   if (!configured) {
     await env.view.alert({ title: "Pin", message: "(no configured resources to pin)" })
     return undefined
@@ -622,8 +797,7 @@ async function runReceiptsView(env: AdaptiveEnv): Promise<void> {
   }
   // Paginated browse: every page is a bounded view, and the page flips are
   // footer actions (not list items) — they close the dialog and the loop
-  // reopens it at the new offset. Viewing a detail returns to the same
-  // page; Escape (no pick, no action) leaves the browser.
+  // reopens it at the new offset.
   for (let offset = 0; ;) {
     const page = receiptPage(all.slice(offset))
     const hasNext = offset + RECEIPTS_PAGE_SIZE < all.length
@@ -659,8 +833,16 @@ export type {
   MainMenuChoice,
   OperatingMode,
   StatusSnapshot,
-  SettingsV1,
+  Settings,
   SettingsPatch,
   PatchResult,
   Receipt,
+  ModelRef,
+  ModelSet,
+  RouteRef,
+  TierName,
+  ModelsMenuChoice,
+  ResourceEditorChoice,
+  ModelSummary,
+  SelectOption,
 }

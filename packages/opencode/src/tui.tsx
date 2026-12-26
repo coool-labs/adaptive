@@ -57,7 +57,8 @@ export function waitingChip(resumeAt: number | null, now: number): Chip {
 }
 
 /**
- * The unconfigured chip: no tier has a model, so Adaptive cannot route anything.
+ * The unconfigured chip: no tier and no model set has a model, so Adaptive
+ * cannot route anything.
  * Amber like the other "needs your action" states; naming the command is the hint.
  */
 export function setupChip(): Chip {
@@ -105,9 +106,10 @@ export default define({
       sessionMode: (sessionID) =>
         client["session-mode.get"]({ sessionID }, at()).then((out) => out.mode),
       setSessionMode: (sessionID, mode) => client["session-mode.set"]({ sessionID, mode }, at()),
-      tierRequest: (sessionID) =>
-        client["tier-request.get"]({ sessionID }, at()).then((out) => out.tier),
-      setTierRequest: (sessionID, tier) => client["tier-request.set"]({ sessionID, tier }, at()),
+      routeRequest: (sessionID) =>
+        client["route-request.get"]({ sessionID }, at()).then((out) => out.route),
+      setRouteRequest: (sessionID, route) =>
+        client["route-request.set"]({ sessionID, route }, at()),
     }
     const view: AdaptiveView = {
       // A placeholder marks a searchable list (the model picker).
@@ -148,6 +150,45 @@ export default define({
         ),
       confirm: (options) => context.ui.dialog.confirm(options),
       alert: (options) => context.ui.dialog.alert(options),
+      input: (options) =>
+        // The host has no text prompt; a custom dialog renders a single-line
+        // input. Enter submits, Escape closes and resolves undefined — the
+        // flow treats that as "cancel this step".
+        new Promise<string | undefined>((resolve) => {
+          let settled = false
+          let text = options.value ?? ""
+          const settle = (value: string | undefined): void => {
+            if (settled) return
+            settled = true
+            resolve(value)
+          }
+          context.ui.dialog.show(
+            () => (
+              <box style={{ flexDirection: "column", paddingBottom: 1, paddingX: 2 }}>
+                <box style={{ flexDirection: "row", justifyContent: "space-between" }}>
+                  <text style={{ attributes: TextAttributes.BOLD }}>{options.title}</text>
+                  <text style={{ attributes: TextAttributes.DIM }}>esc</text>
+                </box>
+                <text> </text>
+                <input
+                  focused
+                  value={options.value ?? ""}
+                  placeholder={options.placeholder}
+                  onInput={(value) => {
+                    text = value
+                  }}
+                  onSubmit={() => {
+                    settle(text)
+                    context.ui.dialog.clear()
+                  }}
+                />
+              </box>
+            ),
+            () => {
+              settle(undefined)
+            },
+          )
+        }),
       table: (spec) =>
         // The host has no table dialog; a custom dialog render gives the
         // column grid its own layout. The default dialog size is too narrow
@@ -222,6 +263,7 @@ export default define({
               api,
               view,
               models,
+              modelSets: true,
               clock: Date.now,
               actions: {
                 resetHealth: (model) => client["health.reset"](model, at()),
@@ -293,7 +335,8 @@ export default define({
         setChip("waiting", reconcile(sessions))
         setChip(
           "configured",
-          TIERS.some((tier) => snapshot.tiers[tier].length > 0),
+          TIERS.some((tier) => snapshot.tiers[tier].length > 0) ||
+            snapshot.sets.some((set) => set.resources.length > 0),
         )
         setChip("now", Date.now())
       } catch {

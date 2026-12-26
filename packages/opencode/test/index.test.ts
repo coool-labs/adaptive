@@ -674,13 +674,13 @@ describe("plugin entry: rpc surface", () => {
       "parked.cancel",
       "parked.resume",
       "receipts.list",
+      "route-request.get",
+      "route-request.set",
       "session-mode.get",
       "session-mode.set",
       "settings.get",
       "settings.set",
       "status.get",
-      "tier-request.get",
-      "tier-request.set",
     ])
     const handlers = record?.handlers ?? {}
     const settings = (await handlers["settings.get"]?.(undefined)) as { mode: string }
@@ -696,18 +696,18 @@ describe("plugin entry: rpc surface", () => {
       ok: boolean
     }
     expect(set.ok).toBe(true)
-    const tierGet = (await handlers["tier-request.get"]?.({ sessionID: "s1" })) as {
-      tier: string | null
+    const routeGet = (await handlers["route-request.get"]?.({ sessionID: "s1" })) as {
+      route: unknown
     }
-    expect(tierGet).toEqual({ tier: null })
-    const tierSet = (await handlers["tier-request.set"]?.({
+    expect(routeGet).toEqual({ route: null })
+    const routeSet = (await handlers["route-request.set"]?.({
       sessionID: "s1",
-      tier: "quick",
+      route: { kind: "tier", tier: "quick" },
     })) as { ok: boolean }
-    expect(tierSet.ok).toBe(true)
+    expect(routeSet.ok).toBe(true)
     expect(
-      (await handlers["tier-request.get"]?.({ sessionID: "s1" })) as { tier: string | null },
-    ).toEqual({ tier: "quick" })
+      (await handlers["route-request.get"]?.({ sessionID: "s1" })) as { route: unknown },
+    ).toEqual({ route: { kind: "tier", tier: "quick" } })
   })
 })
 
@@ -741,21 +741,27 @@ describe("plugin entry: change events (ADP-036/044)", () => {
     const { emitted, handlers, command } = await boot()
     await handlers["settings.set"]?.({ mode: "observe" })
     await handlers["session-mode.set"]?.({ sessionID: "s1", mode: "off" })
-    await handlers["tier-request.set"]?.({ sessionID: "s1", tier: "quick" })
+    await handlers["route-request.set"]?.({
+      sessionID: "s1",
+      route: { kind: "tier", tier: "quick" },
+    })
     expect(emitted).toEqual([
-      ["settings-changed", { version: 1 }],
+      ["settings-changed", { version: 2 }],
       ["session-mode-changed", { sessionID: "s1" }],
-      ["tier-request-changed", { sessionID: "s1" }],
+      ["route-request-changed", { sessionID: "s1" }],
     ])
     // The web command is another writer: open TUI/GUI views must refresh too.
     emitted.length = 0
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive active" } })
-    expect(emitted).toEqual([["settings-changed", { version: 1 }]])
+    expect(emitted).toEqual([["settings-changed", { version: 2 }]])
     // Rejected writes and reads announce nothing.
     emitted.length = 0
     await handlers["settings.set"]?.({ mode: "bogus" })
     await handlers["session-mode.set"]?.({ sessionID: "", mode: "off" })
-    await handlers["tier-request.set"]?.({ sessionID: "s1", tier: "bogus" })
+    await handlers["route-request.set"]?.({
+      sessionID: "s1",
+      route: { kind: "tier", tier: "bogus" },
+    })
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive banana" } })
     await handlers["settings.get"]?.(undefined)
     expect(emitted).toEqual([])
@@ -771,9 +777,14 @@ describe("plugin entry: change events (ADP-036/044)", () => {
       ok: false,
       errors: ["mode must be one of off, observe, active or null"],
     })
-    expect(await handlers["tier-request.set"]?.({ sessionID: "s1", tier: "bogus" })).toEqual({
+    expect(
+      await handlers["route-request.set"]?.({
+        sessionID: "s1",
+        route: { kind: "tier", tier: "bogus" },
+      }),
+    ).toEqual({
       ok: false,
-      errors: ["tier must be one of quick, standard, advanced or null"],
+      errors: ["route.tier must be one of quick, standard, advanced"],
     })
   })
 })

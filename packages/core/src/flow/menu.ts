@@ -1,43 +1,54 @@
 /**
- * Main-menu and mode-menu view models for `/adaptive` (ADP-033): pure data
- * that the controller feeds into `ui.dialog.select`. Descriptions are dynamic
- * where state makes them more informative (health counters, tier contents).
+ * Main-menu and mode-menu view models for `/adaptive` (ADP-033, ADP-066):
+ * pure data that the controller feeds into `ui.dialog.select`. Descriptions
+ * are dynamic where state makes them more informative (health counters,
+ * configured resources).
+ *
+ * Two routing concepts are surfaced side by side: the automatic capability
+ * tiers (quick/standard/advanced) and the user's manual model sets. The
+ * per-session menu presents "Automatic" first, then every named route.
  */
 import { OPERATING_MODES } from "../routing/scheduler/types.js"
 import type { OperatingMode } from "../routing/scheduler/types.js"
-import type { TierName } from "../routing/tier-policy/types.js"
+import type { RouteRef, TierName } from "../routing/tier-policy/types.js"
 import { TIERS } from "../routing/tier-policy/types.js"
 import type { StatusSnapshot } from "../status.js"
-import type { SettingsV1 } from "../state/settings/index.js"
+import type { Settings } from "../state/settings/index.js"
 import type { SelectOption } from "./options.js"
-import { resourceLabel } from "./tiers.js"
+import { resourceLabel, routeDisplayLabel } from "./tiers.js"
 
-export const MAIN_MENU_ITEMS = ["status", "models", "mode", "tier", "pin", "receipts"] as const
+export const MAIN_MENU_ITEMS = ["status", "models", "mode", "session", "pin", "receipts"] as const
 export type MainMenuChoice = (typeof MAIN_MENU_ITEMS)[number]
 
 /** "3 resources · 1 windowed" — the status line under the menu entry. */
 export function statusSummary(status: StatusSnapshot | undefined): string {
   if (status === undefined) return "how every configured model is doing"
-  const total = TIERS.reduce((sum, tier) => sum + status.tiers[tier].length, 0)
-  if (total === 0) return "no models configured yet"
-  const windowed = TIERS.reduce(
-    (sum, tier) => sum + status.tiers[tier].filter((entry) => entry.windowed).length,
-    0,
-  )
+  const all = [
+    ...TIERS.flatMap((tier) => status.tiers[tier]),
+    ...status.sets.flatMap((set) => set.resources),
+  ]
+  if (all.length === 0) return "no models configured yet"
+  const windowed = all.filter((entry) => entry.windowed).length
   const windowedNote = windowed === 0 ? "" : ` · ${String(windowed)} windowed`
-  return `${String(total)} resource${total === 1 ? "" : "s"}${windowedNote}`
+  return `${String(all.length)} resource${all.length === 1 ? "" : "s"}${windowedNote}`
 }
 
-/** "quick: 1 · standard: 0 · advanced: 2" — what is configured where. */
-export function modelsSummary(settings: SettingsV1): string {
+/** "quick: 1 · standard: 0 · advanced: 2 · 2 model sets" — what is configured where. */
+export function modelsSummary(settings: Settings): string {
   const parts = TIERS.map((tier: TierName) => `${tier}: ${String(settings.tiers[tier].length)}`)
+  if (settings.sets.length > 0) {
+    parts.push(`${String(settings.sets.length)} model set${settings.sets.length === 1 ? "" : "s"}`)
+  }
   return parts.join(" · ")
 }
 
-function tierRequestDescription(tierRequest: TierName | null | undefined): string {
-  if (tierRequest === undefined) return "pin a tier for the current session"
-  if (tierRequest === null) return "not pinned — the routing ladder decides"
-  return `pinned to ${tierRequest} — steers this session`
+function sessionRouteDescription(
+  routeRequest: RouteRef | null | undefined,
+  settings: Settings,
+): string {
+  if (routeRequest === undefined) return "automatic routing or a model set for this session"
+  if (routeRequest === null) return "automatic — the routing ladder decides"
+  return `always ${routeDisplayLabel(routeRequest, settings.sets)} — steers this session`
 }
 
 function modeMarker(
@@ -50,9 +61,9 @@ function modeMarker(
 }
 
 export function mainMenuOptions(
-  settings: SettingsV1,
+  settings: Settings,
   status: StatusSnapshot | undefined,
-  tierRequest?: TierName | null,
+  routeRequest?: RouteRef | null,
   effectiveMode: OperatingMode = settings.mode,
 ): SelectOption<MainMenuChoice>[] {
   const optionFor = (item: MainMenuChoice): SelectOption<MainMenuChoice> => {
@@ -75,11 +86,11 @@ export function mainMenuOptions(
           value: item,
           description: `currently ${effectiveMode}`,
         }
-      case "tier":
+      case "session":
         return {
-          title: "Tier",
+          title: "This session",
           value: item,
-          description: tierRequestDescription(tierRequest),
+          description: sessionRouteDescription(routeRequest, settings),
         }
       case "pin":
         return {
@@ -176,8 +187,8 @@ export function sessionModeOptions(input: {
   return options
 }
 
-/** What one tier is for — shared by the tier editor and the per-session menu. */
-function tierDescription(tier: TierName): string {
+/** What one capability tier is for — used by the tier editor. */
+export function tierDescription(tier: TierName): string {
   switch (tier) {
     case "quick":
       return "routine edits, mechanical steps"
@@ -188,30 +199,71 @@ function tierDescription(tier: TierName): string {
   }
 }
 
-/** One per-session tier-menu pick: follow the routing ladder, or pin a tier. */
-export type SessionTierChoice = { kind: "ladder" } | { kind: "tier"; tier: TierName }
+/** One per-session route pick: follow the routing ladder, or always use a route. */
+export type SessionRouteChoice = { kind: "ladder" } | { kind: "route"; route: RouteRef }
 
 /**
- * The per-session tier menu (ADP-055): first "Follow routing ladder" (clearing
- * the request), then every tier. A pinned request is marked "(pinned)" so the
- * user can tell the sticky request apart from the ordinary ladder.
+ * The per-session route menu (ADP-055, ADP-067): first "Automatic" (clearing
+ * the request), then every capability tier, then every manual model set. A
+ * request is marked "(pinned)" so the user can tell the sticky request apart
+ * from ordinary automatic routing.
+ *
+ * Naming is deliberate: a tier row says "Always quick" because pinning a tier
+ * is still automatic capability semantics held for one session; a set row is
+ * the user's own named list.
  */
-export function sessionTierOptions(input: {
-  pinned: TierName | null
-}): SelectOption<SessionTierChoice>[] {
-  const options: SelectOption<SessionTierChoice>[] = [
+export function sessionRouteOptions(input: {
+  pinned: RouteRef | null
+  settings: Settings
+  /** False on a tier-only host (Pi): set rows are omitted, not merely disabled. */
+  modelSets: boolean
+}): SelectOption<SessionRouteChoice>[] {
+  const same = (route: RouteRef): boolean => {
+    const pinned = input.pinned
+    if (pinned === null) return false
+    return (
+      pinned.kind === route.kind &&
+      (route.kind === "tier"
+        ? pinned.kind === "tier" && pinned.tier === route.tier
+        : pinned.kind === "set" && pinned.id === route.id)
+    )
+  }
+  const options: SelectOption<SessionRouteChoice>[] = [
     {
-      title: "Follow routing ladder",
-      description: "clear this session's tier request",
+      title: "Automatic (recommended)",
+      description: "Adaptive picks the capability tier per task",
       value: { kind: "ladder" },
     },
   ]
   for (const tier of TIERS) {
+    const route: RouteRef = { kind: "tier", tier }
     options.push({
-      title: tier === input.pinned ? `${tier} (pinned)` : tier,
-      value: { kind: "tier", tier },
+      title: same(route) ? `Always ${tier} (pinned)` : `Always ${tier}`,
+      value: { kind: "route", route },
       description: tierDescription(tier),
     })
+  }
+  if (input.modelSets) {
+    for (const set of input.settings.sets) {
+      const route: RouteRef = { kind: "set", id: set.id }
+      const count = set.resources.length
+      options.push({
+        title: same(route) ? `${set.label} (pinned)` : set.label,
+        value: { kind: "route", route },
+        description:
+          count === 0
+            ? "your model set · no models yet"
+            : `your model set · ${set.resources.map(resourceLabel).join(" · ")}`,
+      })
+    }
+    const pinned = input.pinned
+    if (pinned?.kind === "set" && !input.settings.sets.some((set) => set.id === pinned.id)) {
+      options.push({
+        title: `${pinned.id} (pinned) (missing)`,
+        value: { kind: "route", route: pinned },
+        description: "this set was deleted — choose another route or Automatic",
+      })
+    }
   }
   return options
 }

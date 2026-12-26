@@ -127,6 +127,8 @@ it("shares provider-wide Codex observations with status and every model of anoth
     capacity: view.readings,
     parked: 0,
     waiting: [],
+    held: [],
+    requestedRoutes: [],
     receipts: 0,
   })
   expect(
@@ -174,13 +176,13 @@ it("feeds the shared scheduler so draining yields only at a new admission and ex
       variantAvailable: true,
     })),
     demand: {},
-    tierCandidates: [A, B],
+    candidates: [A, B],
     health: {},
   }
   await observeCodexHeaders(shared, A.providerID, telemetry())
   const { capacity } = await readCapacity(shared, [A, B])
   expect(admit({ ...base, capacity })).toMatchObject({ kind: "apply", model: B })
-  expect(admit({ ...base, capacity, tierCandidates: [A] })).toMatchObject({
+  expect(admit({ ...base, capacity, candidates: [A] })).toMatchObject({
     kind: "apply",
     model: A,
     reason: "draining",
@@ -193,7 +195,7 @@ it("feeds the shared scheduler so draining yields only at a new admission and ex
   time(2_000)
   await observeCodexHeaders(shared, A.providerID, telemetry("100"))
   const exhausted = await readCapacity(shared, [A])
-  expect(admit({ ...base, capacity: exhausted.capacity, tierCandidates: [A] })).toMatchObject({
+  expect(admit({ ...base, capacity: exhausted.capacity, candidates: [A] })).toMatchObject({
     kind: "park",
     reason: "all-blocked",
   })

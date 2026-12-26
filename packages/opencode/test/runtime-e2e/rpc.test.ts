@@ -40,9 +40,10 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
     const host = await start()
     const settings = (await rpc(host).settings.get()) as Record<string, unknown>
     expect(settings).toEqual({
-      version: 1,
+      version: 2,
       mode: "observe",
       tiers: { quick: [], standard: [], advanced: [] },
+      sets: [],
       pin: null,
       agentTiers: {},
       inviteDismissed: false,
@@ -117,7 +118,7 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
     expect(badVoid.ok).toBe(false)
     const goodVoid = await rpcRaw(host, "settings.get", {})
     expect(goodVoid.ok).toBe(true)
-    for (const method of ["session-mode.get", "tier-request.get"]) {
+    for (const method of ["session-mode.get", "route-request.get"]) {
       for (const sessionID of ["", "s".repeat(129)]) {
         const response = await rpcRaw(host, method, { input: { sessionID } })
         // The host rejects gated input with a non-2xx wire error (same shape

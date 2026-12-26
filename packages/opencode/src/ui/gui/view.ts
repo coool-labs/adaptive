@@ -5,6 +5,7 @@ import { healthTag, resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import { receiptLine } from "@coool/adaptive-core/flow/receipts"
 import { waitingLabel } from "@coool/adaptive-core/flow/waiting"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
+import type { ResourceStatus } from "@coool/adaptive-core/status"
 
 /** One display row of the GUI settings page. `tone` marks rows that need attention. */
 export interface GuiRow {
@@ -15,6 +16,14 @@ export interface GuiRow {
 }
 
 export const DISCONNECTED_ROW_ID = "connection"
+
+/** One route's models as a comma-separated list; `empty` when the route has none. */
+function statusValue(resources: readonly ResourceStatus[]): string {
+  if (resources.length === 0) return "empty"
+  return resources
+    .map((resource) => `${resourceLabel(resource.ref)}${healthTag(resource)}`)
+    .join(", ")
+}
 
 /**
  * Pure view model for the status section. An undefined snapshot means the server is unreachable; the page then
@@ -33,14 +42,23 @@ export function statusRows(snapshot: StatusSnapshot | undefined): readonly GuiRo
     },
   ]
   for (const tier of TIERS) {
-    const resources = snapshot.tiers[tier]
-    const value =
-      resources.length === 0
-        ? "empty"
-        : resources
-            .map((resource) => `${resourceLabel(resource.ref)}${healthTag(resource)}`)
-            .join(", ")
-    rows.push({ id: `tier-${tier}`, label: `Tier ${tier}`, value })
+    rows.push({
+      id: `tier-${tier}`,
+      label: `Tier ${tier}`,
+      value: statusValue(snapshot.tiers[tier]),
+    })
+  }
+  // Manual sets are part of the same status surface as the tiers (ADP-066):
+  // omitting them would hide the only place a Desktop user can see set health
+  // without opening the flow.
+  for (const set of snapshot.sets) {
+    rows.push({
+      id: `set-${set.id}`,
+      label: `Set ${set.label}`,
+      value: set.exists
+        ? statusValue(set.resources)
+        : "missing — parked work or a session route references it",
+    })
   }
   rows.push({ id: "parked", label: "Parked", value: String(snapshot.parked) })
   rows.push({ id: "receipts", label: "Receipts", value: String(snapshot.receipts) })

@@ -5,6 +5,7 @@ import tuiPlugin, { chipFor, sessionChip, setupChip, waitingChip } from "../src/
 import { settingsJSON } from "./supervisor/helpers.js"
 import { byTitle, fakeTuiContext, modelInfo } from "./tui/fake-context.js"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import { WAITING_POLL_MS } from "@coool/adaptive-core/flow/waiting"
 
 function observedSettings(
@@ -20,8 +21,10 @@ function configuredStatus(): unknown {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [{ ref: { providerID: "prov", id: "a" } }], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
   }
 }
@@ -41,7 +44,8 @@ describe("tui entry", () => {
         mode: "active",
         pin: null,
         parked: 1,
-        waiting: [{ sessionID: "s1", tier: "standard", resumeAt: null }],
+        waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null }],
+        held: [],
         receipts: 0,
         tiers: {
           quick: [],
@@ -58,6 +62,7 @@ describe("tui entry", () => {
             },
           ],
         },
+        sets: [],
       },
     })
     const dispose = await tuiPlugin.setup(context)
@@ -65,10 +70,10 @@ describe("tui entry", () => {
     if (command === undefined) throw new Error("command missing")
     dialogs.selectQueue.push(byTitle("Health"), ref)
     dialogs.confirmQueue.push(true)
-    dialogs.selectQueue.push(byTitle("Parked work"), "s1", byTitle("Cancel"))
+    dialogs.selectQueue.push(byTitle("Parked work"), byTitle("This session"), byTitle("Cancel"))
     dialogs.selectQueue.push(byTitle("Doctor"))
     // Resuming continues the session's run, so it closes the menu.
-    dialogs.selectQueue.push(byTitle("Parked work"), "s1", byTitle("Resume now"))
+    dialogs.selectQueue.push(byTitle("Parked work"), byTitle("This session"), byTitle("Resume now"))
     command.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     // The doctor report stays open until Escape closes it.
@@ -282,7 +287,14 @@ describe("tui entry: full flows", () => {
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
     // tiers -> quick -> add -> cancel picker -> exit tier menu -> exit main
-    dialogs.selectQueue.push("models", "quick", { kind: "add" }, undefined, undefined, undefined)
+    dialogs.selectQueue.push(
+      "models",
+      { kind: "tier", tier: "quick" },
+      { kind: "add" },
+      undefined,
+      undefined,
+      undefined,
+    )
     run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     const addSelect = dialogs.selects.find((entry) => entry.title === "Add model")
@@ -300,7 +312,7 @@ describe("tui entry: full flows", () => {
     if (run === undefined) throw new Error("slash command was not registered")
     dialogs.selectQueue.push(
       "models",
-      "standard",
+      { kind: "tier", tier: "standard" },
       { kind: "add" },
       { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high", "low"] },
       { variant: "high" },
@@ -458,6 +470,7 @@ describe("tui entry: waiting chip (ADP-024)", () => {
         standard: [{ ref: { providerID: "prov", id: "a" } }],
         advanced: [],
       },
+      sets: [],
       parked: waiting.length,
       waiting,
       receipts: 0,
@@ -478,7 +491,9 @@ describe("tui entry: waiting chip (ADP-024)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     const [boot, ...later] = replies
     for (const reply of later) reply(snapshot([]))
-    boot?.(snapshot([{ sessionID: "ses_1", tier: "standard", resumeAt: null }]))
+    boot?.(
+      snapshot([{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: null }]),
+    )
     await new Promise((resolve) => setTimeout(resolve, 0))
     const node = slots[1]?.render({ sessionID: "ses_1", mode: "normal", showDetails: false })
     if (!(node instanceof Element)) throw new Error("the slot did not render a node")
@@ -586,23 +601,27 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
     expect(sessionPatches).toEqual([])
   })
 
-  it("passes the open session into the tier flow and pins its request (ADP-055)", async () => {
+  it("passes the open session into the route flow and pins its request (ADP-055/067)", async () => {
     const patches: Record<string, unknown>[] = []
-    const tierPatches: { sessionID: string; tier: string | null }[] = []
+    const routePatches: { sessionID: string; route: RouteRef | null }[] = []
     const { context, dialogs, layers } = fakeTuiContext({
       settings: observedSettings("observe"),
       clientPatches: patches,
       route: { type: "session", sessionID: "ses_1" },
-      tierRequestPatches: tierPatches,
+      routeRequestPatches: routePatches,
     })
     await tuiPlugin.setup(context)
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
-    // The tier menu steers the session's request, not the global settings.
-    dialogs.selectQueue.push("tier", { kind: "tier", tier: "quick" }, undefined)
+    // The session menu steers the session's request, not the global settings.
+    dialogs.selectQueue.push(
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "quick" } },
+      undefined,
+    )
     run()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(tierPatches).toEqual([{ sessionID: "ses_1", tier: "quick" }])
+    expect(routePatches).toEqual([{ sessionID: "ses_1", route: { kind: "tier", tier: "quick" } }])
     expect(patches).toEqual([])
   })
 
@@ -627,8 +646,8 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
       "mode",
       "session",
       { kind: "mode", mode: "active" },
-      "tier",
-      { kind: "tier", tier: "quick" },
+      "session",
+      { kind: "route", route: { kind: "tier", tier: "quick" } },
       "mode",
       "global",
       "active",
@@ -644,8 +663,8 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
         "receipts.list",
         "session-mode.get",
         "session-mode.set",
-        "tier-request.get",
-        "tier-request.set",
+        "route-request.get",
+        "route-request.set",
       ]),
     )
     expect(

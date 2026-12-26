@@ -4,14 +4,14 @@
  * support; the dialogs and outcome copy live here so every host reads alike.
  */
 import type { ModelRef } from "../routing/work-unit/types.js"
-import type { TierResourceStatus } from "../status.js"
+import type { ResourceStatus } from "../status.js"
 import type { AdaptiveEnv } from "./controller.js"
 import { doctorLines, type DoctorCheck } from "./doctor.js"
 import { healthEntries, STATUS_EMPTY_MESSAGE, stateCell } from "./status.js"
-import { resourceLabel } from "./tiers.js"
+import { resourceLabel, routeLabel } from "./tiers.js"
 import { waitingLabel } from "./waiting.js"
 
-/** `waiting`: a manual resume found the tier still unavailable and stays parked. */
+/** `waiting`: a manual resume found the route still unavailable and stays parked. */
 export type ResumeOutcome = "resumed" | "waiting" | "not-parked"
 export type CancelOutcome = "cancelled" | "not-parked"
 
@@ -32,6 +32,8 @@ export interface AdaptiveActions {
 const PARKED_TITLE = "Parked work"
 const NOTHING_PARKED = "Nothing is parked in this session."
 const OPEN_SESSION = "Open the waiting session and run /adaptive there to resume or cancel it."
+const HELD_NO_CANCEL =
+  "Parked work is held until its route is restored, and this surface cannot cancel it."
 
 /** Pick a configured model, confirm, reset. Lists each model once, with its state. */
 export async function runHealthReset(
@@ -39,7 +41,7 @@ export async function runHealthReset(
   reset: (model: ModelRef) => Promise<void>,
 ): Promise<void> {
   const snapshot = await env.api.status()
-  const models = new Map<string, TierResourceStatus>()
+  const models = new Map<string, ResourceStatus>()
   for (const { status } of healthEntries(snapshot)) models.set(resourceLabel(status.ref), status)
   if (models.size === 0) {
     await env.view.alert({ title: "Health", message: STATUS_EMPTY_MESSAGE })
@@ -84,7 +86,7 @@ export async function resumeHere(
     case "waiting":
       await env.view.alert({
         title: PARKED_TITLE,
-        message: "No model in this tier is available yet. Adaptive keeps waiting and retries.",
+        message: "No model in this route is available yet. Adaptive keeps waiting and retries.",
       })
       return false
     case "not-parked":
@@ -113,26 +115,46 @@ export async function cancelHere(
  * it runs in. True when a resumed run continues and the menu should close.
  */
 export async function runParkedWork(env: AdaptiveEnv, actions: AdaptiveActions): Promise<boolean> {
-  const { waiting } = await env.api.status()
-  if (waiting.length === 0) {
-    await env.view.alert({ title: PARKED_TITLE, message: "No parked work." })
+  const { waiting, held, parked } = await env.api.status()
+  if (waiting.length === 0 && held.length === 0) {
+    await env.view.alert({
+      title: PARKED_TITLE,
+      message:
+        parked === 0
+          ? "No parked work."
+          : "Parked work is held until its route is restored. Open its session and use Parked work there to cancel it.",
+    })
     return false
   }
   const now = (env.clock ?? Date.now)()
-  const picked = await env.view.select({
-    title: PARKED_TITLE,
-    options: waiting.map((entry) => ({
+  const options = [
+    ...waiting.map((entry) => ({
       title: entry.sessionID === env.sessionID ? "This session" : entry.sessionID,
-      value: entry.sessionID,
-      description: `${entry.tier} · ${waitingLabel(entry.resumeAt, now)}`,
+      value: { sessionID: entry.sessionID, held: false },
+      description: `${routeLabel(entry.route)} · ${waitingLabel(entry.resumeAt, now)}`,
     })),
-  })
+    ...held.map((entry) => ({
+      title: entry.sessionID === env.sessionID ? "This session (held)" : entry.sessionID,
+      value: { sessionID: entry.sessionID, held: true },
+      description: `held · ${routeLabel(entry.route)} · route unavailable or retries spent`,
+    })),
+  ]
+  const picked = await env.view.select({ title: PARKED_TITLE, options })
   if (picked === undefined) return false
-  if (picked !== env.sessionID) {
+  if (picked.sessionID !== env.sessionID) {
     await env.view.alert({ title: PARKED_TITLE, message: OPEN_SESSION })
     return false
   }
   const { resume, cancel } = actions
+  // Held work has no live route to retry, so only cancellation is honest.
+  if (picked.held) {
+    if (cancel === undefined) {
+      await env.view.alert({ title: PARKED_TITLE, message: HELD_NO_CANCEL })
+      return false
+    }
+    await cancelHere(env, cancel)
+    return false
+  }
   const run = await env.view.select<() => Promise<boolean>>({
     title: "This session's parked work",
     options: [
@@ -142,7 +164,7 @@ export async function runParkedWork(env: AdaptiveEnv, actions: AdaptiveActions):
             {
               title: "Resume now",
               value: () => resumeHere(env, resume),
-              description: "try the tier again",
+              description: "try the route again",
             },
           ]),
       ...(cancel === undefined

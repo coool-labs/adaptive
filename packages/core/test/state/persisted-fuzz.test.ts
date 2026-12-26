@@ -4,12 +4,18 @@
  * bound, and reaches a fixed point — what it accepts re-serializes to exactly
  * what it accepts, so a load/save cycle can never grow, drift, or reorder data.
  */
-// covers: ["ADP-029", "ADP-030", "ADP-031", "ADP-036", "ADP-051"]
+// covers: ["ADP-029", "ADP-030", "ADP-031", "ADP-036", "ADP-051", "ADP-066", "ADP-067", "ADP-068"]
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
 import { migrateSettings } from "../../src/state/settings/parse.js"
-import { MAX_AGENT_TIERS, MAX_TIER_RESOURCES } from "../../src/state/settings/types.js"
+import {
+  MAX_AGENT_TIERS,
+  MAX_SET_LABEL,
+  MAX_SET_RESOURCES,
+  MAX_SETS,
+  MAX_TIER_RESOURCES,
+} from "../../src/state/settings/types.js"
 import { parseCapacityPayload } from "../../src/state/capacity/parse.js"
 import { CAPACITY_VERSION, MAX_CAPACITY_READINGS } from "../../src/state/capacity/types.js"
 import { parseHealthPayload } from "../../src/state/health/parse.js"
@@ -18,16 +24,17 @@ import { parseParkedPayload } from "../../src/state/parked-work/parse.js"
 import { MAX_PARKED, PARKED_VERSION } from "../../src/state/parked-work/types.js"
 import { parseReceiptsPayload } from "../../src/state/receipts/parse.js"
 import { MAX_RECEIPTS, RECEIPTS_VERSION } from "../../src/state/receipts/types.js"
+import { parseRouteRequestsPayload } from "../../src/state/route-requests/parse.js"
+import {
+  MAX_ROUTE_REQUEST_RECORDS,
+  ROUTE_REQUESTS_VERSION,
+} from "../../src/state/route-requests/types.js"
 import { parseSessionModesPayload } from "../../src/state/session-modes/parse.js"
 import {
   MAX_SESSION_MODE_RECORDS,
   SESSION_MODES_VERSION,
 } from "../../src/state/session-modes/types.js"
-import { parseTierRequestsPayload } from "../../src/state/tier-requests/parse.js"
-import {
-  MAX_TIER_REQUEST_RECORDS,
-  TIER_REQUESTS_VERSION,
-} from "../../src/state/tier-requests/types.js"
+import { isModelSetId, TIERS } from "../../src/routing/tier-policy/types.js"
 
 const JUNK: readonly unknown[] = [
   null,
@@ -142,11 +149,11 @@ const SESSION_MODES_SEED = {
   ],
 }
 
-const TIER_REQUESTS_SEED = {
-  version: TIER_REQUESTS_VERSION,
+const ROUTE_REQUESTS_SEED = {
+  version: ROUTE_REQUESTS_VERSION,
   records: [
-    { sessionID: "s1", tier: "advanced", updatedAt: 10 },
-    { sessionID: "s2", tier: "quick", updatedAt: 20 },
+    { sessionID: "s1", route: { kind: "tier", tier: "advanced" }, updatedAt: 10 },
+    { sessionID: "s2", route: { kind: "set", id: "coding" }, updatedAt: 20 },
   ],
 }
 
@@ -156,13 +163,19 @@ const PARKED_SEED = {
     {
       id: "s1#1",
       sessionID: "s1",
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "all-blocked",
       detail: "rate-limited",
       parkedAt: 5,
       attempts: 2,
     },
-    { id: "s2#1", sessionID: "s2", tier: "quick", reason: "no-candidates", parkedAt: 6 },
+    {
+      id: "s2#1",
+      sessionID: "s2",
+      route: { kind: "set", id: "coding" },
+      reason: "no-candidates",
+      parkedAt: 6,
+    },
   ],
 }
 
@@ -174,11 +187,11 @@ const RECEIPTS_SEED = {
       at: 10,
       sessionID: "s1",
       unitID: "s1#1",
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       decision: {
         kind: "apply",
         model,
-        tier: "standard",
+        route: { kind: "set", id: "coding" },
         reason: "fallback",
         evidence: { skipped: [{ ref: model, why: "rate-limited" }], probeId: "3" },
       },
@@ -211,9 +224,13 @@ const RECEIPTS_SEED = {
 }
 
 const SETTINGS_SEED = {
-  version: 1,
+  version: 2,
   mode: "active",
   tiers: { quick: [model], standard: [model, { providerID: "p", id: "m2" }], advanced: [] },
+  sets: [
+    { id: "coding", label: "Coding", resources: [model, { providerID: "p", id: "m2" }] },
+    { id: "review", label: "Review", resources: [] },
+  ],
   pin: model,
   agentTiers: { build: "advanced", plan: "quick" },
   inviteDismissed: true,
@@ -250,11 +267,11 @@ const CASES: readonly Case<unknown>[] = [
     cap: MAX_SESSION_MODE_RECORDS,
   },
   {
-    name: "tier requests",
-    seed: TIER_REQUESTS_SEED,
-    parse: parseTierRequestsPayload,
-    wrap: (records) => ({ version: TIER_REQUESTS_VERSION, records }),
-    cap: MAX_TIER_REQUEST_RECORDS,
+    name: "route requests",
+    seed: ROUTE_REQUESTS_SEED,
+    parse: parseRouteRequestsPayload,
+    wrap: (records) => ({ version: ROUTE_REQUESTS_VERSION, records }),
+    cap: MAX_ROUTE_REQUEST_RECORDS,
   },
   {
     name: "parked work",
@@ -297,6 +314,16 @@ describe("persisted payload parsers survive corruption", () => {
     )
     expect(testCase.parse(inflated).length).toBeLessThanOrEqual(testCase.cap)
   })
+
+  it.each(CASES)("$name: arbitrary JSON never throws and always yields an array", (testCase) => {
+    fc.assert(
+      fc.property(fc.jsonValue(), (raw) => {
+        expect(Array.isArray(testCase.parse(raw))).toBe(true)
+        expectNoPollution()
+      }),
+      { numRuns: 300 },
+    )
+  })
 })
 
 describe("settings migration survives corruption", () => {
@@ -309,6 +336,20 @@ describe("settings migration survives corruption", () => {
         expect(new Set(ids).size).toBe(ids.length)
       }
       expect(Object.keys(migrated.agentTiers).length).toBeLessThanOrEqual(MAX_AGENT_TIERS)
+      expect(migrated.sets.length).toBeLessThanOrEqual(MAX_SETS)
+      const setIds = migrated.sets.map((set) => set.id)
+      expect(new Set(setIds).size).toBe(setIds.length)
+      for (const set of migrated.sets) {
+        expect(isModelSetId(set.id)).toBe(true)
+        expect([...TIERS, "auto"]).not.toContain(set.id)
+        expect(set.label.length).toBeGreaterThan(0)
+        expect(set.label.length).toBeLessThanOrEqual(MAX_SET_LABEL)
+        const ids = set.resources.map((ref) =>
+          JSON.stringify([ref.providerID, ref.id, ref.variant ?? null]),
+        )
+        expect(ids.length).toBeLessThanOrEqual(MAX_SET_RESOURCES)
+        expect(new Set(ids).size).toBe(ids.length)
+      }
       expect(["off", "observe", "active"]).toContain(migrated.mode)
       expect(JSON.stringify(migrateSettings(JSON.parse(JSON.stringify(migrated))))).toBe(
         JSON.stringify(migrated),
@@ -316,5 +357,18 @@ describe("settings migration survives corruption", () => {
       expectNoPollution()
     })
     fc.assert(prop, { numRuns: 600 })
+  })
+
+  it("arbitrary JSON migrates to typed settings without throwing", () => {
+    fc.assert(
+      fc.property(fc.jsonValue(), (raw) => {
+        const migrated = migrateSettings(raw)
+        expect(migrated.version).toBe(2)
+        expect(Array.isArray(migrated.sets)).toBe(true)
+        for (const set of migrated.sets) expect(isModelSetId(set.id)).toBe(true)
+        expectNoPollution()
+      }),
+      { numRuns: 300 },
+    )
   })
 })

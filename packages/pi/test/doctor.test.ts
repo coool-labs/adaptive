@@ -3,7 +3,7 @@ import { expect, it } from "vitest"
 import { fauxProvider } from "@earendil-works/pi-ai"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
 import { doctorLines } from "@coool/adaptive-core/flow/doctor"
-import type { StatusSnapshot, TierResourceStatus } from "@coool/adaptive-core/status"
+import type { StatusSnapshot, ResourceStatus } from "@coool/adaptive-core/status"
 import { versionChecks } from "../src/ui/doctor.js"
 import { doctorChecks, type DoctorOptions } from "../src/host/doctor.js"
 
@@ -21,7 +21,7 @@ it("distinguishes supported range from actual matrix evidence without fabricatin
   expect(versionChecks("1.5.0", "bad", undefined)[0]?.state).toBe("warning")
 })
 
-function resource(id: string, health: TierResourceStatus["health"]): TierResourceStatus {
+function resource(id: string, health: ResourceStatus["health"]): ResourceStatus {
   return {
     ref: { providerID: "local", id },
     health,
@@ -43,8 +43,11 @@ function status(overrides: Partial<StatusSnapshot> = {}): () => Promise<StatusSn
         standard: [resource("b", "quota_exhausted")],
         advanced: [resource("m", "healthy")],
       },
+      sets: [],
       parked: 2,
       waiting: [],
+      held: [],
+      requestedRoutes: [],
       receipts: 0,
       ...overrides,
     })

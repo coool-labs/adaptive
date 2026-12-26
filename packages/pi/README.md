@@ -86,6 +86,10 @@ List several models per tier in your preference order — that order is the reco
 A tier entry may carry a Pi thinking level as `"variant": "high"`. The interactive editor
 (`/adaptive tiers`) builds tiers from model metadata, never from prompts.
 
+The file is version 2, the same schema OpenCode writes. Pi reads and preserves
+`"sets"` (named model lists) so a shared file is never rejected or rewritten,
+but Pi does not route sets yet and its session Tier control stays tier-only.
+
 Pi's catalogue doesn't declare tool support, and Adaptive never guesses from a
 name. Declare it from `/adaptive tools` (also in the main menu): pick a model,
 answer whether it calls tools, and confirm — the declaration is stored in

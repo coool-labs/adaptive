@@ -4,6 +4,7 @@ import type { ModelInfo } from "@opencode/client"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import type { Route } from "@opencode/plugin/tui/context"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 
 export interface DialogRecord {
   selects: {
@@ -56,11 +57,11 @@ export function fakeTuiContext(options: {
   failSessionModeGet?: boolean
   /** Records every session-mode.set call for assertions. */
   sessionModePatches?: { sessionID: string; mode: OperatingMode | null }[]
-  /** The tier request the fake rpc serves (null = follows the routing ladder). */
-  tierRequest?: string | null
-  failTierRequestGet?: boolean
-  /** Records every tier-request.set call for assertions. */
-  tierRequestPatches?: { sessionID: string; tier: string | null }[]
+  /** The route request the fake rpc serves (null = follows the routing ladder). */
+  routeRequest?: RouteRef | null
+  failRouteRequestGet?: boolean
+  /** Records every route-request.set call for assertions. */
+  routeRequestPatches?: { sessionID: string; route: RouteRef | null }[]
   /** Receipts the fake rpc serves for receipts.list (empty when absent). */
   receipts?: unknown[]
   /** The TUI location the context carries (location-less when absent). */
@@ -78,7 +79,7 @@ export function fakeTuiContext(options: {
     eventDisposals: number
     settingsGets: number
     sessionModeGets: number
-    tierRequestGets: number
+    routeRequestGets: number
     statusGets: number
   }
 } {
@@ -103,7 +104,7 @@ export function fakeTuiContext(options: {
     eventDisposals: 0,
     settingsGets: 0,
     sessionModeGets: 0,
-    tierRequestGets: 0,
+    routeRequestGets: 0,
     statusGets: 0,
   }
   const select = (spec: {
@@ -158,7 +159,7 @@ export function fakeTuiContext(options: {
     return Promise.resolve(next as never)
   }
   const sessionModePatches = options.sessionModePatches ?? []
-  const tierRequestPatches = options.tierRequestPatches ?? []
+  const routeRequestPatches = options.routeRequestPatches ?? []
   const rpcCalls = options.rpcCalls ?? []
   // Wraps every rpc method so tests can assert the call options (the TUI
   // location) each request carried; `events` passes through untouched.
@@ -200,8 +201,10 @@ export function fakeTuiContext(options: {
                     mode: "observe",
                     pin: null,
                     tiers: { quick: [], standard: [], advanced: [] },
+                    sets: [],
                     parked: 0,
                     waiting: [],
+                    held: [],
                     receipts: 0,
                   },
                 )
@@ -221,14 +224,14 @@ export function fakeTuiContext(options: {
             sessionModePatches.push(input)
             return Promise.resolve({ ok: true })
           },
-          "tier-request.get": (input: { sessionID: string }) => {
-            counts.tierRequestGets += 1
-            return options.failTierRequestGet
+          "route-request.get": (input: { sessionID: string }) => {
+            counts.routeRequestGets += 1
+            return options.failRouteRequestGet
               ? Promise.reject(new Error("boom"))
-              : Promise.resolve({ tier: options.tierRequest ?? null, sessionID: input.sessionID })
+              : Promise.resolve({ route: options.routeRequest ?? null, sessionID: input.sessionID })
           },
-          "tier-request.set": (input: { sessionID: string; tier: string | null }) => {
-            tierRequestPatches.push(input)
+          "route-request.set": (input: { sessionID: string; route: RouteRef | null }) => {
+            routeRequestPatches.push(input)
             return Promise.resolve({ ok: true })
           },
           events: {

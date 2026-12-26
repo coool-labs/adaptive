@@ -2,9 +2,10 @@
  * Unit scenarios for admission routing, one per decision kind and reason
  * (TASKS T-09). Fixtures in ./helpers.js.
  */
-// covers: ["ADP-002", "ADP-003", "ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028"]
+// covers: ["ADP-002", "ADP-003", "ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-066"]
 import { describe, expect, it } from "vitest"
 import { admit, schedulerHealthKey } from "../../../src/routing/scheduler/index.js"
+import type { SchedulerInput } from "../../../src/routing/scheduler/index.js"
 import type { ModelRef } from "../../../src/routing/work-unit/types.js"
 import type { Assessment } from "../../../src/health/resource-health/types.js"
 import { candidateOf, inputOf, keyOf, ref } from "./helpers.js"
@@ -12,12 +13,35 @@ import { candidateOf, inputOf, keyOf, ref } from "./helpers.js"
 describe("admit — routing defer passes through", () => {
   it("defers with the routing reason as detail", () => {
     const decision = admit(
-      inputOf({ routing: { kind: "defer", tier: "standard", reason: "tier-not-configured" } }),
+      inputOf({
+        routing: {
+          kind: "defer",
+          route: { kind: "tier", tier: "standard" },
+          reason: "tier-not-configured",
+        },
+      }),
     )
     expect(decision).toEqual({
       kind: "defer",
       reason: "routing-defer",
       detail: "tier-not-configured",
+    })
+  })
+
+  it("passes a set routing defer through with its reason", () => {
+    const decision = admit(
+      inputOf({
+        routing: {
+          kind: "defer",
+          route: { kind: "set", id: "review-depth" },
+          reason: "set-not-configured",
+        },
+      }),
+    )
+    expect(decision).toEqual({
+      kind: "defer",
+      reason: "routing-defer",
+      detail: "set-not-configured",
     })
   })
 })
@@ -30,7 +54,7 @@ describe("admit — pin routing", () => {
       inputOf({
         routing: { kind: "pin", model: pin },
         inventory: [candidateOf(pin), candidateOf(tierCandidate)],
-        tierCandidates: [tierCandidate],
+        candidates: [tierCandidate],
       }),
     )
     expect(decision).toEqual({
@@ -146,13 +170,13 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
       }),
     )
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
@@ -164,7 +188,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
         },
@@ -173,7 +197,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "rate-limited" }] },
     })
@@ -182,11 +206,11 @@ describe("admit — tier routing", () => {
   it("skips candidates missing from the inventory (inventory gate)", () => {
     const a = ref("p", "a")
     const b = ref("p", "b")
-    const decision = admit(inputOf({ inventory: [candidateOf(b)], tierCandidates: [a, b] }))
+    const decision = admit(inputOf({ inventory: [candidateOf(b)], candidates: [a, b] }))
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "not-in-inventory" }] },
     })
@@ -199,13 +223,13 @@ describe("admit — tier routing", () => {
       inputOf({
         demand: { tools: true },
         inventory: [candidateOf(a, { capabilities: { tools: false } }), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
       }),
     )
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "tool-use-unsupported" }] },
     })
@@ -217,14 +241,14 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         capacity: { [schedulerHealthKey(a)]: { exhausted: true, draining: false } },
       }),
     )
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "capacity-exhausted" }] },
     })
@@ -236,7 +260,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "blocked", reason: "draining", key: keyOf(a) },
         },
@@ -245,7 +269,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "draining" }] },
     })
@@ -257,14 +281,14 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         capacity: { [schedulerHealthKey(a)]: { exhausted: false, draining: true } },
       }),
     )
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "draining" }] },
     })
@@ -275,14 +299,14 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a)],
-        tierCandidates: [a],
+        candidates: [a],
         health: { [schedulerHealthKey(a)]: { kind: "available" } },
       }),
     )
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
@@ -294,7 +318,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: { [schedulerHealthKey(a)]: { kind: "available" } },
         capacity: { [schedulerHealthKey(a)]: { exhausted: false, draining: true } },
       }),
@@ -302,7 +326,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "fallback",
       evidence: { skipped: [{ ref: a, why: "draining" }] },
     })
@@ -314,7 +338,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
           [schedulerHealthKey(b)]: { kind: "blocked", reason: "draining", key: keyOf(b) },
@@ -324,7 +348,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "draining",
       evidence: { skipped: [{ ref: a, why: "rate-limited" }] },
     })
@@ -336,7 +360,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "probe", ticket: { id: "probe-7", key: keyOf(a) } },
           [schedulerHealthKey(b)]: { kind: "blocked", reason: "draining", key: keyOf(b) },
@@ -346,7 +370,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "probe",
       evidence: { skipped: [], probeId: "probe-7" },
     })
@@ -361,7 +385,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "probe", ticket: { id: "probe-7", key: keyOf(a) } },
         },
@@ -370,7 +394,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "probe",
       evidence: { skipped: [], probeId: "probe-7" },
     })
@@ -382,7 +406,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(b)]: { kind: "probe", ticket: { id: "probe-7", key: keyOf(b) } },
         },
@@ -391,7 +415,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
@@ -403,7 +427,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "blocked", reason: "draining", key: keyOf(a) },
           [schedulerHealthKey(b)]: { kind: "probe", ticket: { id: "probe-7", key: keyOf(b) } },
@@ -413,7 +437,7 @@ describe("admit — tier routing", () => {
     expect(decision).toEqual({
       kind: "apply",
       model: b,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "probe",
       evidence: { skipped: [{ ref: a, why: "draining" }], probeId: "probe-7" },
     })
@@ -424,7 +448,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a)],
-        tierCandidates: [a],
+        candidates: [a],
         health: {
           [schedulerHealthKey(a)]: { kind: "probe", ticket: { id: "probe-7", key: keyOf(a) } },
         },
@@ -444,7 +468,7 @@ describe("admit — tier routing", () => {
     const decision = admit(
       inputOf({
         inventory: [candidateOf(a), candidateOf(b)],
-        tierCandidates: [a, b],
+        candidates: [a, b],
         health: {
           [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
           [schedulerHealthKey(b)]: { kind: "blocked", reason: "breaker-open", key: keyOf(b) },
@@ -465,7 +489,7 @@ describe("admit — tier routing", () => {
       inputOf({
         demand: { tools: true },
         inventory: [candidateOf(a, { capabilities: { tools: false } })],
-        tierCandidates: [a, b],
+        candidates: [a, b],
       }),
     )
     expect(decision).toEqual({
@@ -476,17 +500,17 @@ describe("admit — tier routing", () => {
   })
 
   it("parks with no-candidates when the configured tier has an empty list", () => {
-    const decision = admit(inputOf({ tierCandidates: [] }))
+    const decision = admit(inputOf({ candidates: [] }))
     expect(decision).toEqual({ kind: "park", reason: "no-candidates" })
   })
 
   it("treats an absent health entry as ready (registry default)", () => {
     const a = ref("p", "a")
-    const decision = admit(inputOf({ inventory: [candidateOf(a)], tierCandidates: [a] }))
+    const decision = admit(inputOf({ inventory: [candidateOf(a)], candidates: [a] }))
     expect(decision).toEqual({
       kind: "apply",
       model: a,
-      tier: "standard",
+      route: { kind: "tier", tier: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
@@ -504,7 +528,7 @@ describe("admit — tier routing", () => {
     }
     const last = ref("p", "ready")
     inventory.push(candidateOf(last))
-    const decision = admit(inputOf({ inventory, tierCandidates: [...many, last], health }))
+    const decision = admit(inputOf({ inventory, candidates: [...many, last], health }))
     expect(decision.kind).toBe("apply")
     if (decision.kind !== "apply") {
       throw new Error("unreachable")
@@ -526,12 +550,140 @@ describe("admit — tier routing", () => {
       inventory.push(candidateOf(r))
       health[schedulerHealthKey(r)] = { kind: "blocked", reason, key: keyOf(r) }
     }
-    const decision = admit(inputOf({ inventory, tierCandidates: refs, health }))
+    const decision = admit(inputOf({ inventory, candidates: refs, health }))
     expect(decision).toEqual({
       kind: "park",
       reason: "all-blocked",
       detail: "rate-limited,breaker-open,unavailable",
     })
+  })
+})
+
+describe("admit — manual set routing (ADP-066)", () => {
+  const SET = "review-depth"
+
+  it("scans the set's configured candidates and applies the first ready one", () => {
+    const a = ref("p", "a")
+    const b = ref("p", "b")
+    const decision = admit(
+      inputOf({
+        routing: { kind: "set", id: SET, source: "set-request" },
+        inventory: [candidateOf(a), candidateOf(b)],
+        candidates: [a, b],
+      }),
+    )
+    expect(decision).toEqual({
+      kind: "apply",
+      model: a,
+      route: { kind: "set", id: SET },
+      reason: "preferred",
+      evidence: { skipped: [] },
+    })
+  })
+
+  it("falls back inside the set using the same candidate scan as a tier", () => {
+    const a = ref("p", "a")
+    const b = ref("p", "b")
+    const decision = admit(
+      inputOf({
+        routing: { kind: "set", id: SET, source: "set-request" },
+        inventory: [candidateOf(a), candidateOf(b)],
+        candidates: [a, b],
+        health: {
+          [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
+        },
+      }),
+    )
+    expect(decision).toEqual({
+      kind: "apply",
+      model: b,
+      route: { kind: "set", id: SET },
+      reason: "fallback",
+      evidence: { skipped: [{ ref: a, why: "rate-limited" }] },
+    })
+  })
+
+  it("treats a draining set candidate as the last resort, like a tier", () => {
+    const a = ref("p", "a")
+    const b = ref("p", "b")
+    const decision = admit(
+      inputOf({
+        routing: { kind: "set", id: SET, source: "set-request" },
+        inventory: [candidateOf(a), candidateOf(b)],
+        candidates: [a, b],
+        health: {
+          [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
+          [schedulerHealthKey(b)]: { kind: "blocked", reason: "draining", key: keyOf(b) },
+        },
+      }),
+    )
+    expect(decision).toEqual({
+      kind: "apply",
+      model: b,
+      route: { kind: "set", id: SET },
+      reason: "draining",
+      evidence: { skipped: [{ ref: a, why: "rate-limited" }] },
+    })
+  })
+
+  it("parks with no-candidates when the configured set has an empty list", () => {
+    const decision = admit(
+      inputOf({
+        routing: { kind: "set", id: SET, source: "set-request" },
+        candidates: [],
+      }),
+    )
+    expect(decision).toEqual({ kind: "park", reason: "no-candidates" })
+  })
+
+  it("parks a set with exactly the reason and detail a tier would give", () => {
+    const a = ref("p", "a")
+    const b = ref("p", "b")
+    const scenarios: Partial<SchedulerInput>[] = [
+      // Nothing configured.
+      { candidates: [] },
+      // Everything fails the gate or the inventory.
+      {
+        demand: { tools: true },
+        inventory: [candidateOf(a, { capabilities: { tools: false } })],
+        candidates: [a, b],
+      },
+      // Everything compatible is health-blocked.
+      {
+        inventory: [candidateOf(a), candidateOf(b)],
+        candidates: [a, b],
+        health: {
+          [schedulerHealthKey(a)]: { kind: "blocked", reason: "rate-limited", key: keyOf(a) },
+          [schedulerHealthKey(b)]: { kind: "blocked", reason: "breaker-open", key: keyOf(b) },
+        },
+      },
+      // Capacity exhaustion and health blocking together.
+      {
+        inventory: [candidateOf(a), candidateOf(b)],
+        candidates: [a, b],
+        health: {
+          [schedulerHealthKey(a)]: { kind: "available" },
+          [schedulerHealthKey(b)]: { kind: "blocked", reason: "rate-limited", key: keyOf(b) },
+        },
+        capacity: { [schedulerHealthKey(a)]: { exhausted: true, draining: false } },
+      },
+    ]
+    for (const scenario of scenarios) {
+      const tier = admit(
+        inputOf({
+          ...scenario,
+          routing: { kind: "tier", tier: "standard", source: "default" },
+        }),
+      )
+      const set = admit(
+        inputOf({
+          ...scenario,
+          routing: { kind: "set", id: SET, source: "set-request" },
+        }),
+      )
+      expect(tier.kind).toBe("park")
+      expect(set).toEqual(tier)
+    }
   })
 })
 

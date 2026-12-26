@@ -5,7 +5,7 @@ import {
   type AdaptiveEnv,
   type AdaptiveView,
 } from "@coool/adaptive-core/flow/controller"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
 import { proposeTiers, type ProposalModel } from "../ui/proposal.js"
@@ -13,13 +13,14 @@ import { migrateSettings } from "@coool/adaptive-core/state/settings/parse"
 import { buildStatus } from "@coool/adaptive-core/status"
 
 /** The shared tier editor writes a local draft; only the wizard commits it. */
-export async function editTierProposal(env: AdaptiveEnv, initial: SettingsV1): Promise<SettingsV1> {
+export async function editTierProposal(env: AdaptiveEnv, initial: Settings): Promise<Settings> {
   let draft = initial
   await runAdaptive(
     {
       copy: env.copy,
       view: env.view,
       models: env.models,
+      modelSets: false,
       api: {
         ...env.api,
         settings: () => Promise.resolve(draft),
@@ -35,6 +36,8 @@ export async function editTierProposal(env: AdaptiveEnv, initial: SettingsV1): P
               capacity: {},
               parked: 0,
               waiting: [],
+              held: [],
+              requestedRoutes: [],
               receipts: 0,
             }),
           ),
@@ -50,7 +53,7 @@ export interface OnboardingOptions {
   readonly api: Pick<AdaptiveApi, "settings" | "setSettings">
   readonly view: AdaptiveView
   readonly models: () => readonly ProposalModel[]
-  readonly edit: (draft: SettingsV1) => Promise<SettingsV1>
+  readonly edit: (draft: Settings) => Promise<Settings>
   readonly activate: () => Promise<boolean>
 }
 

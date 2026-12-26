@@ -11,8 +11,9 @@
  * persistence within the session), the pin flow with its menu and status-page
  * rendering, a full session turn through the fake provider, the per-session
  * mode override (Follow global select, override markers, effective-mode menu
- * title, global mode untouched), the per-session tier request (Follow
- * routing ladder, pinned-tier markers, clearing), the reconnect
+ * title, global mode untouched), the per-session route request (automatic
+ * ladder, pinned-route markers, clearing), a manual model set created, filled,
+ * routed and deleted from the menus, the reconnect
  * after the background service daemon dies, and dimension runs.
  *
  * Host facts (empirical, OpenCode 2.2.7):
@@ -32,7 +33,7 @@
  *   verified by re-reading the resulting state (menu descriptions, tier
  *   counts, editor rows) instead.
  */
-// covers: ["ADP-043", "ADP-054", "ADP-056"]
+// covers: ["ADP-043", "ADP-054", "ADP-056", "ADP-066", "ADP-067"]
 import { expect, step, test } from "@termwright/test"
 import type { TermwrightFixtures } from "@termwright/test"
 import { spawnSync } from "node:child_process"
@@ -764,7 +765,7 @@ test(
       await app.waitForText("Adaptive (observe)", { timeout: 15_000 })
     })
     await step("escape from the mode menu returns to the menu, not home", async () => {
-      // Mode is the third menu option (Status, Models, Mode, Tier, Pin, Receipts).
+      // Mode is the third menu option (Status, Models, Mode, This session, Pin, Receipts).
       await pressAll(app, ["ArrowDown", "ArrowDown"])
       await app.press("Enter")
       // The unified target select asks which mode to steer even on home.
@@ -1213,11 +1214,13 @@ async function openQuickEditor(app: TerminalApp): Promise<void> {
  * the second add in a seed journey can therefore start right here, because
  * "Add model…" is the highlighted first option again. The tier count is
  * verified where the journey next escapes to the tier list (`quick (N)`).
+ * `page` names the editor the save re-opens: a tier page (`Tier: <tier>`) or
+ * a manual set page (`Set: <label>`), which share the same row layout.
  */
 async function addHighlightedModel(
   app: TerminalApp,
   keys: string[],
-  tier: "quick" | "standard" | "advanced" = "quick",
+  page: "quick" | "standard" | "advanced" | { readonly set: string } = "quick",
   variant = /Variant: fake\/fake-model/,
 ): Promise<void> {
   await app.press("Enter")
@@ -1227,7 +1230,9 @@ async function addHighlightedModel(
   await app.press("Enter")
   await app.waitForText(variant, { timeout: 30_000 })
   await app.press("Enter")
-  await app.waitForText(`Tier: ${tier}`, { timeout: 30_000 })
+  await app.waitForText(typeof page === "string" ? `Tier: ${page}` : `Set: ${page.set}`, {
+    timeout: 30_000,
+  })
   await app.waitForQuiet({ quietMs: 500 })
 }
 
@@ -1511,31 +1516,31 @@ test(
 )
 
 test(
-  "a per-session tier request steers that session's menu and clears from the same menu",
+  "a per-session route request steers that session's menu and clears from the same menu",
   { timeout: 180_000 },
   async ({ termwright: tw, terminal }) => {
     const launched = await launchTui(tw, terminal)
     const app = launched.app
     await bootTui(launched)
     // A completed turn creates the session the command then runs inside —
-    // the tier request targets THIS session.
+    // the route request targets THIS session.
     await submitTurn(app, "say done")
-    await step("the tier menu lists the ladder option and every tier", async () => {
+    await step("the route menu lists the automatic option and every tier", async () => {
       await openAdaptiveMenu(app)
       await app.waitForText("Adaptive (observe)", { timeout: 30_000 })
       await chooseMainMenuItem(app, 3)
-      await app.waitForText("Follow routing ladder", { timeout: 30_000 })
+      await app.waitForText("Automatic (recommended)", { timeout: 30_000 })
       await app.waitForText("quick", { timeout: 15_000 })
       await app.waitForText("advanced", { timeout: 15_000 })
     })
-    await step("pinning standard marks the tier entry in the menu", async () => {
-      // Highlight starts on Follow routing ladder; standard is two rows down.
+    await step("pinning standard marks the route entry in the menu", async () => {
+      // Highlight starts on Automatic; standard is two rows down.
       await pressAll(app, ["ArrowDown", "ArrowDown"])
       await app.press("Enter")
       // The save is silent (the invitation dismissal was this dialog
-      // session's first save); the re-rendered main menu's Tier description
-      // is the evidence.
-      await app.waitForText("pinned to standard — steers this session", { timeout: 30_000 })
+      // session's first save); the re-rendered main menu's This session
+      // description is the evidence.
+      await app.waitForText("always standard — steers this session", { timeout: 30_000 })
     })
     await step("the pin survives closing and reopening the flow", async () => {
       await app.press("Escape")
@@ -1543,12 +1548,107 @@ test(
       await runAdaptiveCommand(app)
       await app.waitForText(MENU_TITLE, { timeout: 30_000 })
       await chooseMainMenuItem(app, 3)
-      await app.waitForText("standard (pinned)", { timeout: 30_000 })
+      await app.waitForText("Always standard (pinned)", { timeout: 30_000 })
     })
-    await step("clearing with Follow routing ladder restores the ladder description", async () => {
-      // Highlight already rests on Follow routing ladder (first row).
+    await step("clearing with Automatic restores the ladder description", async () => {
+      // Highlight already rests on Automatic (first row).
       await app.press("Enter")
-      await app.waitForText("not pinned — the routing ladder decides", { timeout: 30_000 })
+      await app.waitForText("automatic — the routing ladder decides", { timeout: 30_000 })
+    })
+    await step("escape back home", async () => {
+      await escapeToBase(app)
+    })
+    await app.close()
+    await closeLaunched(launched)
+  },
+)
+
+// Manual model sets (ADP-066/067) in the TUI: the models screen grows one row
+// per set after the three tiers and ends with "New model set…"; the set editor
+// is the tier editor plus "Rename set…" and a trailing "Delete set…", and the
+// "This session" route list adds one row per set after the tiers. Deleting a
+// set never reroutes its work: a live route request falls back to the
+// "(pinned) (missing)" ghost row instead of silently clearing.
+test(
+  "a model set is created, filled, routed and deleted from the TUI menus",
+  { timeout: 300_000 },
+  async ({ termwright: tw, terminal }) => {
+    const launched = await launchTui(tw, terminal)
+    const app = launched.app
+    await bootTui(launched)
+    // A completed turn creates the session "This session" then edits — sets
+    // are global, but the per-session route request needs a real session.
+    await submitTurn(app, "say done")
+    await step("create a set from the models screen", async () => {
+      await openAdaptiveMenu(app)
+      // Models is the second menu option; the screen lists the three tiers
+      // and the new-set row last, with the first tier highlighted.
+      await chooseMainMenuItem(app, 1)
+      await app.waitForText("quick (0)", { timeout: 60_000 })
+      await app.waitForText("New model set…", { timeout: 15_000 })
+      await pressAll(app, ["ArrowDown", "ArrowDown", "ArrowDown"])
+      await app.waitForQuiet({ quietMs: 200 })
+      await app.press("Enter")
+      await app.waitForText("Set name (for example: Opus only)", { timeout: 30_000 })
+      await app.type("Opus only")
+      await app.waitForQuiet({ quietMs: 200 })
+      await app.press("Enter")
+      await app.waitForText("Opus only (0)", { timeout: 30_000 })
+    })
+    await step("add a model to the set", async () => {
+      // The save reopens the models screen with the highlight back on the
+      // first tier; the set row sits after the three tiers.
+      await pressAll(app, ["ArrowDown", "ArrowDown", "ArrowDown"])
+      await app.press("Enter")
+      await app.waitForText("Set: Opus only", { timeout: 30_000 })
+      await app.waitForText("Add model…", { timeout: 15_000 })
+      await addHighlightedModel(app, ["f", "a", "k", "e"], { set: "Opus only" })
+      await app.waitForText(/fake\/fake-model\s/, { timeout: 15_000 })
+    })
+    await step("route this session to the set", async () => {
+      await app.press("Escape")
+      await app.waitForText("Opus only (1)", { timeout: 15_000 })
+      await app.press("Escape")
+      await app.waitForText(MENU_TITLE, { timeout: 15_000 })
+      // This session is the fourth menu option; the route list offers
+      // Automatic, the three tiers, then the set.
+      await chooseMainMenuItem(app, 3)
+      await app.waitForText("Opus only", { timeout: 30_000 })
+      await pressAll(app, ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowDown"])
+      await app.press("Enter")
+      await app.waitForText("always Opus only — steers this session", { timeout: 30_000 })
+    })
+    await step("the pinned set is marked in the route list", async () => {
+      await chooseMainMenuItem(app, 3)
+      await app.waitForText("Opus only (pinned)", { timeout: 30_000 })
+      await app.press("Escape")
+      await app.waitForText(MENU_TITLE, { timeout: 15_000 })
+    })
+    await step("delete the set from its editor", async () => {
+      await chooseMainMenuItem(app, 1)
+      await app.waitForText("Opus only (1)", { timeout: 60_000 })
+      await pressAll(app, ["ArrowDown", "ArrowDown", "ArrowDown"])
+      await app.press("Enter")
+      await app.waitForText("Set: Opus only", { timeout: 30_000 })
+      // Rows: "Add model…", the resource, "Rename set…", then "Delete set…".
+      await pressAll(app, ["ArrowDown", "ArrowDown", "ArrowDown"])
+      await app.press("Enter")
+      await app.waitForText('Delete "Opus only"?', { timeout: 30_000 })
+      await app.press("Enter")
+      // The delete reopens the models screen; only the three tiers remain.
+      await app.waitForText("quick (0)", { timeout: 30_000 })
+      await app.waitForQuiet({ quietMs: 500 })
+      expect(app.screen().text()).not.toContain("Opus only (1)")
+    })
+    await step("the session route survives as a pinned missing ghost", async () => {
+      // The deleted set is not silently cleared from the session: the route
+      // list names it as missing so the user can pick another route.
+      await app.press("Escape")
+      await app.waitForText(MENU_TITLE, { timeout: 15_000 })
+      await chooseMainMenuItem(app, 3)
+      await app.waitForText("opus-only (pinned) (missing)", { timeout: 30_000 })
+      await app.press("Escape")
+      await app.waitForText(MENU_TITLE, { timeout: 15_000 })
     })
     await step("escape back home", async () => {
       await escapeToBase(app)

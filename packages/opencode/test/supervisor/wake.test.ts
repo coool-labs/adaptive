@@ -57,7 +57,7 @@ function parkedSeed(attempts?: number): Record<string, unknown> {
       {
         id: "s1#1",
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         reason: "all-blocked",
         parkedAt: 5,
         ...(attempts === undefined ? {} : { attempts }),
@@ -167,7 +167,11 @@ describe("parked-work wake", () => {
     const status = await h.supervisor.status()
     expect(status.waiting).toEqual([
       // When the wake lands, not just when the quota resets.
-      { sessionID: "s1", tier: "standard", resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS },
+      {
+        sessionID: "s1",
+        route: { kind: "tier", tier: "standard" },
+        resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS,
+      },
     ])
 
     h.clock.now += QUOTA_WINDOW + WAKE_GRACE_MS
@@ -204,7 +208,7 @@ describe("parked-work wake", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -271,7 +275,11 @@ describe("parked-work wake", () => {
     ])
     // No instance hears the host yet, so its own wake is the one that resumes.
     expect((await restarted.status()).waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS },
+      {
+        sessionID: "s1",
+        route: { kind: "tier", tier: "standard" },
+        resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS,
+      },
     ])
     clock.now += QUOTA_WINDOW
     await scheduler.fire()
@@ -331,7 +339,7 @@ describe("parked-work wake", () => {
     await h.supervisor.updateSettings({ mode: "active" })
     expect(h.scheduler.pending().map((timer) => timer.delayMs)).toEqual([UNKNOWN_WAKE_MS])
     expect((await h.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: null },
+      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
     ])
     h.clock.now += UNKNOWN_WAKE_MS
     await h.scheduler.fire()
@@ -530,7 +538,11 @@ describe("parked-work wake", () => {
     const window = DEFAULT_HEALTH_CONFIG.defaultRateLimitWindowMs
     expect(h.scheduler.pending().map((timer) => timer.delayMs)).toEqual([window + WAKE_GRACE_MS])
     expect((await h.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: 1_000 + window + WAKE_GRACE_MS },
+      {
+        sessionID: "s1",
+        route: { kind: "tier", tier: "standard" },
+        resumeAt: 1_000 + window + WAKE_GRACE_MS,
+      },
     ])
   })
 
@@ -799,7 +811,7 @@ describe("parked-work wake", () => {
     const h = harness({ ledger: processLedger(holder) })
     await exhaustBoth(h)
     await h.supervisor.setSessionMode("s1", "off")
-    other.noteContinuation("s1", { tier: "standard" }, h.clock.now)
+    other.noteContinuation("s1", { route: { kind: "tier", tier: "standard" } }, h.clock.now)
     await h.supervisor.handleReport(PROMPT)
     expect(parseParkedPayload(storedParked(h.storage))).toHaveLength(1)
     // The next prompt is the user's own.
@@ -943,7 +955,11 @@ describe("parked-work wake", () => {
     // Regression: the sweep awaited each continuation's prompt call, which
     // stays open while the continued run works.
     const storage = activeStorage()
-    const record = { sessionID: "s1", tier: "standard", reason: "all-blocked" }
+    const record = {
+      sessionID: "s1",
+      route: { kind: "tier", tier: "standard" },
+      reason: "all-blocked",
+    }
     seed(storage, PARKED_KEY, {
       version: 1,
       parked: [
@@ -983,7 +999,7 @@ describe("parked-work wake", () => {
     const quiet = await seededHarness({ ledger: processLedger(holder) })
     quiet.clock.now = pump.clock.now
     expect((await quiet.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: due },
+      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: due },
     ])
 
     // A live instance with nothing armed: the resources' own time stands.
@@ -996,7 +1012,7 @@ describe("parked-work wake", () => {
       requestKind: "primary",
     })
     expect((await quiet.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: quiet.clock.now },
+      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: quiet.clock.now },
     ])
   })
 

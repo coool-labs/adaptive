@@ -1,13 +1,14 @@
 /**
- * Tier-editor view models (ADP-033): resource labels with clear health tags,
- * model search over the host's available models, variant picking, and pure
- * reorder/remove helpers. All functions are total and deterministic.
+ * Model-editor view models (ADP-033, ADP-066): resource labels with clear
+ * health tags, model search over the host's available models, variant
+ * picking, and pure reorder/remove helpers. The same resource editor serves
+ * the three automatic tiers and every manual model set. All functions are
+ * total and deterministic.
  */
 import type { ModelRef } from "../routing/work-unit/types.js"
-import { TIERS } from "../routing/tier-policy/types.js"
-import type { TierName } from "../routing/tier-policy/types.js"
-import type { StatusSnapshot, TierResourceStatus } from "../status.js"
-import type { SettingsV1 } from "../state/settings/index.js"
+import { TIERS, type RouteRef, type TierName } from "../routing/tier-policy/types.js"
+import type { ResourceStatus, SetStatus, StatusSnapshot } from "../status.js"
+import type { ModelSet, Settings } from "../state/settings/index.js"
 import type { SelectOption } from "./options.js"
 
 /** `provider/model` with an `@variant` suffix when pinned to one. */
@@ -20,7 +21,7 @@ export function resourceLabel(ref: ModelRef): string {
  * Unavailable-resource display: empty string when healthy, otherwise a
  * bracketed, comma-separated tag list (health, breaker, window).
  */
-export function healthTag(status: TierResourceStatus | undefined): string {
+export function healthTag(status: ResourceStatus | undefined): string {
   if (status === undefined) return ""
   const parts: string[] = []
   if (status.health !== "healthy") parts.push(status.health)
@@ -30,27 +31,50 @@ export function healthTag(status: TierResourceStatus | undefined): string {
   return parts.length === 0 ? "" : ` [${parts.join(", ")}]`
 }
 
-export type TierEditorChoice = { kind: "add" } | { kind: "resource"; index: number; ref: ModelRef }
-export function tierEditorOptions(
-  settings: SettingsV1,
-  tier: TierName,
-  status: StatusSnapshot | undefined,
+/** Short label for a route without catalog context (receipts, logs). */
+export function routeLabel(route: RouteRef): string {
+  return route.kind === "tier" ? route.tier : `set:${route.id}`
+}
+
+/** Human label for a route, resolving a set id to its current user label. */
+export function routeDisplayLabel(
+  route: RouteRef,
+  sets: readonly { readonly id: string; readonly label: string }[],
+): string {
+  if (route.kind === "tier") return route.tier
+  return sets.find((set) => set.id === route.id)?.label ?? `${route.id} (missing)`
+}
+
+export type ResourceEditorChoice =
+  { kind: "add" } | { kind: "resource"; index: number; ref: ModelRef }
+
+/** The shared resource list: Add model, then one row per resource in priority order. */
+export function resourceEditorOptions(
+  resources: readonly ModelRef[],
+  statuses: readonly ResourceStatus[] | undefined,
   modelSearchPlaceholder: string,
-): SelectOption<TierEditorChoice>[] {
-  const options: SelectOption<TierEditorChoice>[] = [
+): SelectOption<ResourceEditorChoice>[] {
+  const options: SelectOption<ResourceEditorChoice>[] = [
     { title: "Add model…", value: { kind: "add" }, description: modelSearchPlaceholder },
   ]
-  const tierStatus = status?.tiers[tier]
-  settings.tiers[tier].forEach((ref, index) => {
+  resources.forEach((ref, index) => {
     options.push({
-      title: `${resourceLabel(ref)}${healthTag(tierStatus?.[index])}`,
+      title: `${resourceLabel(ref)}${healthTag(statuses?.[index])}`,
       value: { kind: "resource", index, ref },
       description: "Move or remove",
     })
   })
-  // No "Back" row: Escape steps back out of the dialog (undefined pick →
-  // the editor loop re-shows the tier list).
+  // No "Back" row: Escape steps back out of the dialog.
   return options
+}
+
+export function tierEditorOptions(
+  settings: Settings,
+  tier: TierName,
+  status: StatusSnapshot | undefined,
+  modelSearchPlaceholder: string,
+): SelectOption<ResourceEditorChoice>[] {
+  return resourceEditorOptions(settings.tiers[tier], status?.tiers[tier], modelSearchPlaceholder)
 }
 
 export function tierMenuOptions(status: StatusSnapshot): SelectOption<TierName>[] {
@@ -64,6 +88,71 @@ export function tierMenuOptions(status: StatusSnapshot): SelectOption<TierName>[
         : resources.map((entry) => resourceLabel(entry.ref)).join(" · ")
     return { title: `${tier} (${String(resources.length)})`, value: tier, description }
   })
+}
+
+/**
+ * One row of the Models screen: an automatic tier, a manual set, or "new".
+ * `modelSets` is false on a tier-only host (Pi): it hides set rows and the
+ * "New model set" entry, which such a host's API would reject.
+ */
+export type ModelsMenuChoice =
+  { kind: "tier"; tier: TierName } | { kind: "set"; id: string } | { kind: "new-set" }
+
+export function modelsMenuOptions(
+  status: StatusSnapshot,
+  modelSets: boolean,
+): SelectOption<ModelsMenuChoice>[] {
+  const options: SelectOption<ModelsMenuChoice>[] = TIERS.map((tier) => {
+    const resources = status.tiers[tier]
+    return {
+      title: `${tier} (${String(resources.length)})`,
+      value: { kind: "tier" as const, tier },
+      description:
+        resources.length === 0
+          ? "automatic tier · empty — add models"
+          : `automatic tier · ${resources.map((entry) => resourceLabel(entry.ref)).join(" · ")}`,
+    }
+  })
+  if (!modelSets) return options
+  for (const set of status.sets) {
+    // A set deleted while its parked work still waits is visible in the status
+    // table (exists:false) so the wait can be explained, but it has no editor
+    // and no settings entry to open.
+    if (!set.exists) continue
+    options.push({
+      title: `${set.label} (${String(set.resources.length)})`,
+      value: { kind: "set", id: set.id },
+      description:
+        set.resources.length === 0
+          ? "your model set · empty — add models"
+          : `your model set · ${set.resources.map((entry) => resourceLabel(entry.ref)).join(" · ")}`,
+    })
+  }
+  options.push({
+    title: "New model set…",
+    value: { kind: "new-set" },
+    description: "a named list you choose for a session",
+  })
+  return options
+}
+
+export type SetEditorChoice = ResourceEditorChoice | { kind: "rename" } | { kind: "delete" }
+
+/** The manual-set page: resources plus rename/delete. */
+export function setEditorOptions(
+  set: ModelSet,
+  status: SetStatus | undefined,
+  modelSearchPlaceholder: string,
+): SelectOption<SetEditorChoice>[] {
+  return [
+    ...resourceEditorOptions(set.resources, status?.resources, modelSearchPlaceholder),
+    { title: "Rename set…", value: { kind: "rename" }, description: "the id stays stable" },
+    {
+      title: "Delete set…",
+      value: { kind: "delete" },
+      description: "parked work that references it is held, never rerouted",
+    },
+  ]
 }
 
 /** Structural summary of one real OpenCode model (built by the entry). */

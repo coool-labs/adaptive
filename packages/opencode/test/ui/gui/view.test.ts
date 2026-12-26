@@ -1,9 +1,9 @@
-// covers: ["ADP-034"]
+// covers: ["ADP-034", "ADP-066"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
-import type { StatusSnapshot, TierResourceStatus } from "../../../src/rpc.js"
+import type { ResourceStatus, StatusSnapshot } from "../../../src/rpc.js"
 import {
   DISCONNECTED_ROW_ID,
   footerChip,
@@ -23,8 +23,8 @@ function ref(providerID: string, id: string): ModelRef {
 function tierResource(
   providerID: string,
   id: string,
-  overrides: Partial<TierResourceStatus> = {},
-): TierResourceStatus {
+  overrides: Partial<ResourceStatus> = {},
+): ResourceStatus {
   return {
     ref: ref(providerID, id),
     health: "healthy",
@@ -42,8 +42,10 @@ function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
     ...overrides,
   }
@@ -79,6 +81,7 @@ describe("statusRows", () => {
         tiers: { ...snapshot().tiers, standard: [tierResource("prov", "a")] },
         parked: 2,
         waiting: [],
+        held: [],
         receipts: 7,
       }),
     )
@@ -97,6 +100,26 @@ describe("statusRows", () => {
     expect(rows.find((row) => row.id === "tier-standard")?.value).toBe("prov/a")
     expect(rows.find((row) => row.id === "parked")?.value).toBe("2")
     expect(rows.find((row) => row.id === "receipts")?.value).toBe("7")
+  })
+
+  it("renders manual set health and marks a deleted set as missing", () => {
+    const setResources = [{ ...tierResource("prov", "x"), ref: { providerID: "prov", id: "x" } }]
+    const rows = statusRows(
+      snapshot({
+        sets: [
+          { id: "opus", label: "Opus only", resources: setResources, exists: true },
+          { id: "gone", label: "gone", resources: [], exists: false },
+        ],
+      }),
+    )
+    expect(rows.find((row) => row.id === "set-opus")).toEqual({
+      id: "set-opus",
+      label: "Set Opus only",
+      value: "prov/x",
+    })
+    expect(rows.find((row) => row.id === "set-gone")?.value).toBe(
+      "missing — parked work or a session route references it",
+    )
   })
 
   it("keeps the health tag on tier resources", () => {
@@ -165,6 +188,13 @@ describe("properties", () => {
       usedPercent: fc.option(fc.integer({ min: 0, max: 100 }), { nil: null }),
       resetAt: fc.option(fc.nat(1_000_000), { nil: null }),
     })
+    const setArb = fc.record({
+      id: fc.string({ minLength: 1 }),
+      label: fc.string(),
+      resources: fc.array(resourceArb, { maxLength: 3 }),
+      exists: fc.boolean(),
+      configured: fc.boolean(),
+    })
     const snapArb = fc.record({
       mode: modeArb,
       pin: fc.option(refArb, { nil: null }),
@@ -173,8 +203,10 @@ describe("properties", () => {
         standard: fc.array(resourceArb, { maxLength: 3 }),
         advanced: fc.array(resourceArb, { maxLength: 3 }),
       }),
+      sets: fc.array(setArb, { maxLength: 2 }),
       parked: fc.nat(),
       waiting: fc.constant([]),
+      held: fc.constant([]),
       receipts: fc.nat(),
     })
     fc.assert(

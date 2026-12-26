@@ -1,4 +1,4 @@
-// covers: ["ADP-033", "ADP-034", "ADP-035", "ADP-036", "ADP-054", "ADP-055"]
+// covers: ["ADP-033", "ADP-034", "ADP-035", "ADP-036", "ADP-054", "ADP-055", "ADP-066", "ADP-067"]
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,7 +7,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { adaptiveRpc } from "../../src/rpc.js"
 import type { StatusSnapshot } from "../../src/rpc.js"
-import { rpc, startHost } from "../runtime-e2e/helpers.js"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import { rpc, rpcRaw, startHost } from "../runtime-e2e/helpers.js"
 import type { StartedHost } from "../runtime-e2e/helpers.js"
 import { StandIn, interceptRpc, loadBuiltBundle, loadSourcePlugin, mountPage } from "./standin.js"
 import type { GuiPlugin, Shown } from "./standin.js"
@@ -33,11 +34,11 @@ const located = (host: StartedHost) => {
     }),
     setMode: (sessionID: string, mode: "off" | "observe" | "active" | null) =>
       client["session-mode.set"]({ sessionID, mode }, at),
-    tier: async (sessionID: string) => ({
-      tier: (await client["tier-request.get"]({ sessionID }, at)).tier,
+    route: async (sessionID: string) => ({
+      route: (await client["route-request.get"]({ sessionID }, at)).route,
     }),
-    setTier: (sessionID: string, tier: "quick" | "standard" | "advanced" | null) =>
-      client["tier-request.set"]({ sessionID, tier }, at),
+    setRoute: (sessionID: string, route: RouteRef | null) =>
+      client["route-request.set"]({ sessionID, route }, at),
   }
 }
 
@@ -206,11 +207,12 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
     await host.settings.set({
       mode: "observe",
       tiers: EMPTY_TIERS,
+      sets: [],
       pin: null,
       inviteDismissed: true,
     })
     await located(main).setMode(sessionID, null)
-    await located(main).setTier(sessionID, null)
+    await located(main).setRoute(sessionID, null)
   })
 
   const installed: StandIn[] = []
@@ -274,7 +276,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         "Status",
         "Models",
         "Mode",
-        "Tier",
+        "This session",
         "Pin",
         "Receipts",
         "Health",
@@ -346,8 +348,8 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main)
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      const tiers = await gui.next("Tier")
-      expect(titles(tiers)).toEqual(["quick (0)", "standard (0)", "advanced (0)"])
+      const tiers = await gui.next("Models")
+      expect(titles(tiers)).toEqual(["quick (0)", "standard (0)", "advanced (0)", "New model set…"])
       tiers.choose("quick (0)")
       let page = await gui.next("Tier: quick")
       expect(titles(page)).toEqual(["Add model…"])
@@ -427,7 +429,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
 
       // Escape unwinds the editor one level at a time.
       page.dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
       expect(gui.toasts).toEqual([{ title: "Settings saved", variant: "success" }])
@@ -437,7 +439,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main)
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Models")).choose("standard (0)")
       ;(await gui.next("Tier: standard")).choose("Add model…")
       ;(await gui.next("Add model")).dismiss()
       ;(await gui.next("Tier: standard")).choose("Add model…")
@@ -446,7 +448,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await gui.next("Tier: standard")).choose("Add model…")
       ;(await gui.next("Add model")).dismiss()
       ;(await gui.next("Tier: standard")).dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
       expect(await rpc(main).settings.get()).toMatchObject({ tiers: EMPTY_TIERS })
@@ -457,7 +459,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main)
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Models")).choose("standard (0)")
       ;(await gui.next("Tier: standard")).choose("Add model…")
       const picker = await gui.next("Add model")
       expect(titles(picker)).toContain("fake/fake-model")
@@ -469,7 +471,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(titles(picker)).toContain("fake/fake-model")
       picker.press("Back")
       ;(await gui.next("Tier: standard")).press("Back")
-      ;(await gui.next("Tier")).press("Back")
+      ;(await gui.next("Models")).press("Back")
       ;(await gui.next("Adaptive (observe)")).press("Cancel")
       await gui.finished()
     })
@@ -479,12 +481,12 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main)
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("advanced (1)")
+      ;(await gui.next("Models")).choose("advanced (1)")
       const page = await gui.next("Tier: advanced")
       page.choose(titles(page)[1] ?? "")
       ;(await gui.next(/^Resource: /)).dismiss()
       ;(await gui.next("Tier: advanced")).dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
     })
@@ -613,47 +615,201 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
     })
   })
 
-  describe("tier request", () => {
-    it("explains that a tier request needs a session when on Home", async () => {
+  describe("route request", () => {
+    it("explains that a route request needs a session when on Home", async () => {
       const { gui, command } = installOn(main)
       gui.open(command)
       const menu = await gui.next("Adaptive (observe)")
-      expect(menu.options[3]?.description).toBe("pin a tier for the current session")
-      menu.choose("Tier")
+      expect(menu.options[3]?.description).toBe("automatic routing or a model set for this session")
+      menu.choose("This session")
       const alert = await gui.next("This session")
-      expect(alert.description).toContain("tier request")
+      expect(alert.description).toContain("inside a session")
       alert.ok()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
     })
 
-    it("pins and clears a tier for the session", async () => {
+    it("pins and clears a tier route for the session", async () => {
       const { gui, command } = installOn(main, { session: { id: sessionID } })
       gui.open(command)
       let menu = await gui.next("Adaptive (observe)")
-      expect(menu.options[3]?.description).toBe("not pinned — the routing ladder decides")
-      menu.choose("Tier")
-      let tier = await gui.next("This session's tier")
-      expect(titles(tier)).toEqual(["Follow routing ladder", "quick", "standard", "advanced"])
-      tier.choose("Follow routing ladder")
+      expect(menu.options[3]?.description).toBe("automatic — the routing ladder decides")
+      menu.choose("This session")
+      let route = await gui.next("This session's models")
+      expect(titles(route)).toEqual([
+        "Automatic (recommended)",
+        "Always quick",
+        "Always standard",
+        "Always advanced",
+      ])
+      route.choose("Automatic (recommended)")
       menu = await gui.next("Adaptive (observe)")
-      menu.choose("Tier")
-      ;(await gui.next("This session's tier")).choose("quick")
+      menu.choose("This session")
+      ;(await gui.next("This session's models")).choose("Always quick")
       menu = await gui.next("Adaptive (observe)")
-      expect(menu.options[3]?.description).toBe("pinned to quick — steers this session")
-      expect(await located(main).tier(sessionID)).toEqual({ tier: "quick" })
-      menu.choose("Tier")
-      tier = await gui.next("This session's tier")
-      expect(titles(tier)).toContain("quick (pinned)")
-      tier.choose("quick (pinned)")
-      ;(await gui.next("Adaptive (observe)")).choose("Tier")
-      ;(await gui.next("This session's tier")).choose("Follow routing ladder")
+      expect(menu.options[3]?.description).toBe("always quick — steers this session")
+      expect(await located(main).route(sessionID)).toEqual({
+        route: { kind: "tier", tier: "quick" },
+      })
+      menu.choose("This session")
+      route = await gui.next("This session's models")
+      expect(titles(route)).toContain("Always quick (pinned)")
+      route.choose("Always quick (pinned)")
+      ;(await gui.next("Adaptive (observe)")).choose("This session")
+      ;(await gui.next("This session's models")).choose("Automatic (recommended)")
       menu = await gui.next("Adaptive (observe)")
-      expect(await located(main).tier(sessionID)).toEqual({ tier: null })
-      menu.choose("Tier")
-      ;(await gui.next("This session's tier")).dismiss()
+      expect(await located(main).route(sessionID)).toEqual({ route: null })
+      menu.choose("This session")
+      ;(await gui.next("This session's models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
+    })
+  })
+
+  describe("model sets", () => {
+    it("creates a named set through the text prompt, routes a session with it and deletes it", async () => {
+      const { gui, command } = installOn(main, { session: { id: sessionID } })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Models")).choose("New model set…")
+      const prompt = await gui.next("New model set")
+      expect(prompt.kind).toBe("input")
+      expect(prompt.placeholder).toBe("Set name (for example: Opus only)")
+      prompt.fill("Opus only")
+      prompt.submit()
+      let models = await gui.next("Models")
+      expect(titles(models)).toContain("Opus only (0)")
+      expect(await rpc(main).settings.get()).toMatchObject({
+        sets: [{ id: "opus-only", label: "Opus only", resources: [] }],
+      })
+      models.choose("Opus only (0)")
+      const editor = await gui.next("Set: Opus only")
+      expect(titles(editor)).toEqual(["Add model…", "Rename set…", "Delete set…"])
+      editor.dismiss()
+      ;(await gui.next("Models")).dismiss()
+      ;(await gui.next("Adaptive (observe)")).choose("This session")
+      const routes = await gui.next("This session's models")
+      expect(titles(routes)).toContain("Opus only")
+      routes.choose("Opus only")
+      const menu = await gui.next("Adaptive (observe)")
+      expect(menu.options[3]?.description).toBe("always Opus only — steers this session")
+      expect(await located(main).route(sessionID)).toEqual({
+        route: { kind: "set", id: "opus-only" },
+      })
+      // Delete the set again so the shared host starts clean for other tests.
+      menu.choose("Models")
+      ;(await gui.next("Models")).choose("Opus only (0)")
+      ;(await gui.next("Set: Opus only")).choose("Delete set…")
+      ;(await gui.next("Delete set")).press("Delete")
+      models = await gui.next("Models")
+      expect(titles(models)).not.toContain("Opus only (0)")
+      models.dismiss()
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+      expect(await rpc(main).settings.get()).toMatchObject({ sets: [] })
+    })
+
+    it("renames a set while keeping its id stable", async () => {
+      await rpc(main).settings.set({
+        sets: [{ id: "opus-only", label: "Opus only", resources: [] }],
+      })
+      const { gui, command } = installOn(main)
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Models")).choose("Opus only (0)")
+      ;(await gui.next("Set: Opus only")).choose("Rename set…")
+      const rename = await gui.next("Rename set")
+      rename.fill("Opus pro")
+      rename.submit()
+      ;(await gui.next("Set: Opus pro")).dismiss()
+      ;(await gui.next("Models")).dismiss()
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+      expect(await rpc(main).settings.get()).toMatchObject({
+        sets: [{ id: "opus-only", label: "Opus pro" }],
+      })
+      // Leave the shared host clean for the tests that follow.
+      await rpc(main).settings.set({ sets: [] })
+    })
+
+    it("closes the set prompt with Back or Escape without creating anything", async () => {
+      const { gui, command } = installOn(main, { session: { id: sessionID } })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Models")).choose("New model set…")
+      ;(await gui.next("New model set")).dismiss()
+      ;(await gui.next("Models")).choose("New model set…")
+      ;(await gui.next("New model set")).escape()
+      await gui.finished()
+      expect(await rpc(main).settings.get()).toMatchObject({ sets: [] })
+    })
+
+    it("adds, orders and removes models inside a set", async () => {
+      await rpc(main).settings.set({
+        version: 2,
+        sets: [{ id: "opus", label: "Opus only", resources: [] }],
+      })
+      const { gui, command } = installOn(main, { session: { id: sessionID } })
+      gui.open(command)
+      ;(await gui.next("Adaptive (observe)")).choose("Models")
+      ;(await gui.next("Models")).choose("Opus only (0)")
+      let page = await gui.next("Set: Opus only")
+      expect(titles(page)).toEqual(["Add model…", "Rename set…", "Delete set…"])
+      page.choose("Add model…")
+      ;(await gui.next("Add model")).choose("fake/fake-model")
+      ;(await gui.next("Variant: fake/fake-model")).choose("@low")
+      page = await gui.next("Set: Opus only")
+      page.choose("Add model…")
+      ;(await gui.next("Add model")).choose("fake/fake-model-2")
+      ;(await gui.next("Variant: fake/fake-model-2")).choose("(model default)")
+      page = await gui.next("Set: Opus only")
+      expect(titles(page)).toHaveLength(5)
+      expect(await rpc(main).settings.get()).toMatchObject({
+        sets: [
+          {
+            id: "opus",
+            resources: [{ providerID: "fake", id: "fake-model", variant: "low" }, FAKE_TWO],
+          },
+        ],
+      })
+
+      // Rows are "Add model…", then one per resource in order, then the set
+      // actions. Resource rows start at index 1.
+      const labels = titles(page).slice(1, 3)
+      page.choose(labels[1] ?? "")
+      let resource = await gui.next(/^Resource: /)
+      expect(titles(resource)).toEqual(["Move to top", "Move up", "Move down", "Remove"])
+      resource.choose("Move to top")
+      page = await gui.next("Set: Opus only")
+      expect(await rpc(main).settings.get()).toMatchObject({
+        sets: [
+          {
+            id: "opus",
+            resources: [FAKE_TWO, { providerID: "fake", id: "fake-model", variant: "low" }],
+          },
+        ],
+      })
+
+      page.choose(titles(page)[1] ?? "")
+      resource = await gui.next(/^Resource: /)
+      resource.choose("Remove")
+      ;(await gui.next("Remove resource")).press("Remove")
+      page = await gui.next("Set: Opus only")
+      expect(titles(page)).toHaveLength(4)
+      expect(await rpc(main).settings.get()).toMatchObject({
+        sets: [
+          {
+            id: "opus",
+            resources: [{ providerID: "fake", id: "fake-model", variant: "low" }],
+          },
+        ],
+      })
+
+      page.dismiss()
+      ;(await gui.next("Models")).dismiss()
+      ;(await gui.next("Adaptive (observe)")).dismiss()
+      await gui.finished()
+      await rpc(main).settings.set({ sets: [] })
     })
   })
 
@@ -790,6 +946,42 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       }
     })
 
+    it("shows a set's models and marks it missing once a live route outlives the set", async () => {
+      await rpc(main).settings.set({
+        sets: [{ id: "ghost", label: "Ghost", resources: [FAKE] }],
+      })
+      const { page } = installOn(main)
+      const mounted = mountPage(page)
+      const rows = () =>
+        mounted.rows().map((row) => {
+          const title = typeof row.props["title"] === "string" ? row.props["title"] : ""
+          const description =
+            typeof row.props["description"] === "string" ? row.props["description"] : ""
+          return `${title} ${description}`
+        })
+      try {
+        await vi.waitFor(() => {
+          expect(rows()).toContain("Set Ghost fake/fake-model")
+        })
+
+        // A session routes to the set, then the user deletes it. The route
+        // request outlives the set, so the row must explain why that route no
+        // longer reaches a model instead of disappearing from the page.
+        await located(main).setRoute(sessionID, { kind: "set", id: "ghost" })
+        await rpc(main).settings.set({ sets: [] })
+        await vi.waitFor(() => {
+          // A deleted set has no label left to show, so the row falls back to the id.
+          expect(rows()).toContain(
+            "Set ghost missing — parked work or a session route references it",
+          )
+        })
+      } finally {
+        mounted.dispose()
+        await located(main).setRoute(sessionID, null)
+        await rpc(main).settings.set({ sets: [] })
+      }
+    })
+
     it("shows status, changes the mode through the server and lists receipts", async () => {
       const { page } = installOn(main)
       const mounted = mountPage(page)
@@ -890,8 +1082,8 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
           expect(mounted.modeValue()).toBe("observe")
         })
         gui.open(command)
-        ;(await gui.next("Adaptive (observe)")).choose("Tier")
-        ;(await gui.next("This session's tier")).dismiss()
+        ;(await gui.next("Adaptive (observe)")).choose("This session")
+        ;(await gui.next("This session's models")).dismiss()
         ;(await gui.next("Adaptive (observe)")).dismiss()
         await gui.finished()
       } finally {
@@ -939,7 +1131,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
       expect(calls).not.toContain("session-mode.get")
-      expect(calls).not.toContain("tier-request.get")
+      expect(calls).not.toContain("route-request.get")
       const mounted = mountPage(page)
       try {
         await vi.waitFor(() => {
@@ -995,25 +1187,25 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(await located(main).mode(sessionID)).toEqual({ mode: "active" })
     })
 
-    it("alerts when the server refuses a tier request", async () => {
+    it("alerts when the server refuses a route request", async () => {
       const client = interceptRpc(main.client, (method, call) =>
-        method === "tier-request.set" ? Promise.resolve(INVALID) : call(),
+        method === "route-request.set" ? Promise.resolve(INVALID) : call(),
       )
       const { gui, command } = installOn(main, { client, session: { id: sessionID } })
       gui.open(command)
-      ;(await gui.next("Adaptive (observe)")).choose("Tier")
-      ;(await gui.next("This session's tier")).choose("quick")
-      const alert = await gui.next("Invalid tier request")
+      ;(await gui.next("Adaptive (observe)")).choose("This session")
+      ;(await gui.next("This session's models")).choose("Always quick")
+      const alert = await gui.next("Invalid session route")
       expect(alert.description).toBe("bad one; bad two")
       alert.ok()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
-      expect(await located(main).tier(sessionID)).toEqual({ tier: null })
+      expect(await located(main).route(sessionID)).toEqual({ route: null })
     })
 
-    it("toasts when a session-mode or tier-request write cannot be sent", async () => {
+    it("toasts when a session-mode or route-request write cannot be sent", async () => {
       const client = interceptRpc(main.client, (method, call) =>
-        method === "session-mode.set" || method === "tier-request.set"
+        method === "session-mode.set" || method === "route-request.set"
           ? fail(new Error(`${method} refused`))
           : call(),
       )
@@ -1022,13 +1214,13 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await gui.next("Adaptive (observe)")).choose("Mode")
       ;(await gui.next("Operating mode")).choose("This session…")
       ;(await gui.next("This session's mode")).choose("active")
-      ;(await gui.next("Adaptive (observe)")).choose("Tier")
-      ;(await gui.next("This session's tier")).choose("quick")
+      ;(await gui.next("Adaptive (observe)")).choose("This session")
+      ;(await gui.next("This session's models")).choose("Always quick")
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
       expect(gui.toasts).toEqual([
         { title: "session-mode.set refused", variant: "error" },
-        { title: "tier-request.set refused", variant: "error" },
+        { title: "route-request.set refused", variant: "error" },
       ])
     })
 
@@ -1054,7 +1246,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         switch (method) {
           case "status.get":
             return fail({ message: "status down" })
-          case "tier-request.get":
+          case "route-request.get":
             return fail({ type: "rpc.timeout", retries: 1n })
           case "settings.get":
             settingsReads += 1
@@ -1069,10 +1261,10 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       gui.open(command)
       let menu = await gui.next("Adaptive (observe)")
       expect(menu.options[0]?.description).toBe("how every configured model is doing")
-      expect(menu.options[3]?.description).toBe("pin a tier for the current session")
+      expect(menu.options[3]?.description).toBe("automatic routing or a model set for this session")
       menu.choose("Status")
       menu = await gui.next("Adaptive (observe)")
-      menu.choose("Tier")
+      menu.choose("This session")
       menu = await gui.next("Adaptive (observe)")
       menu.choose("Models")
       menu = await gui.next("Adaptive (observe)")
@@ -1110,7 +1302,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main, { client })
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("quick (1)")
+      ;(await gui.next("Models")).choose("quick (1)")
       let page = await gui.next("Tier: quick")
       broken = true
       page.choose(titles(page)[1] ?? "")
@@ -1127,7 +1319,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       page = await gui.next("Tier: quick")
       broken = false
       page.dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
       expect(gui.toasts).toEqual([{ title: "Settings saved", variant: "success" }])
@@ -1145,13 +1337,13 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main, options)
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Models")).choose("standard (0)")
       ;(await gui.next("Tier: standard")).choose("Add model…")
       const picker = await gui.next("Add model")
       expect(picker.options).toEqual([])
       picker.dismiss()
       ;(await gui.next("Tier: standard")).dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
     })
@@ -1160,13 +1352,13 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main, { catalogPayload: { data: null } })
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Models")).choose("standard (0)")
       ;(await gui.next("Tier: standard")).choose("Add model…")
       const picker = await gui.next("Add model")
       expect(titles(picker)).toContain("fake/fake-model")
       picker.dismiss()
       ;(await gui.next("Tier: standard")).dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
     })
@@ -1188,7 +1380,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       const { gui, command } = installOn(main, { catalogPayload })
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).choose("standard (0)")
+      ;(await gui.next("Models")).choose("standard (0)")
       ;(await gui.next("Tier: standard")).choose("Add model…")
       const picker = await gui.next("Add model")
       expect(titles(picker)).toEqual(["fake/fake-model", "fake/fake-model-2"])
@@ -1197,7 +1389,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       expect(titles(variant)).toEqual(["(model default)", "@low"])
       variant.dismiss()
       ;(await gui.next("Tier: standard")).dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
     })
@@ -1281,7 +1473,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       table.press("Back")
       menu = await gui.next("Adaptive (observe)")
       menu.choose("Models")
-      ;(await gui.next("Tier")).choose("quick (3)")
+      ;(await gui.next("Models")).choose("quick (3)")
       const tier = await gui.next("Tier: quick")
       expect(titles(tier).slice(1)).toEqual([
         "fake/fake-model [rate_limited, windowed]",
@@ -1289,7 +1481,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         "opencode/big-pickle [half-open]",
       ])
       tier.dismiss()
-      ;(await gui.next("Tier")).dismiss()
+      ;(await gui.next("Models")).dismiss()
       ;(await gui.next("Adaptive (observe)")).dismiss()
       await gui.finished()
 
@@ -1532,9 +1724,13 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
 
         // Pinned to a model whose key was rejected, nothing says when the session can go on.
         const other = await host.client.session.create()
-        // Both instances route prompts, so both hear the tier request.
-        await rpc(host).tierRequest.set(other.id, "quick")
-        await project["tier-request.set"]({ sessionID: other.id, tier: "quick" }, at)
+        // Both instances route prompts, so both hear the route request.
+        const quickRoute: RouteRef = { kind: "tier", tier: "quick" }
+        const sent = await rpcRaw(host, "route-request.set", {
+          input: { sessionID: other.id, route: quickRoute },
+        })
+        expect(sent.ok).toBe(true)
+        await project["route-request.set"]({ sessionID: other.id, route: quickRoute }, at)
         await host.client.session.prompt({ sessionID: other.id, text: "use the quick model" })
         await vi.waitFor(
           async () => {
@@ -1574,7 +1770,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       ;(await gui.next("Operating mode")).press("Back")
       menu = await gui.next("Adaptive (observe)")
       menu.choose("Models")
-      ;(await gui.next("Tier")).press("Back")
+      ;(await gui.next("Models")).press("Back")
       menu = await gui.next("Adaptive (observe)")
       expect(gui.dialogOpens.filter((id) => id === "flow")).toHaveLength(before + 1)
       menu.press("Cancel")
@@ -1597,7 +1793,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
 
       gui.open(command)
       ;(await gui.next("Adaptive (observe)")).choose("Models")
-      ;(await gui.next("Tier")).press("Back")
+      ;(await gui.next("Models")).press("Back")
       ;(await gui.next("Adaptive (observe)")).press("Cancel")
       await gui.finished()
     })
@@ -1664,7 +1860,20 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
       })
       await located(main).setMode(sessionID, null)
 
-      await rpc(main).settings.set({ mode: "observe", tiers: EMPTY_TIERS, pin: null })
+      // A configured manual set counts as setup too (ADP-066): the chip must
+      // not tell a set-only host to run /adaptive for the first time.
+      await rpc(main).settings.set({
+        mode: "observe",
+        tiers: EMPTY_TIERS,
+        sets: [{ id: "opus", label: "Opus only", resources: [FAKE] }],
+        pin: null,
+      })
+      await vi.waitFor(() => {
+        expect(footer.text()).toContain("Adaptive · observe")
+        expect(footer.tree()?.props).not.toHaveProperty("tone")
+      })
+
+      await rpc(main).settings.set({ mode: "observe", tiers: EMPTY_TIERS, sets: [], pin: null })
       await vi.waitFor(() => {
         expect(footer.text()).toContain("Adaptive · run /adaptive to set up")
         expect(footer.tree()?.props["tone"]).toBe("warning")
@@ -1852,7 +2061,7 @@ describe.each(variants)("GUI /adaptive on a real host (%s)", (_name, load) => {
         const run = await gui.next("This session's parked work")
         run.choose("Resume now")
         const waiting = await gui.next("Parked work")
-        expect(waiting.description).toContain("No model in this tier is available yet")
+        expect(waiting.description).toContain("No model in this route is available yet")
         waiting.ok()
         menu = await gui.next("Adaptive (active)")
         // Cancel drops the wait entirely.

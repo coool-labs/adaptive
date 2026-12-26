@@ -1,7 +1,6 @@
 import type { AdaptiveApi } from "@coool/adaptive-core/flow/controller"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import { isTierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import { readSettings, updateSettings } from "../settings.js"
 import { readReceipts } from "../receipts.js"
@@ -61,21 +60,25 @@ export function controlApi(options: ControlOptions): AdaptiveApi {
       options.append(SESSION_ENTRY, { version: 1, mode })
       return { ok: true }
     },
-    tierRequest(id) {
+    routeRequest(id) {
       if (!validSession(id))
         return Promise.reject(
           new Error("Adaptive sessionID: this command belongs to another session"),
         )
-      return Promise.resolve(requestedTier(options.branch()))
+      const tier = requestedTier(options.branch())
+      return Promise.resolve(tier === null ? null : { kind: "tier", tier })
     },
-    setTierRequest(id, tier) {
+    setRouteRequest(id, route) {
       if (!validSession(id)) return Promise.resolve({ ok: false, errors: ["invalid sessionID"] })
-      if (tier !== null && !isTierName(tier))
+      // Pi's router still plans per tier; a manual model set has no route to
+      // adopt here yet (ADP-066 is OpenCode-only this release). Reject it
+      // rather than storing a route no admission would honour.
+      if (route !== null && route.kind !== "tier")
         return Promise.resolve({
           ok: false,
-          errors: ["invalid tier: expected quick, standard, advanced, or null"],
+          errors: ["model sets are not supported in Pi yet; expected a tier route or null"],
         })
-      options.append(SESSION_ENTRY, { version: 1, tier })
+      options.append(SESSION_ENTRY, { version: 1, tier: route === null ? null : route.tier })
       return Promise.resolve({ ok: true })
     },
   }

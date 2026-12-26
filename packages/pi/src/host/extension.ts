@@ -4,7 +4,7 @@ import { ESCALATION_TOOL_NAME } from "@coool/adaptive-core/execution/escalation/
 import { logFailOpen } from "@coool/adaptive-core/log"
 import type { Decision } from "@coool/adaptive-core/routing/scheduler/types"
 import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { ReceiptOutcome } from "@coool/adaptive-core/state/receipts/types"
 import { readPreferences } from "../preferences.js"
 import { attachReceiptOutcome, recordReceipt } from "../receipts.js"
@@ -34,7 +34,7 @@ import { adaptiveSurface, type HostSources } from "./adaptive.js"
 import { createStatusChip } from "./status-chip.js"
 
 export interface AdaptiveSources {
-  readonly settings: () => Promise<SettingsV1>
+  readonly settings: () => Promise<Settings>
   readonly capabilities: () => Promise<readonly ToolCapability[]>
   readonly newId: () => string
   readonly health: SharedHealth
@@ -105,7 +105,7 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
       at: sources.health.clock(),
       sessionID: info.session,
       unitID: info.unit,
-      tier: info.tier,
+      route: { kind: "tier", tier: info.tier },
       decision: info.decision,
     })
     if (info.decision.kind === "apply")

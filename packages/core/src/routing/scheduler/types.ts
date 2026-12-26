@@ -8,7 +8,7 @@
  * wrapper (`forMode`).
  */
 import type { ModelRef } from "../work-unit/types.js"
-import type { RoutingDecision, TierName } from "../tier-policy/types.js"
+import type { RouteRef, RoutingDecision, TierName } from "../tier-policy/types.js"
 import type { CandidateModel, Demand } from "../compatibility/types.js"
 import type { Assessment } from "../../health/resource-health/types.js"
 import type { CapacitySignals } from "../../health/capacity/types.js"
@@ -98,8 +98,8 @@ export interface ApplyEvidence {
 export interface ApplyDecision {
   readonly kind: "apply"
   readonly model: ModelRef
-  /** Required tier; `undefined` for pin routing (a pin is not a tier). */
-  readonly tier?: TierName | undefined
+  /** Required route; `undefined` for pin routing (a pin is not a route). */
+  readonly route?: RouteRef | undefined
   readonly reason: ApplyReason
   readonly evidence: ApplyEvidence
 }
@@ -190,8 +190,8 @@ export interface SchedulerInput {
   readonly demand: Demand
   /** Host inventory (adapter-normalized). Candidates absent here are unverifiable. */
   readonly inventory: readonly CandidateModel[]
-  /** Configured resources of the required tier, in user order (ADP-005). */
-  readonly tierCandidates: readonly ModelRef[]
+  /** Configured resources of the required route, in user order (ADP-005/066). */
+  readonly candidates: readonly ModelRef[]
   readonly health: Readonly<Record<string, Assessment>>
   readonly capacity: Readonly<Record<string, CapacitySignals>>
 }

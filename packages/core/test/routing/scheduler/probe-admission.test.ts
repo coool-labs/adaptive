@@ -30,7 +30,7 @@ function setup(tier = [A, B]) {
     }
     const input: SchedulerInput = inputOf({
       inventory: tier.map((model) => candidateOf(model)),
-      tierCandidates: tier,
+      candidates: tier,
       health,
     })
     return { decision: admit(input), tickets }
@@ -63,7 +63,7 @@ describe("a burst of admissions over one recovering resource", () => {
       expect(decision).toMatchObject({
         kind: "apply",
         model: B,
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         reason: "fallback",
       })
     }

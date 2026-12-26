@@ -1,23 +1,29 @@
-// covers: ["ADP-033"]
+// covers: ["ADP-033", "ADP-066"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 import {
   healthTag,
   modelPickerOptions,
+  modelsMenuOptions,
   moveResource,
   moveResourceToTop,
   removeResource,
+  resourceEditorOptions,
   resourceLabel,
+  routeDisplayLabel,
+  routeLabel,
+  setEditorOptions,
   tierEditorOptions,
   tierMenuOptions,
   variantOptions,
   type ModelSummary,
 } from "../../src/flow/tiers.js"
-import type { StatusSnapshot, TierResourceStatus } from "../../src/status.js"
+import type { ModelSet, Settings } from "../../src/state/settings/index.js"
+import { SETTINGS_VERSION, defaultSettings } from "../../src/state/settings/index.js"
 import type { ModelRef } from "../../src/routing/work-unit/types.js"
-import { defaultSettings, type SettingsV1 } from "../../src/state/settings/index.js"
+import type { ResourceStatus, SetStatus, StatusSnapshot } from "../../src/status.js"
 
-function tierResource(providerID: string, id: string): TierResourceStatus {
+function resourceStatus(providerID: string, id: string): ResourceStatus {
   return {
     ref: ref(providerID, id),
     health: "healthy",
@@ -33,6 +39,32 @@ function ref(providerID: string, id: string, variant?: string): ModelRef {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
 }
 
+function settings(overrides: Partial<Settings> = {}): Settings {
+  return {
+    version: SETTINGS_VERSION,
+    mode: "observe",
+    tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
+    pin: null,
+    agentTiers: {},
+    inviteDismissed: true,
+    ...overrides,
+  }
+}
+
+function modelSet(id: string, label: string, resources: readonly ModelRef[] = []): ModelSet {
+  return { id, label, resources }
+}
+
+function setStatus(set: ModelSet, resources: readonly ResourceStatus[]): SetStatus {
+  return {
+    id: set.id,
+    label: set.label,
+    resources,
+    exists: true,
+  }
+}
+
 describe("resourceLabel", () => {
   it("formats provider/model with an @variant suffix", () => {
     expect(resourceLabel(ref("prov", "m"))).toBe("prov/m")
@@ -41,7 +73,7 @@ describe("resourceLabel", () => {
 })
 
 describe("healthTag", () => {
-  const base: TierResourceStatus = {
+  const base: ResourceStatus = {
     ref: ref("p", "m"),
     health: "healthy",
     breaker: "closed",
@@ -67,18 +99,40 @@ describe("healthTag", () => {
   })
 })
 
+describe("route labels", () => {
+  it("routeLabel is the short, catalog-free form", () => {
+    expect(routeLabel({ kind: "tier", tier: "quick" })).toBe("quick")
+    expect(routeLabel({ kind: "set", id: "opus" })).toBe("set:opus")
+  })
+
+  it("routeDisplayLabel resolves a set id to its current user label", () => {
+    const sets = [modelSet("opus", "Opus only")]
+    expect(routeDisplayLabel({ kind: "tier", tier: "standard" }, sets)).toBe("standard")
+    expect(routeDisplayLabel({ kind: "set", id: "opus" }, sets)).toBe("Opus only")
+  })
+
+  it("routeDisplayLabel names a missing set instead of hiding the reference", () => {
+    expect(routeDisplayLabel({ kind: "set", id: "gone" }, [])).toBe("gone (missing)")
+    expect(routeDisplayLabel({ kind: "set", id: "gone" }, [modelSet("opus", "Opus")])).toBe(
+      "gone (missing)",
+    )
+  })
+})
+
 describe("tier menus", () => {
   it("tierMenuOptions shows per-tier counts", () => {
     const status: StatusSnapshot = {
       mode: "observe",
       pin: null,
       tiers: {
-        quick: [tierResource("p", "a")],
-        standard: [tierResource("p", "b"), tierResource("p", "c")],
+        quick: [resourceStatus("p", "a")],
+        standard: [resourceStatus("p", "b"), resourceStatus("p", "c")],
         advanced: [],
       },
+      sets: [],
       parked: 0,
       waiting: [],
+      held: [],
       receipts: 0,
     }
     expect(tierMenuOptions(status)).toEqual([
@@ -93,10 +147,9 @@ describe("tier menus", () => {
   })
 
   it("tierEditorOptions lists add, tagged resources, and back", () => {
-    const settings: SettingsV1 = {
-      ...defaultSettings(),
+    const config: Settings = settings({
       tiers: { ...defaultSettings().tiers, standard: [ref("prov", "a"), ref("prov", "b", "v")] },
-    }
+    })
     const status: StatusSnapshot = {
       mode: "observe",
       pin: null,
@@ -124,11 +177,13 @@ describe("tier menus", () => {
         ],
         advanced: [],
       },
+      sets: [],
       parked: 0,
       waiting: [],
+      held: [],
       receipts: 0,
     }
-    const options = tierEditorOptions(settings, "standard", status, "Search OpenCode models")
+    const options = tierEditorOptions(config, "standard", status, "Search OpenCode models")
     expect(options).toHaveLength(3)
     expect(options[0]?.title).toBe("Add model…")
     expect(options[1]?.title).toBe("prov/a [unavailable]")
@@ -137,12 +192,180 @@ describe("tier menus", () => {
   })
 
   it("tierEditorOptions works without a status snapshot", () => {
-    const settings: SettingsV1 = {
-      ...defaultSettings(),
+    const config: Settings = settings({
       tiers: { ...defaultSettings().tiers, quick: [ref("p", "m")] },
-    }
-    const options = tierEditorOptions(settings, "quick", undefined, "Search OpenCode models")
+    })
+    const options = tierEditorOptions(config, "quick", undefined, "Search OpenCode models")
     expect(options[1]?.title).toBe("p/m")
+  })
+})
+
+describe("models menu", () => {
+  it("lists the tiers, then every set, then the new-set row", () => {
+    const status: StatusSnapshot = {
+      mode: "observe",
+      pin: null,
+      tiers: {
+        quick: [resourceStatus("p", "a")],
+        standard: [],
+        advanced: [],
+      },
+      sets: [
+        {
+          id: "opus",
+          label: "Opus only",
+          resources: [resourceStatus("p", "b")],
+          exists: true,
+        },
+        { id: "cheap", label: "Cheap", resources: [], exists: true },
+      ],
+      parked: 0,
+      waiting: [],
+      held: [],
+      receipts: 0,
+    }
+    expect(modelsMenuOptions(status, true)).toEqual([
+      {
+        title: "quick (1)",
+        value: { kind: "tier", tier: "quick" },
+        description: "automatic tier · p/a",
+      },
+      {
+        title: "standard (0)",
+        value: { kind: "tier", tier: "standard" },
+        description: "automatic tier · empty — add models",
+      },
+      {
+        title: "advanced (0)",
+        value: { kind: "tier", tier: "advanced" },
+        description: "automatic tier · empty — add models",
+      },
+      {
+        title: "Opus only (1)",
+        value: { kind: "set", id: "opus" },
+        description: "your model set · p/b",
+      },
+      {
+        title: "Cheap (0)",
+        value: { kind: "set", id: "cheap" },
+        description: "your model set · empty — add models",
+      },
+      {
+        title: "New model set…",
+        value: { kind: "new-set" },
+        description: "a named list you choose for a session",
+      },
+    ])
+  })
+
+  it("skips a held deleted set that only the status table explains", () => {
+    const status: StatusSnapshot = {
+      mode: "active",
+      pin: null,
+      tiers: { quick: [], standard: [], advanced: [] },
+      sets: [
+        { id: "opus", label: "Opus only", resources: [], exists: true },
+        { id: "gone", label: "gone", resources: [], exists: false },
+      ],
+      parked: 1,
+      waiting: [],
+      held: [],
+      receipts: 0,
+    }
+    const options = modelsMenuOptions(status, true)
+    expect(options.map((option) => option.value)).toEqual([
+      { kind: "tier", tier: "quick" },
+      { kind: "tier", tier: "standard" },
+      { kind: "tier", tier: "advanced" },
+      { kind: "set", id: "opus" },
+      { kind: "new-set" },
+    ])
+  })
+
+  it("keeps the new-set row last even with no sets", () => {
+    const status: StatusSnapshot = {
+      mode: "observe",
+      pin: null,
+      tiers: { quick: [], standard: [], advanced: [] },
+      sets: [],
+      parked: 0,
+      waiting: [],
+      held: [],
+      receipts: 0,
+    }
+    const options = modelsMenuOptions(status, true)
+    expect(options).toHaveLength(4)
+    expect(options.at(-1)?.value).toEqual({ kind: "new-set" })
+  })
+
+  it("shows only the automatic tiers on a tier-only host", () => {
+    const status: StatusSnapshot = {
+      mode: "observe",
+      pin: null,
+      tiers: { quick: [], standard: [], advanced: [] },
+      sets: [{ id: "opus", label: "Opus only", resources: [], exists: true }],
+      parked: 0,
+      waiting: [],
+      held: [],
+      receipts: 0,
+    }
+    const options = modelsMenuOptions(status, false)
+    expect(options.map((option) => option.value)).toEqual([
+      { kind: "tier", tier: "quick" },
+      { kind: "tier", tier: "standard" },
+      { kind: "tier", tier: "advanced" },
+    ])
+    expect(options.map((option) => option.title)).not.toContain("Opus only (0)")
+    expect(options.map((option) => option.title)).not.toContain("New model set…")
+  })
+})
+
+describe("set editor", () => {
+  const set = modelSet("opus", "Opus only", [ref("prov", "a"), ref("prov", "b", "v")])
+
+  it("lists the resources, then rename and delete", () => {
+    const options = setEditorOptions(
+      set,
+      setStatus(set, [resourceStatus("prov", "a"), resourceStatus("prov", "b")]),
+      "Search OpenCode models",
+    )
+    expect(options.map((option) => option.title)).toEqual([
+      "Add model…",
+      "prov/a",
+      "prov/b@v",
+      "Rename set…",
+      "Delete set…",
+    ])
+    expect(options.map((option) => option.value)).toEqual([
+      { kind: "add" },
+      { kind: "resource", index: 0, ref: ref("prov", "a") },
+      { kind: "resource", index: 1, ref: ref("prov", "b", "v") },
+      { kind: "rename" },
+      { kind: "delete" },
+    ])
+    expect(options.at(-2)?.description).toBe("the id stays stable")
+    expect(options.at(-1)?.description).toBe(
+      "parked work that references it is held, never rerouted",
+    )
+  })
+
+  it("renders without a status snapshot and tags unhealthy resources", () => {
+    expect(setEditorOptions(set, undefined, "Search OpenCode models")[1]?.title).toBe("prov/a")
+    const unhealthy = setStatus(set, [
+      { ...resourceStatus("prov", "a"), health: "unavailable" },
+      resourceStatus("prov", "b"),
+    ])
+    expect(setEditorOptions(set, unhealthy, "Search OpenCode models")[1]?.title).toBe(
+      "prov/a [unavailable]",
+    )
+  })
+
+  it("shares the resource editor rows with the tier page", () => {
+    expect(
+      resourceEditorOptions(set.resources, undefined, "Search OpenCode models").map(
+        (option) => option.title,
+      ),
+    ).toEqual(["Add model…", "prov/a", "prov/b@v"])
   })
 })
 

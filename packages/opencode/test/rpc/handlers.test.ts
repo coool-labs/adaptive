@@ -1,11 +1,12 @@
-// covers: ["ADP-028", "ADP-036", "ADP-051", "ADP-054", "ADP-055"]
+// covers: ["ADP-028", "ADP-036", "ADP-051", "ADP-054", "ADP-055", "ADP-066", "ADP-067"]
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { adaptiveRpcHandlers, type AdaptiveRpcSource } from "../../src/rpc/handlers.js"
 import type { PatchResult, SettingsPatch } from "@coool/adaptive-core/state/settings/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/index"
+import type { Settings } from "@coool/adaptive-core/state/settings/index"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import { LOG_ERROR_LENGTH } from "@coool/adaptive-core/log"
 
 function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
@@ -20,7 +21,7 @@ function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
         ok: true,
         settings: {
           ...defaultSettings(),
-          mode: (patch as { mode?: SettingsV1["mode"] }).mode ?? defaultSettings().mode,
+          mode: (patch as { mode?: Settings["mode"] }).mode ?? defaultSettings().mode,
         },
       }),
     status: () =>
@@ -28,15 +29,17 @@ function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
         mode: "observe",
         pin: null,
         tiers: { quick: [], standard: [], advanced: [] },
+        sets: [],
         parked: 0,
         waiting: [],
+        held: [],
         receipts: 0,
       }),
     receipts: () => Promise.resolve([]),
     getSessionMode: () => Promise.resolve(null),
     setSessionMode: () => Promise.resolve(),
-    getTierRequest: () => Promise.resolve(null),
-    setTierRequest: () => Promise.resolve(),
+    getRouteRequest: () => Promise.resolve(null),
+    setRouteRequest: () => Promise.resolve(),
     ...overrides,
   }
 }
@@ -136,8 +139,10 @@ describe("adaptiveRpcHandlers", () => {
       mode: "active",
       pin: null,
       tiers: { quick: [], standard: [], advanced: [] },
+      sets: [],
       parked: 1,
       waiting: [],
+      held: [],
       receipts: 1,
     }
     const handlers = adaptiveRpcHandlers(
@@ -159,7 +164,7 @@ describe("adaptiveRpcHandlers", () => {
         status: () => Promise.reject(new Error("status unavailable")),
         receipts: () => Promise.reject(new Error("receipts unavailable")),
         getSessionMode: () => Promise.reject(new Error("modes unavailable")),
-        getTierRequest: () => Promise.reject(new Error("tiers unavailable")),
+        getRouteRequest: () => Promise.reject(new Error("routes unavailable")),
       }),
     )
     await expect(handlers["status.get"](undefined, callContext())).resolves.toEqual({
@@ -177,10 +182,10 @@ describe("adaptiveRpcHandlers", () => {
       message: "Error: modes unavailable",
     })
     await expect(
-      handlers["tier-request.get"]({ sessionID: "ses_1" }, callContext()),
+      handlers["route-request.get"]({ sessionID: "ses_1" }, callContext()),
     ).resolves.toEqual({
       type: "internal",
-      message: "Error: tiers unavailable",
+      message: "Error: routes unavailable",
     })
   })
 
@@ -193,7 +198,7 @@ describe("adaptiveRpcHandlers", () => {
         receipts: huge,
         resumeParked: huge,
         getSessionMode: huge,
-        getTierRequest: huge,
+        getRouteRequest: huge,
       }),
     )
     const results = [
@@ -202,7 +207,7 @@ describe("adaptiveRpcHandlers", () => {
       await handlers["receipts.list"](undefined, callContext()),
       await handlers["parked.resume"]({ sessionID: "s" }, callContext()),
       await handlers["session-mode.get"]({ sessionID: "s" }, callContext()),
-      await handlers["tier-request.get"]({ sessionID: "s" }, callContext()),
+      await handlers["route-request.get"]({ sessionID: "s" }, callContext()),
     ]
     for (const result of results) {
       const message = (result as unknown as { message: string }).message
@@ -280,13 +285,13 @@ describe("adaptiveRpcHandlers", () => {
       "parked.cancel",
       "parked.resume",
       "receipts.list",
+      "route-request.get",
+      "route-request.set",
       "session-mode.get",
       "session-mode.set",
       "settings.get",
       "settings.set",
       "status.get",
-      "tier-request.get",
-      "tier-request.set",
     ])
   })
 })
@@ -393,55 +398,111 @@ describe("adaptiveRpcHandlers: session-mode (ADP-054)", () => {
   })
 })
 
-describe("adaptiveRpcHandlers: tier-request (ADP-055)", () => {
+describe("adaptiveRpcHandlers: route-request (ADP-055/067)", () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
-  it("tier-request.get delegates to the source", async () => {
+  it("route-request.get delegates to the source", async () => {
     const spy = vi.fn((sessionID: string) =>
-      Promise.resolve(sessionID === "ses_1" ? ("advanced" as const) : null),
+      Promise.resolve<RouteRef | null>(
+        sessionID === "ses_1" ? { kind: "tier", tier: "advanced" } : null,
+      ),
     )
-    const handlers = adaptiveRpcHandlers(source({ getTierRequest: spy }))
+    const handlers = adaptiveRpcHandlers(source({ getRouteRequest: spy }))
     await expect(
-      handlers["tier-request.get"]({ sessionID: "ses_1" }, callContext()),
+      handlers["route-request.get"]({ sessionID: "ses_1" }, callContext()),
     ).resolves.toEqual({
-      tier: "advanced",
+      route: { kind: "tier", tier: "advanced" },
     })
     expect(spy).toHaveBeenCalledOnce()
     expect(spy.mock.calls[0]?.[0]).toBe("ses_1")
   })
 
-  it("tier-request.set stores the sticky tier and emits tier-request-changed on success", async () => {
+  it("route-request.set stores a sticky tier route and emits route-request-changed", async () => {
     const set = vi.fn(() => Promise.resolve())
     const emit = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: set }), emit)
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }), emit)
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: "advanced" }, callContext()),
-    ).resolves.toEqual({
-      ok: true,
-    })
-    expect(set).toHaveBeenCalledWith("ses_1", "advanced")
-    expect(emit).toHaveBeenCalledWith("tier-request-changed", { sessionID: "ses_1" })
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "tier", tier: "advanced" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: true })
+    expect(set).toHaveBeenCalledWith("ses_1", { kind: "tier", tier: "advanced" })
+    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
   })
 
-  it("clearing the request (null) delegates to setTierRequest and emits", async () => {
+  it("route-request.set stores a manual model set route (ADP-066)", async () => {
     const set = vi.fn(() => Promise.resolve())
     const emit = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: set }), emit)
+    const sets = [{ id: "opus-only", label: "Opus only", resources: [] }]
+    const handlers = adaptiveRpcHandlers(
+      source({
+        settings: () => Promise.resolve({ ...defaultSettings(), sets }),
+        setRouteRequest: set,
+      }),
+      emit,
+    )
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: null }, callContext()),
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "set", id: "opus-only" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: true })
+    expect(set).toHaveBeenCalledWith("ses_1", { kind: "set", id: "opus-only" })
+    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
+  })
+
+  it("rejects a set route that names no live set and writes nothing", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
+    await expect(
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "set", id: "missing" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: false, errors: ['route.id: no model set "missing"'] })
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it("fails open when the live-set check cannot read settings", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(
+      source({
+        settings: () => Promise.reject(new Error("unreadable")),
+        setRouteRequest: set,
+      }),
+    )
+    await expect(
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "set", id: "opus-only" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: false, errors: ["internal error"] })
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it("clearing the request (null) delegates to setRouteRequest and emits", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const emit = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }), emit)
+    await expect(
+      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
     ).resolves.toEqual({ ok: true })
     expect(set).toHaveBeenCalledWith("ses_1", null)
-    expect(emit).toHaveBeenCalledWith("tier-request-changed", { sessionID: "ses_1" })
+    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
   })
 
   it("rejects an out-of-bounds sessionID without calling the source", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: set }))
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
     for (const sessionID of ["", "x".repeat(129)]) {
       await expect(
-        handlers["tier-request.set"]({ sessionID, tier: "quick" }, callContext()),
+        handlers["route-request.set"](
+          { sessionID, route: { kind: "tier", tier: "quick" } },
+          callContext(),
+        ),
       ).resolves.toEqual({
         ok: false,
         errors: ["sessionID must be a non-empty string of at most 128 characters"],
@@ -452,13 +513,39 @@ describe("adaptiveRpcHandlers: tier-request (ADP-055)", () => {
 
   it("rejects an unknown tier without calling the source", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: set }))
+    const handlers = adaptiveRpcHandlers(
+      // A hostile or stale client can send anything; the gate narrows first.
+      source({ setRouteRequest: set }),
+    )
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: "bogus" }, callContext()),
+      handlers["route-request.set"](
+        {
+          sessionID: "ses_1",
+          route: { kind: "tier", tier: "bogus" } as unknown as RouteRef,
+        },
+        callContext(),
+      ),
     ).resolves.toEqual({
       ok: false,
-      errors: ["tier must be one of quick, standard, advanced or null"],
+      errors: ["route.tier must be one of quick, standard, advanced"],
     })
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it("rejects a set id the read path would drop without calling the source", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
+    for (const id of ["Opus Only", "opus_only", "x".repeat(65)]) {
+      await expect(
+        handlers["route-request.set"](
+          { sessionID: "ses_1", route: { kind: "set", id } },
+          callContext(),
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        errors: ["route.id must be a lowercase slug of at most 64 characters"],
+      })
+    }
     expect(set).not.toHaveBeenCalled()
   })
 
@@ -466,11 +553,14 @@ describe("adaptiveRpcHandlers: tier-request (ADP-055)", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     const emit = vi.fn(() => Promise.resolve())
     const handlers = adaptiveRpcHandlers(
-      source({ setTierRequest: () => Promise.reject(new Error("storage down")) }),
+      source({ setRouteRequest: () => Promise.reject(new Error("storage down")) }),
       emit,
     )
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: "quick" }, callContext()),
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "tier", tier: "quick" } },
+        callContext(),
+      ),
     ).resolves.toEqual({ ok: false, errors: ["internal error"] })
     expect(emit).not.toHaveBeenCalled()
     expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-set")
@@ -480,11 +570,11 @@ describe("adaptiveRpcHandlers: tier-request (ADP-055)", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     const emit = vi.fn(() => Promise.resolve())
     const handlers = adaptiveRpcHandlers(
-      source({ setTierRequest: () => Promise.reject(new Error("storage down")) }),
+      source({ setRouteRequest: () => Promise.reject(new Error("storage down")) }),
       emit,
     )
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: null }, callContext()),
+      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
     ).resolves.toEqual({ ok: false, errors: ["internal error"] })
     expect(emit).not.toHaveBeenCalled()
     expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-set")
@@ -492,20 +582,23 @@ describe("adaptiveRpcHandlers: tier-request (ADP-055)", () => {
 
   it("logs emit failures without losing the set result", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: () => Promise.resolve() }), () =>
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: () => Promise.resolve() }), () =>
       Promise.reject(new Error("emit boom")),
     )
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: null }, callContext()),
+      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
     ).resolves.toEqual({ ok: true })
     expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-emit")
   })
 
   it("succeeds without an emitter (emit is optional)", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setTierRequest: set }))
+    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
     await expect(
-      handlers["tier-request.set"]({ sessionID: "ses_1", tier: "standard" }, callContext()),
+      handlers["route-request.set"](
+        { sessionID: "ses_1", route: { kind: "tier", tier: "quick" } },
+        callContext(),
+      ),
     ).resolves.toEqual({ ok: true })
     expect(set).toHaveBeenCalledOnce()
   })

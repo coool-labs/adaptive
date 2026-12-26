@@ -47,11 +47,11 @@ function modeLine(prefix: string, mode: OperatingMode): string {
   return `${prefix} ${mode} — ${modeDescription(mode)}.`
 }
 
-/** One model as `provider/model (tier, health[, window, usage, pin])`. */
+/** One model as `provider/model (route, health[, window, usage, pin])`. */
 function modelLine(entry: ReturnType<typeof healthEntries>[number], pin: StatusSnapshot["pin"]) {
   const state = stateCell(entry.status, pin)
   const detail = state === "-" ? entry.status.health : `${entry.status.health}, ${state}`
-  return `${resourceLabel(entry.status.ref)} (${entry.tier}, ${detail})`
+  return `${resourceLabel(entry.status.ref)} (${entry.label}, ${detail})`
 }
 
 function statusLines(snapshot: StatusSnapshot): string[] {

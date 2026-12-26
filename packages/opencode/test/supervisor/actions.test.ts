@@ -98,7 +98,7 @@ function park(storage: KeyFailStorage, sessionID = "s1"): void {
       {
         id: `${sessionID}#1`,
         sessionID,
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         reason: "all-blocked",
         parkedAt: 5,
       },
@@ -208,6 +208,26 @@ it("doctor checks missing, disabled, tool-incompatible and available models", as
     "prov/missing (standard): model unavailable",
   ])
   expect(checks.some((check) => check.message.includes("tool calls unsupported"))).toBe(true)
+  const withSets = settingsJSON("active")
+  withSets["sets"] = [{ id: "solo", label: "Solo sets", resources: [A, { ...A, id: "gone" }] }]
+  const setStorage = activeStorage()
+  setStorage.data.set(SETTINGS_KEY, withSets)
+  const setSupervisor = makeSupervisor({
+    storage: setStorage,
+    session: new FakeSupervisorSession(),
+    infos: [makeInfo("prov", "a")],
+  })
+  const setChecks = await setSupervisor.doctor()
+  expect(setChecks).toContainEqual({
+    state: "ok",
+    message: "prov/a (Solo sets): available with tool support",
+  })
+  expect(setChecks).toContainEqual({
+    state: "error",
+    message: "prov/gone (Solo sets): model unavailable",
+    action: "Connect its provider or replace it in /adaptive → Models.",
+  })
+  setSupervisor.dispose()
   vi.spyOn(supervisor, "status").mockRejectedValue(new Error("SECRET"))
   Object.defineProperty(infos, "0", {
     get() {

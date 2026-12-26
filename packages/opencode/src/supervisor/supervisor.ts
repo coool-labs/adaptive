@@ -33,9 +33,9 @@ import type { InterruptReason } from "@coool/adaptive-core/routing/work-unit/int
 import { resolveRouting } from "@coool/adaptive-core/routing/tier-policy/resolve"
 import { isTierName, nextTier } from "@coool/adaptive-core/routing/tier-policy/types"
 import type {
+  RouteRequest,
   RoutingDecision,
   TierName,
-  TierRequest,
 } from "@coool/adaptive-core/routing/tier-policy/types"
 import {
   admit,
@@ -83,10 +83,13 @@ import type {
   ResourceKey,
 } from "@coool/adaptive-core/health/index"
 import { SettingsStore, SETTINGS_KEY } from "@coool/adaptive-core/state/settings/index"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/index"
+import type { Settings } from "@coool/adaptive-core/state/settings/index"
 import type { PatchResult, SettingsPatch } from "@coool/adaptive-core/state/settings/types"
 import { SessionModeStore, SESSION_MODES_KEY } from "@coool/adaptive-core/state/session-modes/index"
-import { TierRequestStore, TIER_REQUESTS_KEY } from "@coool/adaptive-core/state/tier-requests/index"
+import {
+  ROUTE_REQUESTS_KEY,
+  RouteRequestStore,
+} from "@coool/adaptive-core/state/route-requests/index"
 import { ReceiptStore, RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/index"
 import type {
   Receipt,
@@ -137,11 +140,35 @@ import type {
 } from "./types.js"
 import { CODEX_PROVIDER_ID } from "./types.js"
 
-import { TIERS, type RequestKind } from "@coool/adaptive-core/routing/tier-policy/types"
+import {
+  TIERS,
+  type RequestKind,
+  type RouteRef,
+} from "@coool/adaptive-core/routing/tier-policy/types"
 
 /** Which tiers currently have configured resources (ADP-005). */
-function configuredTiers(settings: SettingsV1): TierName[] {
+function configuredTiers(settings: Settings): TierName[] {
   return TIERS.filter((tier) => settings.tiers[tier].length > 0)
+}
+
+/** Which manual model sets currently have configured resources (ADP-066). */
+function configuredSets(settings: Settings): string[] {
+  return settings.sets.filter((set) => set.resources.length > 0).map((set) => set.id)
+}
+
+/**
+ * The ordered resources a route names. A deleted set yields none — the route
+ * then behaves exactly like an unconfigured tier: admission defers and parked
+ * work is held, never rerouted to another tier or set (ADP-066/068).
+ */
+function routeResources(settings: Settings, route: RouteRef): readonly ModelRef[] {
+  if (route.kind === "tier") return settings.tiers[route.tier]
+  return settings.sets.find((set) => set.id === route.id)?.resources ?? []
+}
+
+/** Whether a route still has anything to route to. */
+function routeConfigured(settings: Settings, route: RouteRef): boolean {
+  return routeResources(settings, route).length > 0
 }
 
 function withoutHealth(records: readonly ResourceRecord[], model: ModelRef): ResourceRecord[] {
@@ -154,6 +181,11 @@ function interruptReason(reason: string): InterruptReason | undefined {
   return (INTERRUPT_REASONS as readonly string[]).includes(reason)
     ? (reason as InterruptReason)
     : undefined
+}
+
+/** Untrusted host payloads are read field-by-field, never indexed blindly. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -213,7 +245,7 @@ export class Supervisor {
    * the budget at each step. A fresh user prompt starts a new task.
    */
   readonly #escalations = new Map<string, number>()
-  readonly #admissionTiers = new Map<string, TierName>()
+  readonly #admissionRoutes = new Map<string, RouteRef>()
   /** Recorded escalation-tool requests per unit (ADP-015 agent self-reports). */
   readonly #escalationEvidence = new Map<string, EscalationEvidence[]>()
   /** Last agent observed per session (role-hint routing evidence, ADP-002). */
@@ -224,16 +256,24 @@ export class Supervisor {
   readonly #agents = new Map<string, string>()
   /** Child session → spawning session, bounded like the agent hints. */
   readonly #parents = new Map<string, string>()
+  /**
+   * Sessions already asked the host for a parent link. A miss is cached too:
+   * a root session must not cost one host read per report.
+   */
+  readonly #parentProbes = new Set<string>()
+  /** Bound on the ancestor walk (ADP-068): a subagent tree is shallow. */
+  static readonly MAX_PARENT_DEPTH = 8
   /** Orchestrators that already carry the standing subagent note. */
   readonly #instructedParents = new Set<string>()
   /**
-   * The user's sticky per-session tier request (control surface): it steers
+   * The user's sticky per-session route request (control surface): it steers
    * the session's next and following admissions until cleared or the session
-   * dies. Persisted like the session-mode overrides: the host's double plugin
+   * dies. A request names a capability tier or a manual model set (ADP-067).
+   * Persisted like the session-mode overrides: the host's double plugin
    * instance (hooks vs RPC) must not strand a request on the instance that
    * never routes.
    */
-  readonly #tierRequests: TierRequestStore
+  readonly #routeRequests: RouteRequestStore
   /**
    * Agent-declared tier requests (the adaptive_tier tool): one-shot, in
    * memory only. A declaration applies to the session's next new-unit
@@ -344,9 +384,9 @@ export class Supervisor {
    * open. Consumed by execution-started, which then skips re-routing (the
    * model is already applied to the very turn that triggered admission).
    */
-  readonly #promptAdmission = new Map<string, { tier?: TierName; continuation?: true }>()
+  readonly #promptAdmission = new Map<string, { route?: RouteRef; continuation?: true }>()
   /**
-   * Tier intent for an owned continuation (retry recovery, escalation,
+   * Route intent for an owned continuation (retry recovery, escalation,
    * parked resume) set before its prompt is delivered. The continuation's
    * prompt hook re-arms the prompt-admission marker from this so the
    * continuation's execution-started skips re-routing — a fresh admission
@@ -354,7 +394,7 @@ export class Supervisor {
    * (a switch only lands on the next turn). Cleared when the continuation
    * unit opens, its prompt is rejected, or the session dies.
    */
-  readonly #continuationTiers = new Map<string, TierName>()
+  readonly #continuationRoutes = new Map<string, RouteRef>()
   /**
    * Parked-work wake (ADP-024): idle only follows successful work, so when a
    * whole tier is blocked one timer stands in for the safe boundary at the
@@ -402,7 +442,7 @@ export class Supervisor {
    * by MAX_PARKED_ATTEMPTS. Cleared on success or a fresh user prompt.
    */
   readonly #resumeCycles = new Map<string, number>()
-  readonly #ready: Promise<SettingsV1>
+  readonly #ready: Promise<Settings>
   readonly #ops: ReturnType<typeof sessionOps>
 
   constructor(options: SupervisorOptions) {
@@ -424,8 +464,8 @@ export class Supervisor {
       storageSeam(SESSION_MODES_KEY, options.storage),
       options.clock,
     )
-    this.#tierRequests = new TierRequestStore(
-      storageSeam(TIER_REQUESTS_KEY, options.storage),
+    this.#routeRequests = new RouteRequestStore(
+      storageSeam(ROUTE_REQUESTS_KEY, options.storage),
       options.clock,
     )
     this.#ops = sessionOps(options.session, {
@@ -439,11 +479,14 @@ export class Supervisor {
       beforePrompt: (sessionID) => {
         // The other plugin instance may be the one that hears this prompt:
         // the ledger lets it recognize the continuation as Adaptive's.
-        const tier = this.#continuationTiers.get(sessionID)
+        const route = this.#continuationRoutes.get(sessionID)
         const cycles = this.#resumeCycles.get(sessionID)
         options.ledger.noteContinuation(
           sessionID,
-          { ...(tier === undefined ? {} : { tier }), ...(cycles === undefined ? {} : { cycles }) },
+          {
+            ...(route === undefined ? {} : { route }),
+            ...(cycles === undefined ? {} : { cycles }),
+          },
           options.clock(),
         )
         this.#continuationPending.add(sessionID)
@@ -467,7 +510,7 @@ export class Supervisor {
             // The continuation's tier intent dies with it — no episode will
             // open to carry it. The other instance's view of it goes too.
             this.#continuationPending.delete(sessionID)
-            this.#continuationTiers.delete(sessionID)
+            this.#continuationRoutes.delete(sessionID)
             options.ledger.withdrawContinuation(sessionID)
           }
         } else {
@@ -477,7 +520,7 @@ export class Supervisor {
     })
     // Durable state loads before the first report is handled: a later load
     // must never clobber decisions recorded in the meantime.
-    const loadState = async (): Promise<SettingsV1> => {
+    const loadState = async (): Promise<Settings> => {
       // Captured before the read: a write landing while this load is in
       // flight leaves the revision newer than the ring and forces a reload.
       const receiptsRevision = options.ledger.receiptRevision()
@@ -519,7 +562,7 @@ export class Supervisor {
       // Tier requests hydrate the same way: a tier request recorded through
       // the host's other plugin instance (or before a restart) must still
       // steer this instance's admissions.
-      await this.#tierRequests.load()
+      await this.#routeRequests.load()
       await this.#capacityStore.load()
       const loaded = await this.#settings.load()
       this.#steeringRevision = options.ledger.steeringRevision()
@@ -548,7 +591,7 @@ export class Supervisor {
   }
 
   /** Settings as of the latest load/patch (awaits the constructor load). */
-  async #ensureSettings(): Promise<SettingsV1> {
+  async #ensureSettings(): Promise<Settings> {
     await this.#ready
     await this.#refreshSteering()
     return this.#settings.get()
@@ -570,17 +613,101 @@ export class Supervisor {
     await this.#options.ledger.steeringFlush()
     const revision = this.#options.ledger.steeringRevision()
     if (revision === this.#steeringRevision) return
-    await Promise.all([this.#settings.load(), this.#sessionModes.load(), this.#tierRequests.load()])
+    await Promise.all([
+      this.#settings.load(),
+      this.#sessionModes.load(),
+      this.#routeRequests.load(),
+    ])
     this.#steeringRevision = revision
   }
 
   /**
-   * The session's effective operating mode (ADP-054): its per-session
-   * override when one is set, else the global mode. Every session-scoped
-   * supervision decision consults this instead of `settings.mode` directly.
+   * The session's effective operating mode (ADP-054, ADP-068): its own
+   * per-session override when one is set, else the nearest ancestor's, else
+   * the global mode. Every session-scoped supervision decision consults this
+   * instead of `settings.mode` directly — a subagent session therefore stays
+   * under whatever the orchestrating session chose.
    */
-  #modeFor(sessionID: string, settings: SettingsV1): OperatingMode {
-    return this.#sessionModes.get(sessionID) ?? settings.mode
+  #modeFor(sessionID: string, settings: Settings): OperatingMode {
+    const own = this.#sessionModes.get(sessionID)
+    if (own !== null) return own
+    for (const parent of this.#parentChain(sessionID)) {
+      const inherited = this.#sessionModes.get(parent)
+      if (inherited !== null) return inherited
+    }
+    return settings.mode
+  }
+
+  /**
+   * The session's effective route request (ADP-067/068): its own sticky
+   * request when it has one, else the nearest ancestor's. Resolution happens
+   * at each admission, so clearing the parent's request takes effect at the
+   * child's next safe boundary.
+   */
+  #routeRequestFor(sessionID: string): RouteRef | null {
+    const own = this.#routeRequests.get(sessionID)
+    if (own !== null) return own
+    for (const parent of this.#parentChain(sessionID)) {
+      const inherited = this.#routeRequests.get(parent)
+      if (inherited !== null) return inherited
+    }
+    return null
+  }
+
+  /**
+   * The session's ancestors, nearest first. Bounded and cycle-safe: a
+   * corrupted or self-referential link can neither loop nor walk a whole
+   * session tree.
+   */
+  #parentChain(sessionID: string): readonly string[] {
+    const chain: string[] = []
+    let current = this.#parents.get(sessionID)
+    while (current !== undefined && chain.length < Supervisor.MAX_PARENT_DEPTH) {
+      if (current === sessionID || chain.includes(current)) break
+      chain.push(current)
+      current = this.#parents.get(current)
+    }
+    return chain
+  }
+
+  /**
+   * Learn a session's parent from the host when no live report has told us
+   * yet (a child created before this process started). Best effort and
+   * bounded: the link cache is a hint, and a failed read only means the child
+   * resolves to the global mode and ladder.
+   */
+  async #seedParent(sessionID: string): Promise<void> {
+    // Walk from the reported session toward the root so a grandchild whose
+    // intermediate ancestor was never named by a live report still inherits
+    // that ancestor's mode and route. Bounded by the same depth as
+    // #parentChain and by the shared probe cap.
+    const seen = new Set<string>()
+    let current = sessionID
+    // Seed exactly as many links as #parentChain may follow; `seen` makes a
+    // corrupted cyclic link terminate instead of re-probing the same session.
+    for (let links = 0; links < Supervisor.MAX_PARENT_DEPTH; links += 1) {
+      if (seen.has(current)) return
+      seen.add(current)
+      const known = this.#parents.get(current)
+      if (known !== undefined) {
+        current = known
+        continue
+      }
+      if (this.#parentProbes.has(current)) return
+      if (this.#parentProbes.size >= Supervisor.MAX_AGENT_HINTS) return
+      this.#parentProbes.add(current)
+      let parentID: unknown
+      try {
+        const session: unknown = await this.#options.session.get({ sessionID: current })
+        parentID = isRecord(session) ? session["parentID"] : undefined
+      } catch (error) {
+        logFailOpen("parent-link", error)
+        return
+      }
+      if (typeof parentID !== "string" || parentID === "") return
+      this.#parents.set(current, parentID)
+      current = parentID
+    }
   }
 
   // ---------- public entry points (never throw — fail-open, ADP-031) ----------
@@ -629,7 +756,7 @@ export class Supervisor {
    * A standing settings pin is explicit manual intent as well (ADP-002):
    * honoring it does not fight the pick, so suppression is skipped there.
    */
-  #manuallySelected(sessionID: string, settings: SettingsV1): boolean {
+  #manuallySelected(sessionID: string, settings: Settings): boolean {
     return settings.pin === null && this.#manualSelections.has(sessionID)
   }
 
@@ -640,7 +767,7 @@ export class Supervisor {
    * takes over instead (the pick is re-honored only if the user picks again).
    * Uses the non-mutating evaluation, never a probe admission.
    */
-  #manualSuppressionHolds(sessionID: string, settings: SettingsV1): boolean {
+  #manualSuppressionHolds(sessionID: string, settings: Settings): boolean {
     if (!this.#manuallySelected(sessionID, settings)) return false
     const current = this.#tracker.lastModel(sessionID)?.model
     if (current === undefined) return true
@@ -658,6 +785,7 @@ export class Supervisor {
     this.#markLive()
     try {
       const settings = await this.#ensureSettings()
+      await this.#seedParent(input.sessionID)
       if (this.#modeFor(input.sessionID, settings) === "off") return
       await this.#handleRetry(input, settings)
     } catch (error) {
@@ -711,24 +839,24 @@ export class Supervisor {
     return tier
   }
 
-  /** The session's tier request, or `null` when it follows the routing ladder. */
-  async getTierRequest(sessionID: string): Promise<TierName | null> {
+  /** The session's route request, or `null` when it follows the routing ladder. */
+  async getRouteRequest(sessionID: string): Promise<RouteRef | null> {
     await this.#ready
     await this.#refreshSteering()
     // A fire-and-forget note may still be in the queue: flush before reading.
-    await this.#tierRequests.flush()
-    return this.#tierRequests.get(sessionID)
+    await this.#routeRequests.flush()
+    return this.#routeRequests.get(sessionID)
   }
 
   /**
-   * Set or clear the session's sticky tier request (the user control
-   * surface). A non-null tier persists like a session-mode override; `null`
+   * Set or clear the session's sticky route request (the user control
+   * surface). A non-null route persists like a session-mode override; `null`
    * clears it. Either way the user's explicit steering clears a pending agent
    * one-shot.
    */
-  async setTierRequest(sessionID: string, tier: TierName | null): Promise<void> {
+  async setRouteRequest(sessionID: string, route: RouteRef | null): Promise<void> {
     await this.#ready
-    await this.#options.ledger.steeringOperation(() => this.#tierRequests.set(sessionID, tier))
+    await this.#options.ledger.steeringOperation(() => this.#routeRequests.set(sessionID, route))
     this.#options.ledger.noteSteeringWrite()
     this.#agentTierRequests.delete(sessionID)
     // Steering through the control surface is the user asking Adaptive back.
@@ -738,7 +866,7 @@ export class Supervisor {
   // ---------- state API for the control surfaces (ADP-033/034/036) ----------
 
   /** Current settings (awaits the constructor load). */
-  async settings(): Promise<SettingsV1> {
+  async settings(): Promise<Settings> {
     return this.#ensureSettings()
   }
 
@@ -800,30 +928,32 @@ export class Supervisor {
     try {
       const settings = await this.#ensureSettings()
       const inventory = await listCandidates(this.#options.model)
-      for (const tier of TIERS) {
-        for (const ref of settings.tiers[tier]) {
-          const candidate = inventory.find(
-            (model) =>
-              model.providerID === ref.providerID &&
-              model.modelID === ref.id &&
-              model.variant === ref.variant,
-          )
-          const label = `${resourceLabel(ref)} (${tier})`
-          if (candidate === undefined || !candidate.enabled || !candidate.providerEnabled) {
-            checks.push({
-              state: "error",
-              message: `${label}: model unavailable`,
-              action: "Connect its provider or replace it in /adaptive → Models.",
-            })
-          } else if (candidate.capabilities?.tools !== true) {
-            checks.push({
-              state: "warning",
-              message: `${label}: tool calls unsupported`,
-              action: "Use a tool-capable model for coding turns.",
-            })
-          } else {
-            checks.push({ state: "ok", message: `${label}: available with tool support` })
-          }
+      const configured = [
+        ...TIERS.flatMap((tier) => settings.tiers[tier].map((ref) => ({ ref, scope: tier }))),
+        ...settings.sets.flatMap((set) => set.resources.map((ref) => ({ ref, scope: set.label }))),
+      ]
+      for (const { ref, scope } of configured) {
+        const candidate = inventory.find(
+          (model) =>
+            model.providerID === ref.providerID &&
+            model.modelID === ref.id &&
+            model.variant === ref.variant,
+        )
+        const label = `${resourceLabel(ref)} (${scope})`
+        if (candidate === undefined || !candidate.enabled || !candidate.providerEnabled) {
+          checks.push({
+            state: "error",
+            message: `${label}: model unavailable`,
+            action: "Connect its provider or replace it in /adaptive → Models.",
+          })
+        } else if (candidate.capabilities?.tools !== true) {
+          checks.push({
+            state: "warning",
+            message: `${label}: tool calls unsupported`,
+            action: "Use a tool-capable model for coding turns.",
+          })
+        } else {
+          checks.push({ state: "ok", message: `${label}: available with tool support` })
         }
       }
     } catch {
@@ -890,14 +1020,14 @@ export class Supervisor {
     // it sweeps, else the one the live instance published.
     const { ledger } = this.#options
     const wakeAt = this.#live || !ledger.liveElsewhere() ? this.#wake?.dueAt : ledger.liveWake()
-    const waiting = this.#parked
-      .list()
+    const parked = this.#parked.list()
+    const waiting = parked
       .filter((record) => this.#wakeable(record, settings))
       .map((record) => {
         const usable = parkedResumeAt(record, settings, usableAt)
         return {
           sessionID: record.sessionID,
-          tier: record.tier,
+          route: record.route,
           resumeAt: usable === undefined ? null : Math.max(usable, wakeAt ?? usable),
         }
       })
@@ -907,6 +1037,14 @@ export class Supervisor {
       capacity,
       parked: this.#parked.count(),
       waiting,
+      // Held work (deleted set, override, spent attempts) stays visible even
+      // though the wake cannot resume it (ADP-066).
+      held: parked
+        .filter((record) => !this.#wakeable(record, settings))
+        .map((record) => ({ sessionID: record.sessionID, route: record.route })),
+      // A request naming a deleted set keeps steering its session, so the
+      // status table and doctor must show the set as missing too.
+      requestedRoutes: this.#routeRequests.snapshot().map((record) => record.route),
       receipts: this.#receipts.snapshot().length,
     })
   }
@@ -918,7 +1056,7 @@ export class Supervisor {
    * and so does the wake of an instance that hears no host reports.
    */
   async #persistedView(
-    settings: SettingsV1,
+    settings: Settings,
     now: number,
   ): Promise<{
     records: ResourceRecord[]
@@ -930,17 +1068,21 @@ export class Supervisor {
     const records = this.#healthRecords.snapshot().map((record) => sweepRecord(record, now))
     const recordsByID = new Map(records.map((record) => [resourceKeyID(record.key), record]))
     // Capacity readings are gathered per configured ref (mirroring the health
-    // input shape) so buildStatus stays a pure function of its inputs.
+    // input shape) so buildStatus stays a pure function of its inputs. Manual
+    // sets are configured routes too: without their readings a parked set
+    // could not show `resumeAt` or used percentage (ADP-066).
     const capacity: Record<string, CapacityReading | null> = {}
-    for (const tier of TIERS) {
-      for (const ref of settings.tiers[tier]) {
-        const chainIDs = new Set(resourceChain(refKey(ref)).map(resourceKeyID))
-        const candidates = this.#capacityStore
-          .snapshot()
-          .filter((entry) => chainIDs.has(resourceKeyID(entry.key)))
-          .map((entry) => entry.reading)
-        capacity[schedulerHealthKey(ref)] = mergeReadings(candidates, now)
-      }
+    const configuredRefs = [
+      ...TIERS.flatMap((tier) => settings.tiers[tier]),
+      ...settings.sets.flatMap((set) => set.resources),
+    ]
+    for (const ref of configuredRefs) {
+      const chainIDs = new Set(resourceChain(refKey(ref)).map(resourceKeyID))
+      const candidates = this.#capacityStore
+        .snapshot()
+        .filter((entry) => chainIDs.has(resourceKeyID(entry.key)))
+        .map((entry) => entry.reading)
+      capacity[schedulerHealthKey(ref)] = mergeReadings(candidates, now)
     }
     const usableAt = (ref: ModelRef): number | undefined =>
       resourceUsableAt(
@@ -1035,7 +1177,10 @@ export class Supervisor {
     })
   }
 
-  async #dispatch(report: EventReport, settings: SettingsV1): Promise<void> {
+  async #dispatch(report: EventReport, settings: Settings): Promise<void> {
+    // Learn the parent link before any routing decision: a child session
+    // inherits its parent's effective mode and route (ADP-068).
+    await this.#seedParent(report.sessionID)
     switch (report.kind) {
       case "agent-selected":
         this.#noteParent(report.sessionID, report.parentID)
@@ -1128,7 +1273,7 @@ export class Supervisor {
   async #onPrompt(
     sessionID: string,
     messageID: string | undefined,
-    settings: SettingsV1,
+    settings: Settings,
   ): Promise<void> {
     // The host loads the plugin once per location and invokes every instance's
     // prompt hook, so without a process-wide claim all five instances admit
@@ -1141,7 +1286,7 @@ export class Supervisor {
       // continuation intent must not survive as a phantom owner for the next
       // fresh user prompt.
       this.#continuationPending.delete(sessionID)
-      this.#continuationTiers.delete(sessionID)
+      this.#continuationRoutes.delete(sessionID)
       return
     }
     const mode = this.#modeFor(sessionID, settings)
@@ -1161,12 +1306,12 @@ export class Supervisor {
     if (own || foreign !== undefined) {
       // An owned continuation (retry recovery, escalation, parked resume)
       // already owns this unit's routing: re-arm the admission marker from
-      // the continuation's tier intent so execution-started skips a fresh
+      // the continuation's route intent so execution-started skips a fresh
       // (continuation-unaware) admission.
-      const tier = own ? this.#continuationTiers.get(sessionID) : foreign?.tier
+      const route = own ? this.#continuationRoutes.get(sessionID) : foreign?.route
       if (foreign?.cycles !== undefined) this.#resumeCycles.set(sessionID, foreign.cycles)
       const admission = {
-        ...(tier !== undefined ? { tier } : {}),
+        ...(route !== undefined ? { route } : {}),
         continuation: true as const,
       }
       this.#promptAdmission.set(sessionID, admission)
@@ -1179,7 +1324,7 @@ export class Supervisor {
     if (this.#tracker.active(sessionID) !== undefined) return
     // A fresh user prompt cancels any stale continuation intent and marker:
     // this admission re-routes from scratch.
-    this.#continuationTiers.delete(sessionID)
+    this.#continuationRoutes.delete(sessionID)
     this.#promptAdmission.delete(sessionID)
     this.#escalations.delete(sessionID)
     this.#terminalRecoveriesRemaining.delete(sessionID)
@@ -1216,14 +1361,14 @@ export class Supervisor {
       if (wrapped.kind === "apply") {
         await this.#ops.switchModel(sessionID, wrapped.model)
       }
-      // A pin is not a tier — receipts only carry a tier for tiered routing.
-      const tier = routingTier(admission.routing)
+      // A pin is not a route — receipts only carry a route for routed work.
+      const route = routingRoute(admission.routing)
       await this.#recordReceipt({
         sessionID,
-        ...(tier !== undefined ? { tier } : {}),
+        ...(route !== undefined ? { route } : {}),
         decision: wrapped,
       })
-      const marker = { ...(tier !== undefined ? { tier } : {}) }
+      const marker = { ...(route !== undefined ? { route } : {}) }
       this.#promptAdmission.set(sessionID, marker)
       this.#options.ledger.notePromptAdmission(sessionID, marker, this.#options.clock())
       // The prompt-admitted probe episode is the turn that follows.
@@ -1250,7 +1395,7 @@ export class Supervisor {
 
   async #onExecutionStarted(
     report: EventReport & { kind: "execution-started" },
-    settings: SettingsV1,
+    settings: Settings,
   ): Promise<void> {
     const opened = this.#tracker.apply({
       kind: "execution-started",
@@ -1277,11 +1422,12 @@ export class Supervisor {
     // per-unit bookkeeping (veto budget) too.
     this.#afterUnitClose(opened)
     // The prompt hook already admitted and applied for this unit — carry the
-    // tier into escalation context and skip re-routing.
+    // route into escalation context and skip re-routing.
     if (localAdmission !== undefined) {
       this.#promptAdmission.delete(report.sessionID)
-      this.#continuationTiers.delete(report.sessionID)
-      if (localAdmission.tier !== undefined) this.#admissionTiers.set(unit.id, localAdmission.tier)
+      this.#continuationRoutes.delete(report.sessionID)
+      if (localAdmission.route !== undefined)
+        this.#admissionRoutes.set(unit.id, localAdmission.route)
       if (localAdmission.continuation === true) this.#continuationUnits.add(unit.id)
       // The prompt-time admission receipt was recorded before this unit
       // existed; adopt it so outcomes attach to it like any unit receipt.
@@ -1298,9 +1444,9 @@ export class Supervisor {
       return
     }
     if (foreignAdmission !== undefined) {
-      this.#continuationTiers.delete(report.sessionID)
-      if (foreignAdmission.tier !== undefined)
-        this.#admissionTiers.set(unit.id, foreignAdmission.tier)
+      this.#continuationRoutes.delete(report.sessionID)
+      if (foreignAdmission.route !== undefined)
+        this.#admissionRoutes.set(unit.id, foreignAdmission.route)
       if (foreignAdmission.continuation === true) this.#continuationUnits.add(unit.id)
       return
     }
@@ -1326,37 +1472,44 @@ export class Supervisor {
 
   /** Fresh admission: routing ladder → scheduler, raw (unwrapped). */
   async #admit(
-    settings: SettingsV1,
+    settings: Settings,
     sessionID: string,
-    requiredTier?: TierName,
+    requiredRoute?: RouteRef,
     agentTier?: TierName,
   ): Promise<{
     routing: RoutingDecision
     decision: ReturnType<typeof admit>
     probeTicket?: ProbeTicket
   }> {
-    // The user's sticky tier request outranks the agent's one-shot request and
-    // the role hints but stays below the pin (ADP-002 ladder).
-    await this.#tierRequests.flush()
-    const tierRequest = this.#tierRequests.get(sessionID)
-    let routedTier: TierRequest | undefined
-    if (requiredTier !== undefined) {
-      routedTier = { tier: requiredTier, via: "manual-command" as const }
-    } else if (tierRequest !== null) {
-      routedTier = { tier: tierRequest, via: "manual-command" as const }
-    } else if (agentTier !== undefined) {
-      routedTier = { tier: agentTier, via: "agent-tool" as const }
+    // The user's sticky route request outranks the agent's one-shot request
+    // and the role hints but stays below the pin (ADP-002 ladder). A recovery
+    // or continuation outranks both: it re-admits the route it was parked on.
+    await this.#routeRequests.flush()
+    let request: RouteRequest | undefined
+    if (requiredRoute !== undefined) {
+      request = { route: requiredRoute, via: "recovery" }
+    } else {
+      const sticky = this.#routeRequestFor(sessionID)
+      if (sticky !== null) {
+        request = { route: sticky, via: "session-setting" }
+      } else if (agentTier !== undefined) {
+        request = { route: { kind: "tier", tier: agentTier }, via: "agent-tool" }
+      }
     }
     const routing = resolveRouting({
       ...(settings.pin !== null ? { pin: settings.pin } : {}),
-      ...(routedTier !== undefined ? { tierRequest: routedTier } : {}),
+      ...(request !== undefined ? { routeRequest: request } : {}),
       // The agent-role hint is the session's last observed agent — the host
       // reports it on every model request (ADP-002 level 3).
       ...(this.#agents.has(sessionID) ? { agent: this.#agents.get(sessionID) } : {}),
       agentTiers: settings.agentTiers,
       configuredTiers: configuredTiers(settings),
+      configuredSets: configuredSets(settings),
     })
-    const tierCandidates = routing.kind === "tier" ? settings.tiers[routing.tier] : []
+    // Only a routed decision has resources to walk; a defer keeps OpenCode's
+    // choice and assesses nothing.
+    const candidates =
+      routing.kind === "tier" || routing.kind === "set" ? routeResources(settings, routing) : []
     const inventory = await listCandidates(this.#options.model)
     // Capacity sensors are pull-based: refresh before assessing so the
     // admission decision sees current readings.
@@ -1368,7 +1521,7 @@ export class Supervisor {
     // Only the routed candidates are assessed: assess flips a due breaker to
     // half_open, and admitting a quick unit has no business touching an
     // advanced-tier resource's breaker.
-    const routed = routing.kind === "pin" ? [routing.model] : tierCandidates
+    const routed = routing.kind === "pin" ? [routing.model] : candidates
     for (const ref of routed) {
       const mapKey = schedulerHealthKey(ref)
       const assessment = this.#health.assess(refKey(ref))
@@ -1385,7 +1538,7 @@ export class Supervisor {
       // limitation — see TEST_STRATEGY "Compatibility gate demand".
       demand: {} satisfies Demand,
       inventory,
-      tierCandidates,
+      candidates,
       health,
       capacity,
     }
@@ -1409,11 +1562,7 @@ export class Supervisor {
     return { routing, decision, ...(probeTicket !== undefined ? { probeTicket } : {}) }
   }
 
-  async #routeAdmission(
-    unit: ActiveUnit,
-    settings: SettingsV1,
-    mode: OperatingMode,
-  ): Promise<void> {
+  async #routeAdmission(unit: ActiveUnit, settings: Settings, mode: OperatingMode): Promise<void> {
     // Every loaded instance pumps the same execution-started event. Elect one
     // router before any admission work (prompt-admitted units already skip
     // this path through the shared admission marker).
@@ -1440,12 +1589,11 @@ export class Supervisor {
       undefined,
       agentTier,
     )
-    // The tier the unit was admitted under is escalation context (ADP-015);
-    // recorded for every tiered routing outcome (including a defer, which
-    // still names the tier it could not honor).
-    if (routing.kind !== "pin") {
-      this.#admissionTiers.set(unit.id, routing.tier)
-    }
+    // The route the unit was admitted under is escalation context (ADP-015);
+    // recorded for every routed outcome (including a defer, which still names
+    // the route it could not honor).
+    const admittedRoute = routingRoute(routing)
+    if (admittedRoute !== undefined) this.#admissionRoutes.set(unit.id, admittedRoute)
     const wrapped = schedulerForMode(decision, mode)
     if (wrapped.kind === "apply") {
       try {
@@ -1468,11 +1616,11 @@ export class Supervisor {
     }
     // Observe-only records the identical decision; defer and park leave the
     // episode on OpenCode's own model (admission cannot hold an episode).
-    const tier = routingTier(routing)
+    const route = routingRoute(routing)
     await this.#recordReceipt({
       sessionID: unit.sessionID,
       unitID: unit.id,
-      ...(tier !== undefined ? { tier } : {}),
+      ...(route !== undefined ? { route } : {}),
       decision: wrapped,
     })
   }
@@ -1483,7 +1631,7 @@ export class Supervisor {
     await this.#recordReceipt({
       sessionID: unit.sessionID,
       unitID: unit.id,
-      ...(decision.tier !== undefined ? { tier: decision.tier } : {}),
+      ...(decision.route !== undefined ? { route: decision.route } : {}),
       decision,
     })
   }
@@ -1544,7 +1692,7 @@ export class Supervisor {
 
   async #onExecutionFailed(
     report: EventReport & { kind: "execution-failed" },
-    settings: SettingsV1,
+    settings: Settings,
   ): Promise<void> {
     const unit = this.#tracker.active(report.sessionID)
     const model = unit?.model ?? this.#tracker.lastModel(report.sessionID)?.model
@@ -1552,8 +1700,11 @@ export class Supervisor {
     // attributed to the model that actually ran it.
     const failedModel = this.#failedModel(report.sessionID, model)
     const unitID = unit?.id
-    // The tier is read before the close clears the per-unit maps.
-    const admissionTier = unitID !== undefined ? this.#admissionTiers.get(unitID) : undefined
+    // The route is read before the close clears the per-unit maps.
+    const admissionRoute = unitID !== undefined ? this.#admissionRoutes.get(unitID) : undefined
+    // Escalation is a capability ladder move; a manual set has no rung, so a
+    // unit admitted on a set never escalates (ADP-066).
+    const admissionTier = admissionRoute?.kind === "tier" ? admissionRoute.tier : undefined
     const escalationUsed = this.#escalations.get(report.sessionID) ?? 0
     // Tool evidence is captured pre-close like the other per-unit maps.
     const toolEvidence = unitID !== undefined ? (this.#escalationEvidence.get(unitID) ?? []) : []
@@ -1627,7 +1778,7 @@ export class Supervisor {
         classification.category === "rate_limited" ||
         (classification.category === "auth_failure" && classification.definitive))
     ) {
-      await this.#recoverTerminalAvailability(unit, admissionTier, continuation, settings)
+      await this.#recoverTerminalAvailability(unit, admissionRoute, continuation, settings)
       return
     }
     await this.#escalateOnFailure(
@@ -1635,6 +1786,7 @@ export class Supervisor {
       unitID,
       model,
       classification,
+      admissionRoute,
       admissionTier,
       escalationUsed,
       toolEvidence,
@@ -1652,9 +1804,9 @@ export class Supervisor {
    */
   async #recoverTerminalAvailability(
     unit: ActiveUnit,
-    requiredTier: TierName | undefined,
+    requiredRoute: RouteRef | undefined,
     continuation: boolean,
-    settings: SettingsV1,
+    settings: Settings,
   ): Promise<void> {
     const sessionID = unit.sessionID
     // The continuation unit itself can fail on availability before the
@@ -1669,7 +1821,7 @@ export class Supervisor {
     if (
       mode === "off" ||
       this.#recoveryPending.has(sessionID) ||
-      this.#continuationTiers.has(sessionID) ||
+      this.#continuationRoutes.has(sessionID) ||
       this.#continuationPending.has(sessionID)
     )
       return
@@ -1679,11 +1831,11 @@ export class Supervisor {
       const { routing, decision, probeTicket } = await this.#admit(
         settings,
         sessionID,
-        requiredTier,
+        requiredRoute,
       )
-      const tier = routingTier(routing)
+      const route = routingRoute(routing)
       if (probeTicket !== undefined) this.#health.releaseProbe(probeTicket)
-      await this.#recordReceipt({ sessionID, tier, decision: schedulerForMode(decision, mode) })
+      await this.#recordReceipt({ sessionID, route, decision: schedulerForMode(decision, mode) })
       return
     }
     this.#manualSuppressionHolds(sessionID, settings)
@@ -1697,37 +1849,42 @@ export class Supervisor {
       const { routing, decision, probeTicket } = await this.#admit(
         settings,
         sessionID,
-        requiredTier,
+        requiredRoute,
       )
-      const tier = routingTier(routing)
+      const route = routingRoute(routing)
       // Availability windows can expire while session.wait is pending.
       // Snapshot the configured ladder length once so even those recoveries
       // cannot loop.
       const remaining =
         this.#terminalRecoveriesRemaining.get(sessionID) ??
-        (tier === undefined ? 0 : settings.tiers[tier].length)
+        (route === undefined ? 0 : routeResources(settings, route).length)
       if (decision.kind === "apply" && remaining === 0) {
         if (probeTicket !== undefined) this.#health.releaseProbe(probeTicket)
         // The ladder is spent but the work is not done: park it so the wake
         // resumes it with a fresh budget instead of leaving the session stuck.
-        if (tier !== undefined) {
+        if (route !== undefined) {
           await this.#recordReceipt({
             sessionID,
-            tier,
+            route,
             decision: {
               kind: "park",
               reason: "all-blocked",
               detail: "availability recovery budget spent",
             },
           })
-          await this.#parkUnit(unit.id, sessionID, tier, "availability exhausted")
+          await this.#parkUnit(unit.id, sessionID, route, "availability exhausted")
         }
         return
       }
-      await this.#recordReceipt({ sessionID, tier, decision })
+      await this.#recordReceipt({ sessionID, route, decision })
       if (decision.kind !== "apply") {
-        if (decision.kind === "park" && tier !== undefined) {
-          await this.#parkUnit(unit.id, sessionID, tier, "availability exhausted")
+        // A set that was deleted while its unit was still active resolves to
+        // defer, not park. The unit's work is still durable, so hold it on the
+        // old route like any deleted set instead of dropping the continuation
+        // (ADP-066: never lose durable work).
+        const missingSet = decision.kind === "defer" && route?.kind === "set"
+        if ((decision.kind === "park" || missingSet) && route !== undefined) {
+          await this.#parkUnit(unit.id, sessionID, route, "availability exhausted")
         }
         return
       }
@@ -1740,7 +1897,7 @@ export class Supervisor {
       void this.#ownRecovery(
         sessionID,
         decision.model,
-        tier,
+        route,
         () => this.#modeFor(sessionID, this.#settings.get()) === "active",
         claim,
       )
@@ -1810,11 +1967,12 @@ export class Supervisor {
     unitID: string | undefined,
     model: ModelRef | undefined,
     classification: FailureClassification,
+    admissionRoute: RouteRef | undefined,
     admissionTier: TierName | undefined,
     escalationUsed: number,
     toolEvidence: readonly EscalationEvidence[],
     continuation: boolean,
-    settings: SettingsV1,
+    settings: Settings,
   ): Promise<void> {
     if (
       unitID === undefined ||
@@ -1852,9 +2010,12 @@ export class Supervisor {
           // CONTINUATION decision, so the continuation unit adopts it and its
           // outcome attaches here (the failed unit's own outcome attaches to
           // its apply receipt).
+          // Escalation always lands on a capability tier (a set has no rung),
+          // so the receipt and the continuation carry a tier route.
+          const escalated: RouteRef = { kind: "tier", tier: wrapped.tier }
           await this.#recordReceipt({
             sessionID: report.sessionID,
-            tier: wrapped.tier,
+            route: escalated,
             decision: wrapped,
           })
           handedOff = true
@@ -1865,7 +2026,7 @@ export class Supervisor {
             await this.#ownRecovery(
               report.sessionID,
               wrapped.target,
-              wrapped.tier,
+              escalated,
               () => this.#modeFor(report.sessionID, settings) !== "off",
               claim,
             )
@@ -1876,7 +2037,7 @@ export class Supervisor {
         }
         await this.#recordReceipt({
           sessionID: report.sessionID,
-          tier: admissionTier,
+          route: admissionRoute,
           decision: wrapped,
         })
       } finally {
@@ -1897,7 +2058,7 @@ export class Supervisor {
     )
     await this.#recordReceipt({
       sessionID: report.sessionID,
-      tier: plan.kind === "escalate" ? plan.tier : admissionTier,
+      route: plan.kind === "escalate" ? { kind: "tier", tier: plan.tier } : admissionRoute,
       decision: wrapped,
     })
   }
@@ -1908,7 +2069,7 @@ export class Supervisor {
     admissionTier: TierName,
     escalationUsed: number,
     toolEvidence: readonly EscalationEvidence[],
-    settings: SettingsV1,
+    settings: Settings,
     mode: OperatingMode,
   ) {
     const next = nextTier(admissionTier)
@@ -2051,7 +2212,7 @@ export class Supervisor {
     if (unitID !== undefined) {
       this.#vetoes.delete(unitID)
       this.#continuationUnits.delete(unitID)
-      this.#admissionTiers.delete(unitID)
+      this.#admissionRoutes.delete(unitID)
       this.#escalationEvidence.delete(unitID)
       const leftover = this.#probeTickets.get(unitID)
       if (leftover !== undefined) {
@@ -2076,7 +2237,7 @@ export class Supervisor {
       // A continuation tier intent pins the marker: the failed unit's close
       // event can arrive after the continuation's prompt hook set it, and
       // wiping then would re-route the continuation unit.
-      if ((this.#continuationsInFlight.get(sid) ?? 0) === 0 && !this.#continuationTiers.has(sid)) {
+      if ((this.#continuationsInFlight.get(sid) ?? 0) === 0 && !this.#continuationRoutes.has(sid)) {
         this.#continuationPending.delete(sid)
         this.#promptAdmission.delete(sid)
       }
@@ -2110,7 +2271,7 @@ export class Supervisor {
 
   // ---------- retry hook ----------
 
-  async #handleRetry(input: RetryHookInput, settings: SettingsV1): Promise<void> {
+  async #handleRetry(input: RetryHookInput, settings: Settings): Promise<void> {
     const classification = classifyFailure({
       structured: {
         type: input.error.type,
@@ -2184,7 +2345,7 @@ export class Supervisor {
     try {
       // Recovery = fresh admission; the failed resource is already health-blocked.
       let recovery: RecoveryOption = { kind: "none" }
-      let routingTier: TierName | undefined
+      let recoveryRoute: RouteRef | undefined
       let probeTicket: ProbeTicket | undefined
       let admission: ReturnType<typeof admit> | undefined
       try {
@@ -2193,7 +2354,7 @@ export class Supervisor {
           decision,
           probeTicket: ticket,
         } = await this.#admit(settings, input.sessionID)
-        routingTier = routing.kind === "pin" ? undefined : routing.tier
+        recoveryRoute = routingRoute(routing)
         if (decision.kind === "apply") {
           admission = decision
           recovery = {
@@ -2251,7 +2412,7 @@ export class Supervisor {
       // cannot be undefined on this path.
       await this.#recordReceipt({
         sessionID: input.sessionID,
-        tier: routingTier,
+        route: recoveryRoute,
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- a veto implies the admission was an apply (the recovery exists only then)
         decision: admission!,
       })
@@ -2260,7 +2421,7 @@ export class Supervisor {
       void this.#ownRecovery(
         input.sessionID,
         wrapped.model,
-        routingTier,
+        recoveryRoute,
         () => this.#modeFor(input.sessionID, settings) !== "off",
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- a veto implies mayRecover, so the claim exists
         claim!,
@@ -2293,8 +2454,8 @@ export class Supervisor {
             this.#sessionProbeTickets.delete(input.sessionID)
             this.#health.releaseProbe(probeTicket)
           }
-          if (unitID === undefined || routingTier === undefined) return
-          await this.#parkUnit(unitID, input.sessionID, routingTier, "continuation failed")
+          if (unitID === undefined || recoveryRoute === undefined) return
+          await this.#parkUnit(unitID, input.sessionID, recoveryRoute, "continuation failed")
         })
     } finally {
       if (claim !== undefined && !handedOff) this.#releaseRecovery(input.sessionID, claim)
@@ -2303,18 +2464,18 @@ export class Supervisor {
 
   /**
    * Owned horizontal recovery: settle → switch → continue from session
-   * state. `tier` is the continuation unit's routing tier — recorded so the
+   * state. `route` is the continuation unit's route — recorded so the
    * continuation's prompt hook re-arms the admission marker (the unit must
    * not be re-routed: that would discard the recovery/escalation decision).
    */
   #ownRecovery(
     sessionID: string,
     model: ModelRef,
-    tier: TierName | undefined,
+    route: RouteRef | undefined,
     stillValid: () => boolean,
     claim: symbol,
   ): Promise<void> {
-    const run = this.#continueSession(sessionID, model, tier, stillValid)
+    const run = this.#continueSession(sessionID, model, route, stillValid)
     // The guard window opens in the same tick the recovery starts (before
     // its first await completes) so an interrupt pumped during the admission
     // race is still seen.
@@ -2367,10 +2528,10 @@ export class Supervisor {
   async #continueSession(
     sessionID: string,
     model: ModelRef,
-    tier: TierName | undefined,
+    route: RouteRef | undefined,
     stillValid: () => boolean,
   ): Promise<void> {
-    if (tier !== undefined) this.#continuationTiers.set(sessionID, tier)
+    if (route !== undefined) this.#continuationRoutes.set(sessionID, route)
     try {
       const alive = await this.#isSessionAlive(sessionID)
       const recovery: RecoveryOption = { kind: "switch", model }
@@ -2399,9 +2560,9 @@ export class Supervisor {
       this.#goalResumePending.add(sessionID)
     } catch (error) {
       // The continuation prompt never reached the host, so no unit will open
-      // to consume the tier intent — drop it or it would pin the marker
+      // to consume the route intent — drop it or it would pin the marker
       // wipes and mislabel a later user prompt's admission.
-      if (tier !== undefined) this.#continuationTiers.delete(sessionID)
+      if (route !== undefined) this.#continuationRoutes.delete(sessionID)
       this.#goalResumePending.delete(sessionID)
       throw error
     }
@@ -2409,7 +2570,7 @@ export class Supervisor {
 
   // ---------- parked-work resume (safe boundaries: idle, wake) ----------
 
-  async #onIdle(settings: SettingsV1): Promise<void> {
+  async #onIdle(settings: Settings): Promise<void> {
     // Idle is a safe boundary, but the host also reports it right after a
     // failed continuation prompt. A record that already failed to resume
     // must wait out its backoff first, or the sweep restarts the same
@@ -2528,7 +2689,7 @@ export class Supervisor {
    * goal that keeps pausing for an unchanged reason cannot loop; a goal that
    * is no longer paused resets the budget for its next spell.
    */
-  async #goalSweep(settings: SettingsV1, goal: GoalSurface): Promise<void> {
+  async #goalSweep(settings: Settings, goal: GoalSurface): Promise<void> {
     // The instance that hears the host sees current steering and goals: this
     // one defers instead of acting on a stale read (same rule as the wake).
     if (!this.#live && this.#options.ledger.liveElsewhere()) return
@@ -2584,12 +2745,13 @@ export class Supervisor {
 
   /**
    * Parked work the wake serves: an ACTIVE session (observe never resumes,
-   * off is inert), a configured tier (else it is held), attempts left.
+   * off is inert), a still-configured route (else it is held — a deleted set
+   * is never rerouted), attempts left.
    */
-  #wakeable(record: ParkedRecord, settings: SettingsV1): boolean {
+  #wakeable(record: ParkedRecord, settings: Settings): boolean {
     return (
       this.#modeFor(record.sessionID, settings) === "active" &&
-      configuredTiers(settings).includes(record.tier) &&
+      routeConfigured(settings, record.route) &&
       (record.attempts ?? 0) < MAX_PARKED_ATTEMPTS
     )
   }
@@ -2599,7 +2761,7 @@ export class Supervisor {
    * taken for resume. Reloads parked work first: the host's other plugin
    * instance may have parked or resumed records since this one last looked.
    */
-  async #sweepParked(settings: SettingsV1, respectBackoff = false): Promise<boolean> {
+  async #sweepParked(settings: Settings, respectBackoff = false): Promise<boolean> {
     await this.#parked.refresh()
     const records = this.#parked.list()
     for (const record of records) this.#options.ledger.noteParked(record.sessionID)
@@ -2607,12 +2769,12 @@ export class Supervisor {
     // pruned here (its per-session steering is worthless once the session is
     // gone), in the same sweep that clears the other per-session maps.
     const overrideIDs = this.#sessionModes.snapshot().map((record) => record.sessionID)
-    const tierRequestIDs = this.#tierRequests.snapshot().map((record) => record.sessionID)
+    const routeRequestIDs = this.#routeRequests.snapshot().map((record) => record.sessionID)
     const agentTierIDs = [...this.#agentTierRequests.keys()]
     if (
       records.length === 0 &&
       overrideIDs.length === 0 &&
-      tierRequestIDs.length === 0 &&
+      routeRequestIDs.length === 0 &&
       agentTierIDs.length === 0
     ) {
       return false
@@ -2630,11 +2792,11 @@ export class Supervisor {
     }
     // Tier-request holders join the alive sweep too: a dead session's sticky
     // tier request dies with its session, like the other per-session maps.
-    for (const sessionID of tierRequestIDs) {
+    for (const sessionID of routeRequestIDs) {
       if (!alive.has(sessionID)) alive.set(sessionID, await this.#isSessionAlive(sessionID))
     }
     const plan = selectResumable(records, {
-      tierConfigured: (tier) => configuredTiers(settings).includes(tier),
+      routeConfigured: (route) => routeResources(settings, route).length > 0,
       sessionAlive: (sessionID) => alive.get(sessionID) === true,
     })
     for (const dropped of plan.drop) {
@@ -2645,15 +2807,15 @@ export class Supervisor {
     // The fire-and-forget note means the queue may still hold writes; the
     // serialized set applies after them. A write failure just leaves the
     // record (fail-open — it will die with the session on the next sweep).
-    for (const sessionID of tierRequestIDs) {
+    for (const sessionID of routeRequestIDs) {
       if (alive.get(sessionID) === false) {
         try {
           await this.#options.ledger.steeringOperation(() =>
-            this.#tierRequests.set(sessionID, null),
+            this.#routeRequests.set(sessionID, null),
           )
           this.#options.ledger.noteSteeringWrite()
         } catch (error) {
-          logFailOpen("tier-requests", error)
+          logFailOpen("route-requests", error)
         }
       }
     }
@@ -2685,7 +2847,7 @@ export class Supervisor {
     }
     for (const [sessionID, isAlive] of alive) {
       if (!isAlive) {
-        this.#continuationTiers.delete(sessionID)
+        this.#continuationRoutes.delete(sessionID)
         this.#promptAdmission.delete(sessionID)
         this.#lastRequests.delete(sessionID)
         this.#continuationPending.delete(sessionID)
@@ -2750,13 +2912,13 @@ export class Supervisor {
    * a resume carries the session's resume cycles, so repeated park → wake →
    * fail rounds exhaust MAX_PARKED_ATTEMPTS instead of looping.
    */
-  async #parkUnit(id: string, sessionID: string, tier: TierName, detail: string): Promise<void> {
+  async #parkUnit(id: string, sessionID: string, route: RouteRef, detail: string): Promise<void> {
     const attempts = this.#resumeCycles.get(sessionID)
     if (
       await this.#storeParked({
         id,
         sessionID,
-        tier,
+        route,
         reason: "all-blocked",
         detail,
         parkedAt: this.#options.clock(),
@@ -2777,7 +2939,7 @@ export class Supervisor {
       await this.#recordReceipt({
         sessionID: record.sessionID,
         unitID: record.id,
-        tier: record.tier,
+        route: record.route,
         decision: {
           kind: "park",
           reason: "all-blocked",
@@ -2802,14 +2964,14 @@ export class Supervisor {
    * background: the prompt call stays open while the continued unit runs,
    * and the sweep must not hold every other due session behind it.
    */
-  async #resumeAttempt(record: ParkedRecord, settings: SettingsV1): Promise<boolean> {
+  async #resumeAttempt(record: ParkedRecord, settings: Settings): Promise<boolean> {
     // The parked session resumes under ITS effective mode, not the idle
     // report's session's mode.
     const mode = this.#modeFor(record.sessionID, settings)
     let decision: ReturnType<typeof admit>
     let probeTicket: ProbeTicket | undefined
     try {
-      const admission = await this.#admit(settings, record.sessionID, record.tier)
+      const admission = await this.#admit(settings, record.sessionID, record.route)
       decision = admission.decision
       probeTicket = admission.probeTicket
     } catch (error) {
@@ -2854,7 +3016,7 @@ export class Supervisor {
       // The resume continuation is not re-admitted (owned continuation), so
       // the freshly routed admission is recorded here, unit-less; the unit
       // that opens next adopts it and carries the outcome.
-      await this.#recordReceipt({ sessionID: record.sessionID, tier: record.tier, decision })
+      await this.#recordReceipt({ sessionID: record.sessionID, route: record.route, decision })
       delivering = true
       const takenOver = (): boolean => ledger.takeovers(record.sessionID) !== takeovers
       void this.#deliverResume(
@@ -2888,7 +3050,7 @@ export class Supervisor {
         at: this.#options.clock(),
         sessionID: record.sessionID,
         unitID: record.id,
-        tier: record.tier,
+        route: record.route,
         decision,
       })
     }).catch((error: unknown) => {
@@ -2904,7 +3066,7 @@ export class Supervisor {
   async #deliverResume(
     record: ParkedRecord,
     model: ModelRef,
-    settings: SettingsV1,
+    settings: Settings,
     probeTicket: ProbeTicket | undefined,
     takenOver: () => boolean,
     claim: symbol,
@@ -2913,7 +3075,7 @@ export class Supervisor {
       await this.#ownRecovery(
         record.sessionID,
         model,
-        record.tier,
+        record.route,
         // The parked session's own effective mode and its still-open unit
         // window are re-checked after the settle; a session that gained an
         // active unit must not be prompted (not a safe boundary), and one the
@@ -3086,9 +3248,18 @@ export class Supervisor {
   }
 }
 
-/** A pin is not a tier — receipts only carry a tier for tiered routing. */
-function routingTier(routing: RoutingDecision): TierName | undefined {
-  return routing.kind === "pin" ? undefined : routing.tier
+/** The route a routing decision settled on; a pin names no route. */
+function routingRoute(routing: RoutingDecision): RouteRef | undefined {
+  switch (routing.kind) {
+    case "pin":
+      return undefined
+    case "tier":
+      return { kind: "tier", tier: routing.tier }
+    case "set":
+      return { kind: "set", id: routing.id }
+    case "defer":
+      return routing.route
+  }
 }
 
 /** The unit a tracker result closed or superseded, if any. */
@@ -3118,14 +3289,14 @@ function candidateRef(candidate: {
 
 /**
  * When a parked record can resume: the earliest usable candidate its
- * resume admission would route to (a standing pin wins over the tier).
+ * resume admission would route to (a standing pin wins over the route).
  */
 function parkedResumeAt(
   record: ParkedRecord,
-  settings: SettingsV1,
+  settings: Settings,
   usableAt: (ref: ModelRef) => number | undefined,
 ): number | undefined {
-  const candidates = settings.pin !== null ? [settings.pin] : settings.tiers[record.tier]
+  const candidates = settings.pin !== null ? [settings.pin] : routeResources(settings, record.route)
   return earliestUsable(candidates.map(usableAt))
 }
 

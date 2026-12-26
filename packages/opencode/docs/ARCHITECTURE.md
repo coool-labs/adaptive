@@ -79,7 +79,7 @@ All durable state goes through `ctx.storage` (OpenCode-owned, survives restart),
 
 ## Server / TUI / GUI / RPC boundaries
 
-Typed RPC (`rpc/`) is the only channel: settings get/set, status/health snapshot, receipts list, mode/tier/pin actions. TUI and Desktop GUI hold no local settings state; they render server snapshots and stream updates (`settings-changed`, `session-mode-changed`, `tier-request-changed` events). Server restart ⇒ surfaces re-fetch on reconnect; the Desktop adapter handles disconnect gracefully (ADP-034). The Desktop GUI is a Psychoscript window half (`dist/gui/init.js` + `plugin.toml`, contract 1.22): the server exposes the package's `./gui-experimental` manifest descriptor through `/api/plugin/gui`, and the window registers a native Settings page, the `/adaptive` command, a composer waiting pill and a table dialog over the host's structural services (the same `/adaptive` controller as the TUI).
+Typed RPC (`rpc/`) is the only channel: settings get/set, status/health snapshot, receipts list, mode/tier/pin actions. TUI and Desktop GUI hold no local settings state; they render server snapshots and stream updates (`settings-changed`, `session-mode-changed`, `route-request-changed` events). Server restart ⇒ surfaces re-fetch on reconnect; the Desktop adapter handles disconnect gracefully (ADP-034). The Desktop GUI is a Psychoscript window half (`dist/gui/init.js` + `plugin.toml`, contract 1.22): the server exposes the package's `./gui-experimental` manifest descriptor through `/api/plugin/gui`, and the window registers a native Settings page, the `/adaptive` command, a composer waiting pill and a table dialog over the host's structural services (the same `/adaptive` controller as the TUI).
 
 ## Capacity sensor boundary
 

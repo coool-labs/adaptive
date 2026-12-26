@@ -24,6 +24,7 @@ function configuredStatus(): unknown {
     tiers: { quick: [], standard: [{ ref: { providerID: "prov", id: "a" } }], advanced: [] },
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
   }
 }
@@ -209,10 +210,13 @@ describe("the prompt chip's session mode (ADP-054)", () => {
             breaker: "closed",
             windowed: false,
             windowUntil: null,
+            usedPercent: null,
+            resetAt: null,
           },
         ],
         advanced: [],
       },
+      sets: [],
       parked: 0,
       receipts: 0,
     }

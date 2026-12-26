@@ -26,6 +26,7 @@ export function fakeView(
       })
     },
     confirm: () => Promise.resolve(confirms.shift()),
+    input: () => Promise.resolve(undefined),
     alert: (spec) => {
       alerts.push(spec)
       return Promise.resolve()

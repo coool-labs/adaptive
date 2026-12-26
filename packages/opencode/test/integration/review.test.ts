@@ -41,7 +41,7 @@ describe("decision review", () => {
       model: ref("prov", "a"),
       reason: "preferred",
     })
-    expect(receipts[0]?.tier).toBe("standard")
+    expect(receipts[0]?.route).toEqual({ kind: "tier", tier: "standard" })
     expect(receipts[0]?.outcome).toEqual({ status: "succeeded" })
   })
 

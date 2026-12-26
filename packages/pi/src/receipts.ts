@@ -2,6 +2,7 @@
 import { isDeepStrictEqual } from "node:util"
 import { ReceiptStore, type ReceiptRef } from "@coool/adaptive-core/state/receipts/store"
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/parse"
+import { RECEIPTS_VERSION } from "@coool/adaptive-core/state/receipts/types"
 import type {
   Receipt,
   ReceiptInput,
@@ -12,7 +13,7 @@ import type { JsonTransactionFile } from "./store.js"
 function parse(raw: unknown): readonly Receipt[] {
   if (raw === undefined) return []
   const receipts = parseReceiptsPayload(raw)
-  if (!isDeepStrictEqual(raw, { version: 1, receipts }))
+  if (!isDeepStrictEqual(raw, { version: RECEIPTS_VERSION, receipts }))
     throw new Error("Adaptive receipts: invalid receipts.json payload")
   return receipts
 }
@@ -25,7 +26,7 @@ async function transaction<R>(
     const receipts = parse(current)
     let next: unknown
     const store = new ReceiptStore({
-      read: () => Promise.resolve({ version: 1, receipts }),
+      read: () => Promise.resolve({ version: RECEIPTS_VERSION, receipts }),
       write: (payload) => {
         next = payload
         return Promise.resolve()

@@ -3,7 +3,7 @@
  * across restart, structural bounding (the no-secrets invariant), outcome
  * attachment, and total read-side parsing (ADP-031 discipline for state).
  */
-// covers: ["ADP-030", "ADP-051"]
+// covers: ["ADP-030", "ADP-051", "ADP-066"]
 import fc from "fast-check"
 import { describe, expect, test } from "vitest"
 import {
@@ -20,7 +20,8 @@ import type {
   Decision,
   SkippedCandidate,
 } from "../../../src/routing/scheduler/types.js"
-import { TIERS } from "../../../src/routing/tier-policy/types.js"
+import { MAX_MODEL_SET_ID, TIERS } from "../../../src/routing/tier-policy/types.js"
+import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
 import {
   MAX_RECEIPTS,
   MAX_RECEIPT_TEXT,
@@ -75,11 +76,14 @@ function ref(providerID: string, id: string, variant?: string) {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
 }
 
+const TIER: RouteRef = { kind: "tier", tier: "standard" }
+const SET: RouteRef = { kind: "set", id: "coding" }
+
 function applyDecision(overrides: Partial<ApplyDecision> = {}): Decision {
   return {
     kind: "apply",
     model: ref("p", "m"),
-    tier: "standard",
+    route: TIER,
     reason: "preferred",
     evidence: { skipped: [{ ref: ref("p", "m2"), why: "rate-limited" }] },
     ...overrides,
@@ -91,7 +95,7 @@ function input(overrides: Partial<ReceiptInput> = {}): ReceiptInput {
     at: 1_000,
     sessionID: "s",
     unitID: "s#1",
-    tier: "standard",
+    route: TIER,
     decision: applyDecision(),
     ...overrides,
   }
@@ -169,7 +173,7 @@ test("reload waits for an earlier receipt write before rebuilding the counter", 
 describe("receipt constants", () => {
   test("pinned product constants", () => {
     expect(RECEIPTS_KEY).toBe("coool.adaptive/receipts")
-    expect(RECEIPTS_VERSION).toBe(1)
+    expect(RECEIPTS_VERSION).toBe(2)
     expect(MAX_RECEIPTS).toBe(200)
     expect(MAX_RECEIPT_TEXT).toBe(128)
   })
@@ -221,6 +225,13 @@ describe("boundText / boundDecision", () => {
     )
   })
 
+  test("bounds a set route's id on the apply decision", () => {
+    const decision = applyDecision({ route: { kind: "set", id: longText } })
+    const bounded = boundDecision(decision)
+    if (bounded.kind !== "apply") throw new Error("expected apply")
+    expect(bounded.route).toEqual({ kind: "set", id: "x".repeat(MAX_RECEIPT_TEXT) })
+  })
+
   test("bounds escalate evidence detail and nested observe-only", () => {
     const escalate: Decision = {
       kind: "escalate",
@@ -252,13 +263,13 @@ describe("parseReceiptsPayload", () => {
     at: 1_000,
     sessionID: "s",
     unitID: "s#1",
-    tier: "standard",
+    route: TIER,
     decision: applyDecision(),
     outcome: { status: "failed", category: "rate_limited" },
   }
 
   test("round-trips a versioned payload", () => {
-    const payload = { version: 1, receipts: [validReceipt] }
+    const payload = { version: 2, receipts: [validReceipt] }
     expect(parseReceiptsPayload(payload)).toEqual([validReceipt])
   })
 
@@ -266,8 +277,38 @@ describe("parseReceiptsPayload", () => {
     expect(parseReceiptsPayload([validReceipt])).toEqual([validReceipt])
   })
 
+  test("migrates a v1 receipt's bare tier, including the apply decision's", () => {
+    const v1 = {
+      id: 1,
+      at: 5,
+      sessionID: "s",
+      tier: "advanced",
+      decision: {
+        kind: "apply",
+        model: ref("p", "m"),
+        tier: "advanced",
+        reason: "preferred",
+        evidence: { skipped: [] },
+      },
+    }
+    const [receipt] = parseReceiptsPayload({ version: 1, receipts: [v1] })
+    expect(receipt?.route).toEqual({ kind: "tier", tier: "advanced" })
+    const decision = receipt?.decision
+    if (decision?.kind !== "apply") throw new Error("expected apply")
+    expect(decision.route).toEqual({ kind: "tier", tier: "advanced" })
+  })
+
+  test("round-trips set routes, including a deleted set id", () => {
+    const receipt: Receipt = {
+      ...validReceipt,
+      route: { kind: "set", id: "deleted-set" },
+      decision: applyDecision({ route: { kind: "set", id: "deleted-set" } }),
+    }
+    expect(parseReceiptsPayload({ version: 2, receipts: [receipt] })).toEqual([receipt])
+  })
+
   test("rejects other versions, non-payloads, and non-array receipts", () => {
-    expect(parseReceiptsPayload({ version: 2, receipts: [validReceipt] })).toEqual([])
+    expect(parseReceiptsPayload({ version: 3, receipts: [validReceipt] })).toEqual([])
     expect(parseReceiptsPayload({ version: "1", receipts: [validReceipt] })).toEqual([])
     expect(parseReceiptsPayload({ version: 1, receipts: "nope" })).toEqual([])
     expect(parseReceiptsPayload("junk")).toEqual([])
@@ -291,9 +332,19 @@ describe("parseReceiptsPayload", () => {
     expect(parseReceiptsPayload({ version: 1, receipts: broken })).toEqual([])
   })
 
-  test("keeps receipts with an invalid optional tier, minus the field", () => {
-    const parsedTier = parseReceiptsPayload([{ ...validReceipt, tier: "massive" }])
-    expect(parsedTier).toEqual([{ ...validReceipt, tier: undefined }])
+  test("keeps receipts with an invalid optional route, minus the field", () => {
+    // A set id is shape-checked but catalog membership is not; an unknown kind
+    // and a malformed id both drop only the optional field.
+    const invalidRoutes: unknown[] = [
+      { kind: "tier", tier: "massive" },
+      { kind: "set", id: "Bad Id" },
+      { kind: "set", id: 7 },
+      { kind: "other" },
+    ]
+    for (const route of invalidRoutes) {
+      const parsed = parseReceiptsPayload([{ ...validReceipt, route }])
+      expect(parsed).toEqual([{ ...validReceipt, route: undefined }])
+    }
   })
 
   test("a present-but-invalid outcome drops the whole receipt", () => {
@@ -317,7 +368,7 @@ describe("parseReceiptsPayload", () => {
       decision: {
         kind: "apply",
         model: ref("p", "m"),
-        tier: "standard",
+        route: TIER,
         reason: "preferred",
         evidence: { skipped: [{ ref: ref("p", "m2"), why: "vibes" }] },
       },
@@ -353,7 +404,7 @@ describe("parseReceiptsPayload", () => {
   })
 
   test("drops receipts with malformed decision sub-structures, keeps the rest", () => {
-    const base = { at: 1, sessionID: "s", unitID: "s#1", tier: "standard" }
+    const base = { at: 1, sessionID: "s", unitID: "s#1", route: TIER }
     const malformed: unknown[] = [
       // evidence is not a record
       {
@@ -566,6 +617,16 @@ describe("ReceiptStore", () => {
     })
   })
 
+  test("round-trips the receipt's route metadata", async () => {
+    const storage = new FakeReceiptsStorage()
+    const store = new ReceiptStore(storage)
+    await store.record(input({ route: SET, decision: applyDecision({ route: SET }) }))
+    const restarted = new ReceiptStore(storage)
+    await restarted.load()
+    expect(restarted.snapshot()).toEqual(store.snapshot())
+    expect(restarted.snapshot()[0]?.route).toEqual(SET)
+  })
+
   test("evicts the oldest beyond the cap and keeps id monotonicity", async () => {
     const storage = new FakeReceiptsStorage()
     const store = new ReceiptStore(storage)
@@ -711,6 +772,31 @@ describe("ReceiptStore", () => {
     expect(store.snapshot()).toHaveLength(0)
     expect(storage.writes).toBe(0)
   })
+
+  test("rejects a route the read path would drop", async () => {
+    // A malformed or oversized set id could never survive a reload, so it must
+    // not be persisted: the write path holds the same shape rule as the read
+    // path (a set id stays valid across its own deletion).
+    const storage = new FakeReceiptsStorage()
+    const store = new ReceiptStore(storage)
+    await expect(store.record(input({ route: { kind: "set", id: "Not A Slug" } }))).rejects.toThrow(
+      /route/,
+    )
+    await expect(
+      store.record(input({ route: { kind: "set", id: "s".repeat(MAX_MODEL_SET_ID + 1) } })),
+    ).rejects.toThrow(/route/)
+    await expect(
+      store.record(input({ route: { kind: "tier", tier: "extreme" } as never })),
+    ).rejects.toThrow(/route/)
+    await expect(store.record(input({ route: null as never }))).rejects.toThrow(/route/)
+    await expect(store.record(input({ route: [] as never }))).rejects.toThrow(/route/)
+    await expect(store.record(input({ route: "tier:quick" as never }))).rejects.toThrow(/route/)
+    await expect(store.record(input({ route: { kind: "elsewhere" } as never }))).rejects.toThrow(
+      /route/,
+    )
+    expect(store.snapshot()).toHaveLength(0)
+    expect(storage.writes).toBe(0)
+  })
 })
 
 describe("receipt properties", () => {
@@ -729,11 +815,15 @@ describe("receipt properties", () => {
     ref: refArb,
     why: fc.constantFrom(...SKIP_REASONS),
   })
+  const routeArb: fc.Arbitrary<RouteRef> = fc.oneof(
+    fc.constantFrom(...TIERS).map((tier): RouteRef => ({ kind: "tier", tier })),
+    fc.constantFrom("coding", "review", "deleted-set").map((id): RouteRef => ({ kind: "set", id })),
+  )
   const applyArb = fc
     .record({
       kind: fc.constant("apply" as const),
       model: refArb,
-      tier: fc.option(fc.constantFrom(...TIERS), { nil: undefined }),
+      route: fc.option(routeArb, { nil: undefined }),
       reason: fc.constantFrom(...APPLY_REASONS),
       skipped: fc.array(skipArb, { maxLength: 3 }),
       probeId: fc.option(freeText, { nil: undefined }),
@@ -741,7 +831,7 @@ describe("receipt properties", () => {
     .map((raw) => ({
       kind: raw.kind,
       model: raw.model,
-      ...(raw.tier !== undefined ? { tier: raw.tier } : {}),
+      ...(raw.route !== undefined ? { route: raw.route } : {}),
       reason: raw.reason,
       evidence: {
         skipped: raw.skipped,
@@ -806,7 +896,7 @@ describe("receipt properties", () => {
       at: fc.nat({ max: 2 ** 40 }),
       sessionID: identifier,
       unitID: fc.option(identifier, { nil: undefined }),
-      tier: fc.option(fc.constantFrom(...TIERS), { nil: undefined }),
+      route: fc.option(routeArb, { nil: undefined }),
       core: coreArb,
       wrapped: decisionArb,
     })
@@ -816,7 +906,7 @@ describe("receipt properties", () => {
         at: raw.at,
         sessionID: raw.sessionID,
         ...(raw.unitID !== undefined ? { unitID: raw.unitID } : {}),
-        ...(raw.tier !== undefined ? { tier: raw.tier } : {}),
+        ...(raw.route !== undefined ? { route: raw.route } : {}),
         decision,
       }
     })

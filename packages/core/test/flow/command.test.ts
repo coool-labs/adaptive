@@ -51,7 +51,7 @@ describe("runAdaptiveCommand", () => {
     for (const [input, title] of [
       ["", "Adaptive (observe)"],
       ["  status ", "Adaptive (observe)"],
-      ["tiers", "Tier"],
+      ["tiers", "Models"],
     ] as const) {
       const host = scripted()
       await runAdaptiveCommand(host.env, input)

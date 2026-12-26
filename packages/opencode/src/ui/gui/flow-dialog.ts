@@ -46,6 +46,13 @@ type FlowScreen =
       readonly lines: readonly string[]
       readonly showBack: boolean
     }
+  | {
+      readonly kind: "input"
+      readonly title: string
+      readonly placeholder: string
+      readonly value?: string
+      readonly showBack: boolean
+    }
 
 interface RequestResult<R> {
   readonly key: (key: string) => R
@@ -83,6 +90,12 @@ export interface FlowDialog {
     readonly message: string
     readonly confirmLabel?: string
   }): Promise<boolean | undefined>
+  /** A single-line text prompt (ADP-066: model-set names). */
+  input(spec: {
+    readonly title: string
+    readonly placeholder: string
+    readonly value?: string
+  }): Promise<string | undefined>
   alert(spec: { readonly title: string; readonly message: string }): Promise<undefined>
   table(spec: { readonly title: string; readonly lines: readonly string[] }): Promise<undefined>
   render(props?: { readonly data?: unknown }): UiNode | null
@@ -297,6 +310,20 @@ function footerButtons(
       }),
     )
   }
+  if (screen.kind === "input") {
+    buttons.push(
+      ui.button({
+        key: "adaptive-flow-submit",
+        text: "Save",
+        variant: "primary",
+        size: "normal",
+        shrink: false,
+        onPress: () => {
+          request.key("submit")
+        },
+      }),
+    )
+  }
   return buttons
 }
 
@@ -346,6 +373,11 @@ export function createFlowDialog(
       if (next.kind === "select" && next.placeholder !== undefined) {
         resettingEditor = true
         editor.SetText("")
+        resettingEditor = false
+      }
+      if (next.kind === "input") {
+        resettingEditor = true
+        editor.SetText(next.value ?? "")
         resettingEditor = false
       }
       rerender.Fire()
@@ -425,6 +457,20 @@ export function createFlowDialog(
         cancel: () => false,
       })
     },
+    input(spec) {
+      const next: FlowScreen = {
+        kind: "input",
+        title: spec.title,
+        placeholder: spec.placeholder,
+        showBack: !isRootScreen(spec.title),
+        ...(spec.value === undefined ? {} : { value: spec.value }),
+      }
+      return request<string | undefined>(next, {
+        key: () => editor.Text(),
+        back: () => undefined,
+        cancel: () => undefined,
+      })
+    },
     alert(spec) {
       const close = (): undefined => undefined
       const next: FlowScreen = { kind: "alert", title: spec.title, message: spec.message }
@@ -455,6 +501,18 @@ export function createFlowDialog(
       let body: UiChild[]
       if (current.kind === "select") {
         body = selectBody(ui, current, editor, requestState)
+      } else if (current.kind === "input") {
+        body = [
+          ui.field({
+            key: "adaptive-flow-input",
+            editor,
+            placeholder: current.placeholder,
+            size: "large",
+            w: "full",
+            autofocus: true,
+            clearable: true,
+          }),
+        ]
       } else if (current.kind === "table") {
         body = [
           ui.box(

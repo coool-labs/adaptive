@@ -20,7 +20,7 @@ import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
 import { RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/types"
 import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { migrateSettings } from "@coool/adaptive-core/state/settings/parse"
 
 type AnyCallback = (input: never) => unknown
@@ -188,9 +188,10 @@ export function settingsJSON(
   agentTiers: Record<string, string> = {},
 ): Record<string, unknown> {
   return {
-    version: 1,
+    version: 2,
     mode,
     tiers: { quick: [], standard: [], advanced: [], ...tiers },
+    sets: [],
     pin,
     agentTiers,
     inviteDismissed: false,
@@ -209,7 +210,7 @@ export function storedParked(storage: { data: Map<string, unknown> }): unknown {
   return storage.data.get(PARKED_KEY)
 }
 
-export function storedSettings(storage: { data: Map<string, unknown> }): SettingsV1 {
+export function storedSettings(storage: { data: Map<string, unknown> }): Settings {
   return migrateSettings(storage.data.get(SETTINGS_KEY))
 }
 

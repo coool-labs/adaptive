@@ -6,18 +6,18 @@
  * them — the in-memory snapshot is only advanced after a successful write.
  */
 import { applyPatch, migrateSettings } from "./parse.js"
-import type { PatchResult, SettingsPatch, SettingsStorage, SettingsV1 } from "./types.js"
+import type { PatchResult, SettingsPatch, SettingsStorage, Settings } from "./types.js"
 import { defaultSettings } from "./parse.js"
 
 export class SettingsStore {
-  #current: SettingsV1 = defaultSettings()
+  #current: Settings = defaultSettings()
   /** Tail of the update chain; keeps awaiting updates serialized. */
   #queue: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: SettingsStorage) {}
 
   /** Current snapshot (defaults until the first successful load). */
-  get(): SettingsV1 {
+  get(): Settings {
     return this.#current
   }
 
@@ -26,7 +26,7 @@ export class SettingsStore {
    * defaults instead of breaking setup; the record is not rewritten here, so
    * a later successful patch simply re-stamps the current version.
    */
-  load(): Promise<SettingsV1> {
+  load(): Promise<Settings> {
     // No rejection tail: #load is total (the read is caught and
     // migrateSettings never throws), so run cannot reject and poison the
     // chain — unlike update(), whose write can fail.
@@ -35,7 +35,7 @@ export class SettingsStore {
     return run
   }
 
-  async #load(): Promise<SettingsV1> {
+  async #load(): Promise<Settings> {
     let raw: unknown
     try {
       raw = await this.storage.read()

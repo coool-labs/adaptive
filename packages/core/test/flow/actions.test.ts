@@ -97,7 +97,7 @@ describe("resumeHere / cancelHere", () => {
     expect(waiting.alerts).toEqual([
       {
         title: "Parked work",
-        message: "No model in this tier is available yet. Adaptive keeps waiting and retries.",
+        message: "No model in this route is available yet. Adaptive keeps waiting and retries.",
       },
     ])
 
@@ -141,8 +141,8 @@ describe("runParkedWork", () => {
   const waiting = snapshot({
     parked: 2,
     waiting: [
-      { sessionID: "s1", tier: "standard", resumeAt: null },
-      { sessionID: "other", tier: "quick", resumeAt: null },
+      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
+      { sessionID: "other", route: { kind: "set", id: "fast" }, resumeAt: null },
     ],
   })
   const actions = {
@@ -156,7 +156,60 @@ describe("runParkedWork", () => {
     expect(host.alerts).toEqual([{ title: "Parked work", message: "No parked work." }])
   })
 
-  it("lists every waiting session and resumes this one", async () => {
+  it("explains parked work that is held instead of claiming nothing is parked", async () => {
+    const host = scripted({ status: snapshot({ parked: 1 }), sessionID: "s1" })
+    expect(await runParkedWork(host.env, actions)).toBe(false)
+    expect(host.alerts[0]?.message).toContain("held until its route is restored")
+  })
+
+  it("lists held work beside waiting work and cancels this session's held wait directly", async () => {
+    const status = snapshot({
+      parked: 2,
+      waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null }],
+      held: [{ sessionID: "s2", route: { kind: "set", id: "gone" } }],
+    })
+    const host = scripted({ status, sessionID: "s2" })
+    host.picks.push("This session (held)")
+    expect(await runParkedWork(host.env, actions)).toBe(false)
+    expect(host.selects).toEqual([
+      {
+        title: "Parked work",
+        options: [
+          { title: "s1", description: "standard · waiting" },
+          {
+            title: "This session (held)",
+            description: "held · set:gone · route unavailable or retries spent",
+          },
+        ],
+      },
+    ])
+    expect(host.toasts).toEqual([{ message: "Parked work cancelled", variant: "success" }])
+  })
+
+  it("cannot resume held work and says so when no cancel is wired", async () => {
+    const status = snapshot({
+      parked: 1,
+      held: [{ sessionID: "s1", route: { kind: "set", id: "gone" } }],
+    })
+    const host = scripted({ status, sessionID: "s1" })
+    host.picks.push("This session (held)")
+    expect(await runParkedWork(host.env, { resume: actions.resume })).toBe(false)
+    expect(host.alerts[0]?.message).toContain("cannot cancel it")
+    expect(host.selects).toHaveLength(1)
+  })
+
+  it("points another session's held work at its own session", async () => {
+    const status = snapshot({
+      parked: 1,
+      held: [{ sessionID: "s2", route: { kind: "set", id: "gone" } }],
+    })
+    const host = scripted({ status, sessionID: "s1" })
+    host.picks.push("s2")
+    expect(await runParkedWork(host.env, actions)).toBe(false)
+    expect(host.alerts[0]?.message).toContain("Open the waiting session")
+  })
+
+  it("lists every waiting session by its route and resumes this one", async () => {
     const host = scripted({ status: waiting, sessionID: "s1" })
     host.picks.push("This session", "Resume now")
     expect(await runParkedWork(host.env, actions)).toBe(true)
@@ -165,13 +218,13 @@ describe("runParkedWork", () => {
         title: "Parked work",
         options: [
           { title: "This session", description: "standard · waiting" },
-          { title: "other", description: "quick · waiting" },
+          { title: "other", description: "set:fast · waiting" },
         ],
       },
       {
         title: "This session's parked work",
         options: [
-          { title: "Resume now", description: "try the tier again" },
+          { title: "Resume now", description: "try the route again" },
           { title: "Cancel", description: "drop the wait; your next prompt starts fresh" },
         ],
       },
@@ -215,7 +268,9 @@ describe("runParkedWork", () => {
 
   it("reads the wall clock when the host injects none", async () => {
     const host = scripted({
-      status: snapshot({ waiting: [{ sessionID: "s1", tier: "standard", resumeAt: 0 }] }),
+      status: snapshot({
+        waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: 0 }],
+      }),
       sessionID: "s1",
       clock: false,
     })

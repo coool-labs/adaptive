@@ -5,7 +5,7 @@ import {
   parseEscalationRequest,
 } from "@coool/adaptive-core/execution/escalation/index"
 import { isTierName, nextTier } from "@coool/adaptive-core/routing/tier-policy/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { VIRTUAL_IDS, type VirtualID } from "../router.js"
 import { branchState, TIER_TOOL, type BranchEntry } from "../task.js"
 
@@ -45,7 +45,7 @@ export function selectedVirtual(model: ToolContext["model"]): VirtualID | undefi
  * pins always win; tier pins require the user's explicit escalation opt-in.
  */
 function routing(
-  settings: SettingsV1,
+  settings: Settings,
   model: ToolContext["model"],
   escalateFromPinned: boolean,
 ): { readonly id: VirtualID } | { readonly ignored: string } {
@@ -58,7 +58,7 @@ function routing(
   return { id }
 }
 
-export function tierTool(settings: () => Promise<SettingsV1>) {
+export function tierTool(settings: () => Promise<Settings>) {
   return {
     name: TIER_TOOL,
     label: "Adaptive tier",
@@ -99,7 +99,7 @@ export function tierTool(settings: () => Promise<SettingsV1>) {
 }
 
 export function escalationTool(
-  settings: () => Promise<SettingsV1>,
+  settings: () => Promise<Settings>,
   escalateFromPinned: () => Promise<boolean>,
 ) {
   return {

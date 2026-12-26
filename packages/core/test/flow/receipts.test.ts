@@ -48,7 +48,7 @@ function applyDecision(): Decision {
   return {
     kind: "apply",
     model: { providerID: "prov", id: "m1", variant: "high" },
-    tier: "standard",
+    route: { kind: "tier", tier: "standard" },
     reason: "preferred",
     evidence: { skipped: [] },
   }
@@ -75,6 +75,15 @@ describe("summarizeDecision", () => {
         evidence: { skipped: [] },
       }),
     ).toBe("apply p/m (fallback)")
+    expect(
+      summarizeDecision({
+        kind: "apply",
+        model: { providerID: "p", id: "m" },
+        route: { kind: "set", id: "opus" },
+        reason: "fallback",
+        evidence: { skipped: [] },
+      }),
+    ).toBe("apply p/m [set:opus] (fallback)")
     expect(summarizeDecision({ kind: "defer", reason: "routing-defer" })).toBe(
       "defer: routing-defer",
     )
@@ -141,7 +150,7 @@ describe("receiptDetail", () => {
       "when: 1m ago (2026-10-31T00:00:00.000Z)",
       "session: s1",
       "unit: -",
-      "tier: -",
+      "route: -",
       "decision: apply prov/m1@high [standard] (preferred)",
       "outcome: failed (outage)",
       "",
@@ -149,10 +158,15 @@ describe("receiptDetail", () => {
     ])
   })
 
-  it("renders unit and tier when present", () => {
-    const text = receiptDetail(receipt({ unitID: "s1#1", tier: TIERS[1] }))
+  it("renders unit and route when present", () => {
+    const text = receiptDetail(receipt({ unitID: "s1#1", route: { kind: "tier", tier: TIERS[1] } }))
     expect(text).toContain("unit: s1#1")
-    expect(text).toContain("tier: standard")
+    expect(text).toContain("route: standard")
+  })
+
+  it("renders a manual-set route by its short key", () => {
+    const text = receiptDetail(receipt({ route: { kind: "set", id: "opus" } }))
+    expect(text).toContain("route: set:opus")
   })
 })
 
@@ -183,7 +197,7 @@ describe("whatHappened", () => {
       ),
     ).toMatch(/moved the turn/)
     expect(whatHappened(receipt({ decision: { kind: "park", reason: "all-blocked" } }))).toMatch(
-      /Every resource in the tier/,
+      /Every resource in the route/,
     )
     expect(
       whatHappened(

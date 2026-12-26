@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest"
 import * as scheduler from "@coool/adaptive-core/routing/scheduler/admit"
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { ToolCapability } from "../src/capabilities.js"
 import { afterRun, recordOutcome, type AdaptiveSources } from "../src/host/extension.js"
 import { virtualModels } from "../src/host/routing.js"
@@ -30,7 +30,7 @@ const lockedFile: JsonFile = {
   update: () => Promise.reject(new Error("health locked")),
 }
 function sources(
-  read: () => Promise<SettingsV1>,
+  read: () => Promise<Settings>,
   capabilities: () => Promise<readonly ToolCapability[]> = () => Promise.resolve([]),
   file: JsonFile = memoryFile(),
 ): AdaptiveSources {
@@ -514,7 +514,7 @@ it("records routed assistant outcomes unless the effective mode is off", async (
   const record = (
     file: JsonFile,
     model: { provider: string; id: string } | undefined,
-    mode: SettingsV1["mode"] = "active",
+    mode: Settings["mode"] = "active",
   ) =>
     recordOutcome(
       outage,

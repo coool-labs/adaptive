@@ -61,7 +61,7 @@ function representativeInput(): SchedulerInput {
     routing: { kind: "tier", tier: "standard", source: "default" },
     demand: { tools: true, contextTokens: 12_000 },
     inventory,
-    tierCandidates: standard,
+    candidates: standard,
     health,
     capacity,
   })

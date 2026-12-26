@@ -1003,7 +1003,8 @@ describe("runtime e2e: supervision lifecycle", () => {
       if (hasFallback) {
         const recoveredReceipt = (r: Receipt): boolean =>
           r.sessionID !== parent.id &&
-          r.tier === "quick" &&
+          r.route?.kind === "tier" &&
+          r.route.tier === "quick" &&
           r.decision.kind === "apply" &&
           r.decision.model.providerID === "backup" &&
           r.outcome?.status === "succeeded"
@@ -1014,7 +1015,8 @@ describe("runtime e2e: supervision lifecycle", () => {
           all.some(
             (r) =>
               r.sessionID === recovered?.sessionID &&
-              r.tier === "quick" &&
+              r.route?.kind === "tier" &&
+              r.route.tier === "quick" &&
               r.outcome?.status === "failed" &&
               r.outcome.category === category,
           ),
@@ -1030,9 +1032,11 @@ describe("runtime e2e: supervision lifecycle", () => {
           },
         ])
         expect(all.some((r) => r.decision.kind === "escalate")).toBe(false)
-        expect(all.filter((r) => r.sessionID === parent.id).every((r) => r.tier !== "quick")).toBe(
-          true,
-        )
+        expect(
+          all
+            .filter((r) => r.sessionID === parent.id)
+            .every((r) => !(r.route?.kind === "tier" && r.route.tier === "quick")),
+        ).toBe(true)
       } else {
         const parkedReceipt = (r: Receipt): boolean =>
           r.sessionID !== parent.id &&
@@ -1042,8 +1046,8 @@ describe("runtime e2e: supervision lifecycle", () => {
         const parked = all.find(parkedReceipt)
         expect(parked, diagnostic(all)).toBeDefined()
         // The first unit was admitted on the child's role tier, so its park
-        // is durable at that tier (a lost agent hint would park "standard").
-        expect(parked).toMatchObject({ tier: "quick" })
+        // is durable at that route (a lost agent hint would park "standard").
+        expect(parked).toMatchObject({ route: { kind: "tier", tier: "quick" } })
         expect(
           all.some(
             (r) =>

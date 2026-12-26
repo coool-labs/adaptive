@@ -229,7 +229,7 @@ export function parkingHandlers(
         at: sources.parking.clock(),
         sessionID: session,
         unitID: unit,
-        tier,
+        route: { kind: "tier", tier },
         decision,
       })
       const { verbosity } = await readPreferences(sources.preferences)

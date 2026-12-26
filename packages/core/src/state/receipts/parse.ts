@@ -25,8 +25,8 @@ import type {
   ParkDecision,
   SkippedCandidate,
 } from "../../routing/scheduler/types.js"
-import { TIERS } from "../../routing/tier-policy/types.js"
-import type { TierName } from "../../routing/tier-policy/types.js"
+import { TIERS, isModelSetId } from "../../routing/tier-policy/types.js"
+import type { RouteRef, TierName } from "../../routing/tier-policy/types.js"
 import { INTERRUPT_REASONS } from "../../routing/work-unit/interruption.js"
 import { FAILURE_CATEGORIES } from "../../health/classifier/types.js"
 import { parseModelRef } from "../settings/parse.js"
@@ -57,6 +57,27 @@ function parseVocab<V extends readonly string[]>(
 function parseTier(raw: unknown): TierName | undefined {
   if (typeof raw !== "string") return undefined
   return TIERS.find((tier) => tier === raw)
+}
+
+/**
+ * Receipt routes migrate from the v1 bare `tier`. A set id is shape-checked
+ * only: history must survive the deletion of the set it names.
+ */
+function parseRoute(raw: Record<string, unknown>): RouteRef | undefined {
+  const routeRaw = raw["route"]
+  if (isRecord(routeRaw)) {
+    if (routeRaw["kind"] === "tier") {
+      const tier = parseTier(routeRaw["tier"])
+      return tier === undefined ? undefined : { kind: "tier", tier }
+    }
+    if (routeRaw["kind"] === "set") {
+      const id = routeRaw["id"]
+      return typeof id === "string" && isModelSetId(id) ? { kind: "set", id } : undefined
+    }
+    return undefined
+  }
+  const tier = parseTier(raw["tier"])
+  return tier === undefined ? undefined : { kind: "tier", tier }
 }
 
 function parseOptionalBounded(raw: unknown): string | undefined {
@@ -92,11 +113,11 @@ function parseApply(raw: Record<string, unknown>): ApplyDecision | undefined {
   if (model === undefined || reason === undefined || evidence === undefined) {
     return undefined
   }
-  const tier = parseTier(raw["tier"])
+  const route = parseRoute(raw)
   return {
     kind: "apply",
     model,
-    ...(tier !== undefined ? { tier } : {}),
+    ...(route !== undefined ? { route } : {}),
     reason,
     evidence,
   }
@@ -211,7 +232,7 @@ function parseReceipt(raw: unknown): Receipt | undefined {
     return undefined
   }
   const unitID = parseOptionalBounded(raw["unitID"])
-  const tier = parseTier(raw["tier"])
+  const route = parseRoute(raw)
   // A present-but-invalid outcome invalidates the whole record: stripping
   // just the outcome would break first-outcome-wins across a restart (the
   // receipt would accept a later, different outcome as its first).
@@ -225,7 +246,7 @@ function parseReceipt(raw: unknown): Receipt | undefined {
     at,
     sessionID,
     ...(unitID !== undefined ? { unitID } : {}),
-    ...(tier !== undefined ? { tier } : {}),
+    ...(route !== undefined ? { route } : {}),
     decision,
     ...(outcome !== undefined ? { outcome } : {}),
   }
@@ -239,7 +260,7 @@ export function parseReceiptsPayload(raw: unknown): Receipt[] {
   let list: unknown
   if (isRecord(raw)) {
     const version = raw["version"]
-    if (version !== RECEIPTS_VERSION && version !== undefined) return []
+    if (version !== RECEIPTS_VERSION && version !== 1 && version !== undefined) return []
     list = raw["receipts"]
   } else if (Array.isArray(raw)) {
     list = raw

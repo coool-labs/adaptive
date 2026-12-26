@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest"
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { SESSION_ENTRY } from "../src/session.js"
 import { registerAdaptive, type AdaptiveSources } from "../src/host/extension.js"
 import type { BranchEntry } from "../src/task.js"
@@ -10,7 +10,7 @@ import { memoryFile } from "./memory-file.js"
 
 const faux = fauxProvider({ provider: "local", models: [{ id: "a" }, { id: "b" }] })
 const [a] = faux.models
-const settings: SettingsV1 = {
+const settings: Settings = {
   ...defaultSettings(),
   mode: "active",
   tiers: {

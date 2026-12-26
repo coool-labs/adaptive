@@ -242,7 +242,7 @@ describe("goal continuity — the paid fallback's credits deplete", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -274,7 +274,7 @@ describe("goal continuity — the paid fallback's credits deplete", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -405,7 +405,7 @@ describe("goal continuity — several limit changes inside one goal", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        tier: "standard",
+        route: { kind: "tier", tier: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -423,7 +423,11 @@ describe("goal continuity — several limit changes inside one goal", () => {
     await runOutOfQuota(h, "s1", CODEX)
     await runOutOfQuota(h, "s1", GLM)
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
-      expect.objectContaining({ sessionID: "s1", tier: "standard", attempts: 1 }),
+      expect.objectContaining({
+        sessionID: "s1",
+        route: { kind: "tier", tier: "standard" },
+        attempts: 1,
+      }),
     ])
     expect(h.session.log.filter((entry) => entry === CONTINUE("s1"))).toHaveLength(5)
   })
@@ -467,7 +471,11 @@ describe("goal continuity — every resource exhausted at once", () => {
     expect(h.scheduler.pending()[0]?.delayMs).toBe(60_000 + WAKE_GRACE_MS)
     const status = await h.supervisor.status()
     expect(status.waiting).toEqual([
-      { sessionID: "s1", tier: "standard", resumeAt: h.clock.now + 60_000 + WAKE_GRACE_MS },
+      {
+        sessionID: "s1",
+        route: { kind: "tier", tier: "standard" },
+        resumeAt: h.clock.now + 60_000 + WAKE_GRACE_MS,
+      },
     ])
   })
 
@@ -603,7 +611,7 @@ describe("goal continuity — subagents on their own tier", () => {
     })
     await flush()
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
-      expect.objectContaining({ sessionID: "s-sub", tier: "quick" }),
+      expect.objectContaining({ sessionID: "s-sub", route: { kind: "tier", tier: "quick" } }),
     ])
     // The parked subagent wakes on its own and continues when credits return.
     h.clock.now += QUOTA_WINDOW + WAKE_GRACE_MS
@@ -818,7 +826,7 @@ describe("goal continuity — a subagent auto-switches off a usage limit mid-run
     })
     await flush()
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
-      expect.objectContaining({ sessionID: "s-sub", tier: "standard" }),
+      expect.objectContaining({ sessionID: "s-sub", route: { kind: "tier", tier: "standard" } }),
     ])
   })
 })
@@ -1009,7 +1017,7 @@ describe("goal continuity — parked goal survives idle wake cycles", () => {
       h.clock.now += WAKE_GRACE_MS
       await h.scheduler.fire()
       const [record] = parseParkedPayload(storedParked(h.storage))
-      expect(record).toMatchObject({ sessionID: "s1", tier: "standard" })
+      expect(record).toMatchObject({ sessionID: "s1", route: { kind: "tier", tier: "standard" } })
       expect(record?.attempts).toBeUndefined()
     }
     expect(h.session.log.filter((entry) => entry === CONTINUE("s1"))).toHaveLength(

@@ -92,7 +92,7 @@ export function observeInput(
         const receipt = await recordReceipt(sources.receipts, {
           at: sources.health.clock(),
           sessionID: session,
-          tier: prepared.plan.tier,
+          route: { kind: "tier", tier: prepared.plan.tier },
           decision,
         })
         const { verbosity } = await readPreferences(sources.preferences)

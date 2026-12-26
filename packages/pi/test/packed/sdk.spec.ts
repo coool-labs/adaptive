@@ -195,7 +195,7 @@ try {
   writeFileSync(
     receiptsPath,
     JSON.stringify({
-      version: 1,
+      version: 2,
       receipts: Array.from({ length: 200 }, (_, index) => ({ ...template, id: index + 1 })),
     }),
   )

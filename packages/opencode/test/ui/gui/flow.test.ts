@@ -1,4 +1,4 @@
-// covers: ["ADP-033", "ADP-034"]
+// covers: ["ADP-033", "ADP-034", "ADP-066", "ADP-067"]
 import { describe, expect, it } from "vitest"
 
 import {
@@ -10,6 +10,7 @@ import {
   rpcDirectory,
 } from "../../../src/ui/gui/flow.js"
 import { hostServices } from "../../../src/ui/gui/host.js"
+import { createFlowDialog } from "../../../src/ui/gui/flow-dialog.js"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import {
@@ -34,8 +35,10 @@ function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
     mode: "observe",
     pin: null,
     tiers: { quick: [], standard: [], advanced: [] },
+    sets: [],
     parked: 0,
     waiting: [],
+    held: [],
     receipts: 0,
     ...overrides,
   }
@@ -205,6 +208,87 @@ describe("guiView", () => {
   })
 })
 
+describe("guiView input", () => {
+  /**
+   * A flow dialog the test drives itself: `fakeFlow` scripts every field screen
+   * as a select, so the input screen is inspected through `render()` here.
+   */
+  function dialog(f: FakeHost): {
+    readonly flow: ReturnType<typeof createFlowDialog>
+    readonly text: () => string
+    readonly type: (next: string) => void
+  } {
+    let text = ""
+    const editor = {
+      Text: () => text,
+      SetText: (next: string) => {
+        text = next
+      },
+      Focus: () => undefined,
+      Changed: { Connect: () => ({ Disconnect: () => undefined }) },
+    }
+    let version = 0
+    const signal = {
+      Fire: () => {
+        version += 1
+      },
+      Version: () => version,
+    }
+    return {
+      flow: createFlowDialog(f.host, fakeUi().ui, editor, signal),
+      text: () => text,
+      type: (next) => {
+        text = next
+      },
+    }
+  }
+
+  function pressKey(flow: ReturnType<typeof createFlowDialog>, key: string): void {
+    const rendered = flow.render()
+    if (rendered === null) throw new Error("no flow screen")
+    const button = walk(rendered as UiNodeRecord).find(
+      (entry) => entry.kind === "button" && entry.props["key"] === key,
+    )
+    const onPress = button?.props["onPress"]
+    if (typeof onPress !== "function") throw new Error(`no button ${key}`)
+    ;(onPress as () => void)()
+  }
+
+  it("renders a text field with the current value and resolves the typed text on Save", async () => {
+    const f = fakeHost()
+    const { flow, text, type } = dialog(f)
+    const view = guiView(f.host, flow)
+    const answer = view.input({
+      title: "Rename set",
+      placeholder: "Set name",
+      value: "Opus only",
+    })
+    const rendered = flow.render()
+    if (rendered === null) throw new Error("no flow screen")
+    const nodes = walk(rendered as UiNodeRecord)
+    const field = nodes.find((entry) => entry.props["key"] === "adaptive-flow-input")
+    expect(field?.kind).toBe("field")
+    expect(field?.props["placeholder"]).toBe("Set name")
+    // The prefilled value is handed to the editor the field renders through.
+    expect(text()).toBe("Opus only")
+    type("Opus only v2")
+    pressKey(flow, "adaptive-flow-submit")
+    await expect(answer).resolves.toBe("Opus only v2")
+  })
+
+  it("resolves undefined when the input screen is backed out of or dismissed", async () => {
+    const f = fakeHost()
+    const { flow } = dialog(f)
+    const backed = flow.input({ title: "Rename set", placeholder: "Set name" })
+    pressKey(flow, "adaptive-flow-back")
+    await expect(backed).resolves.toBeUndefined()
+
+    const dismissed = flow.input({ title: "Rename set", placeholder: "Set name" })
+    flow.dismiss()
+    await expect(dismissed).resolves.toBeUndefined()
+  })
+})
+
 describe("fetchModelSummaries", () => {
   const payload = {
     data: [
@@ -285,9 +369,9 @@ describe("openAdaptive", () => {
           return ok({ mode: null })
         case "session-mode.set":
           return ok({ ok: true })
-        case "tier-request.get":
-          return ok({ tier: "advanced" })
-        case "tier-request.set":
+        case "route-request.get":
+          return ok({ route: { kind: "tier", tier: "advanced" } })
+        case "route-request.set":
           return ok({ ok: true })
         case "health.reset":
           return voidOk()
@@ -328,11 +412,11 @@ describe("openAdaptive", () => {
     const order: string[] = []
     const script: (readonly [string, string | undefined])[] = [
       ["Adaptive (observe)", "Models"],
-      ["Tier", "standard (0)"],
+      ["Models", "standard (0)"],
       ["Tier: standard", "Add model…"],
       ["Add model", "prov/a"],
       ["Tier: standard", undefined],
-      ["Tier", undefined],
+      ["Models", undefined],
       ["Adaptive (observe)", undefined],
     ]
     let step = 0
@@ -365,7 +449,7 @@ describe("openAdaptive", () => {
       "/api/rpc/coool.adaptive/session-mode.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/tier-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
+      "/api/rpc/coool.adaptive/route-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/settings.set?location%5Bdirectory%5D=%2Fwork%2Fapp",
@@ -375,7 +459,7 @@ describe("openAdaptive", () => {
       "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
       "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/tier-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
+      "/api/rpc/coool.adaptive/route-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
     ])
     expect(f.toasts).toEqual([{ title: "Settings saved", variant: "success" }])
   })
@@ -383,7 +467,7 @@ describe("openAdaptive", () => {
   it("wires health reset, parked work and the doctor table to the session location", async () => {
     const status = snapshot({
       parked: 1,
-      waiting: [{ sessionID: "ses_1", tier: "standard", resumeAt: 5 }],
+      waiting: [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: 5 }],
       tiers: {
         quick: [],
         advanced: [],
@@ -462,13 +546,13 @@ describe("openAdaptive", () => {
     const f = scriptedHost(
       {
         "Adaptive (observe)": ["Models"],
-        Tier: ["standard (0)"],
+        Models: ["standard (0)"],
         "Tier: standard": ["Add model…"],
         "Add model": ["prov/a"],
       },
       { session: { id: "ses_f", serverId: "other", directory: "/tmp" }, currentServer: "local" },
     )
-    // A foreign session yields no session-mode/tier-request reads and a location-less path.
+    // A foreign session yields no session-mode/route-request reads and a location-less path.
     const { ui } = fakeUi()
     const { flow } = fakeFlow(f, ui)
     await openAdaptive(f.host, flow)

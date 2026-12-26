@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { rpc, scenarioScript, startHost, type StartedHost } from "./helpers.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
-import type { SettingsV1 } from "@coool/adaptive-core/state/settings/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 
 const hosts: StartedHost[] = []
 
@@ -62,7 +62,7 @@ describe("runtime e2e: routing ladder", () => {
     expect(applies.length).toBeGreaterThanOrEqual(1)
     const last = applies.at(-1)
     if (last?.decision.kind !== "apply") return
-    expect(last.decision.tier).toBe("quick")
+    expect(last.decision.route).toEqual({ kind: "tier", tier: "quick" })
     expect(last.decision.model.id).toBe("fake-model-2")
   })
 
@@ -95,7 +95,7 @@ describe("runtime e2e: routing ladder", () => {
       expect(applies.length).toBeGreaterThanOrEqual(1)
       const last = applies.at(-1)
       if (last?.decision.kind !== "apply") return
-      expect(last.decision.tier).toBe("advanced")
+      expect(last.decision.route).toEqual({ kind: "tier", tier: "advanced" })
       expect(last.decision.model.id).toBe("fake-model-2")
     },
   )
@@ -127,8 +127,8 @@ describe("runtime e2e: routing ladder", () => {
       if (pinned?.decision.kind !== "apply") return
       expect(pinned.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
       expect(pinned.decision.reason).toBe("pin")
-      // A pin is not a tier: the receipt carries no tier.
-      expect(pinned.decision.tier).toBeUndefined()
+      // A pin is not a route: the receipt carries no route.
+      expect(pinned.decision.route).toBeUndefined()
     },
   )
 
@@ -189,11 +189,12 @@ describe("runtime e2e: routing ladder", () => {
 
         const second = await startHost({ paths: { home, project } })
         // The read path is total: a corrupted record degrades to defaults.
-        const settings = (await rpc(second).settings.get()) as SettingsV1
+        const settings = (await rpc(second).settings.get()) as Settings
         expect(settings).toEqual({
-          version: 1,
+          version: 2,
           mode: "observe",
           tiers: { quick: [], standard: [], advanced: [] },
+          sets: [],
           pin: null,
           agentTiers: {},
           inviteDismissed: false,

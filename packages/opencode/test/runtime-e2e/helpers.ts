@@ -17,6 +17,7 @@ import {
   FAKE_SCENARIOS,
   type FakeProviderScript,
 } from "@coool/adaptive-testkit/fake-provider/scenarios"
+import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
 import { ADAPTIVE_RPC_ID } from "../../src/rpc/definition.js"
 
 // import.meta.dirname/url are unreliable under vite-node (not file URLs), so
@@ -87,9 +88,9 @@ export interface HostRpc {
     get(sessionID: string): Promise<unknown>
     set(sessionID: string, mode: string | null): Promise<unknown>
   }
-  tierRequest: {
+  routeRequest: {
     get(sessionID: string): Promise<unknown>
-    set(sessionID: string, tier: string | null): Promise<unknown>
+    set(sessionID: string, route: RouteRef | null): Promise<unknown>
   }
 }
 
@@ -374,9 +375,9 @@ export const rpc = (host: StartedHost): HostRpc => {
       get: (sessionID) => call("session-mode.get", { sessionID }),
       set: (sessionID, mode) => call("session-mode.set", { sessionID, mode }),
     },
-    tierRequest: {
-      get: (sessionID) => call("tier-request.get", { sessionID }),
-      set: (sessionID, tier) => call("tier-request.set", { sessionID, tier }),
+    routeRequest: {
+      get: (sessionID) => call("route-request.get", { sessionID }),
+      set: (sessionID, route) => call("route-request.set", { sessionID, route }),
     },
   }
 }
