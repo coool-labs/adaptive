@@ -176,18 +176,22 @@ export function fakeEvents(): {
   close: () => void
   signal: () => AbortSignal | undefined
 } {
-  const queue: unknown[] = []
-  let wake: (() => void) | null = null
+  interface Subscriber {
+    queue: unknown[]
+    wake: (() => void) | null
+  }
+  // Every subscription gets its own queue: the host streams each subscriber
+  // independently, and the plugin now holds two (sessions and form replies).
+  const subscribers = new Set<Subscriber>()
   let failure: { error: unknown } | null = null
   let closed = false
   let subscribedSignal: AbortSignal | undefined
-  const stream: AsyncIterable<unknown> = {
+  const streamFor = (subscriber: Subscriber): AsyncIterable<unknown> => ({
     [Symbol.asyncIterator]: () => ({
       next: async () => {
         for (;;) {
-          if (queue.length > 0) {
-            const value = queue.shift()
-            return { done: false, value }
+          if (subscriber.queue.length > 0) {
+            return { done: false as const, value: subscriber.queue.shift() }
           }
           if (failure !== null) {
             throw failure.error
@@ -196,27 +200,29 @@ export function fakeEvents(): {
             return { done: true as const, value: undefined }
           }
           await new Promise<void>((resolve) => {
-            wake = resolve
+            subscriber.wake = resolve
           })
         }
       },
     }),
-  }
+  })
   const push = (event: unknown) => {
-    queue.push(event)
-    wake?.()
+    for (const subscriber of subscribers) subscriber.queue.push(event)
+    for (const subscriber of subscribers) subscriber.wake?.()
   }
   const fail = (error: unknown) => {
     failure = { error }
-    wake?.()
+    for (const subscriber of subscribers) subscriber.wake?.()
   }
   const close = () => {
     closed = true
-    wake?.()
+    for (const subscriber of subscribers) subscriber.wake?.()
   }
   const subscribe = (options?: { signal?: AbortSignal }) => {
     subscribedSignal = options?.signal
-    return stream
+    const subscriber: Subscriber = { queue: [], wake: null }
+    subscribers.add(subscriber)
+    return streamFor(subscriber)
   }
   return {
     source: { subscribe } as unknown as EventSource,

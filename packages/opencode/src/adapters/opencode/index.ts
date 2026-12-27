@@ -19,8 +19,18 @@ export type { NarrationSession, ParentNarrationPort } from "./narration.js"
 export type { GoalCommandSource } from "./goal.js"
 export { storageSeam } from "./storage.js"
 export type { JsonSeam, StorageSource } from "./storage.js"
-export { SESSION_EVENT_TYPES, subscribeSessions } from "./events.js"
+export { SESSION_EVENT_TYPES, subscribeEvents, subscribeSessions } from "./events.js"
 export type { EventSource, SessionSubscription } from "./events.js"
+export { formSurface, modeFormInput, modeForms, MODE_FIELD, MODE_FORM_KEY } from "./forms.js"
+export type {
+  FormReplyEvent,
+  FormSession,
+  ModeFormField,
+  ModeFormInput,
+  ModeFormSource,
+} from "./forms.js"
+export { phoneId, phoneNotifications, pushDomain } from "./push.js"
+export type { PhoneNotifications, PushDomain } from "./push.js"
 export { registerSessionHooks } from "./hooks.js"
 export type { SessionHookHandlers, SessionHookSource } from "./hooks.js"
 export { ESCALATION_TOOL_NAME, escalationTool } from "./escalation-tool.js"

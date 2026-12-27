@@ -945,6 +945,8 @@ export class Supervisor {
     if (records.length === 0) return "not-parked"
     for (const record of records) await this.#parked.resume(record.id)
     this.#options.ledger.clearParked(sessionID)
+    // The user ended the wait: the phone's note is stale (ADP-069).
+    this.#settleParked(sessionID)
     this.#resumeCycles.delete(sessionID)
     await this.#rearmWake()
     return "cancelled"
@@ -1206,6 +1208,34 @@ export class Supervisor {
     }
     void narration.resumed(parentID, model).catch((error: unknown) => {
       logFailOpen("parent-narration", error)
+    })
+  }
+
+  /**
+   * Tell the phone why the session stopped (ADP-069). Parked work produces no
+   * finished turn, so the host's own notification never fires; the resume time
+   * comes from the same persisted view the status view reads. Failures are
+   * logged — a missing phone must never affect parking.
+   */
+  #notifyParked(record: ParkedRecord): void {
+    const phones = this.#options.phones
+    if (phones === undefined) return
+    void (async () => {
+      const settings = await this.#ensureSettings()
+      const { usableAt } = await this.#persistedView(settings, this.#options.clock())
+      const usable = parkedResumeAt(record, settings, usableAt)
+      await phones.waiting({ sessionID: record.sessionID, resumeAt: usable })
+    })().catch((error: unknown) => {
+      logFailOpen("push", error)
+    })
+  }
+
+  /** The wait ended (resumed, taken over, or given up): drop the phone's note. */
+  #settleParked(sessionID: string): void {
+    const phones = this.#options.phones
+    if (phones === undefined) return
+    void phones.settled(sessionID).catch((error: unknown) => {
+      logFailOpen("push", error)
     })
   }
 
@@ -2902,6 +2932,7 @@ export class Supervisor {
   async #dropParked(record: ParkedRecord): Promise<void> {
     try {
       await this.#parked.resume(record.id)
+      this.#settleParked(record.sessionID)
     } catch (error) {
       logFailOpen("parked", error)
     }
@@ -2975,6 +3006,7 @@ export class Supervisor {
           detail: `gave up after ${String(MAX_PARKED_ATTEMPTS)} resume attempts`,
         },
       })
+      this.#settleParked(record.sessionID)
       return false
     }
     this.#options.ledger.noteParked(record.sessionID)
@@ -2984,6 +3016,7 @@ export class Supervisor {
       logFailOpen("parked", error)
       return false
     }
+    this.#notifyParked(record)
     return true
   }
 
@@ -3046,6 +3079,9 @@ export class Supervisor {
       // the freshly routed admission is recorded here, unit-less; the unit
       // that opens next adopts it and carries the outcome.
       await this.#recordReceipt({ sessionID: record.sessionID, route: record.route, decision })
+      // The wait is over from here on: if this delivery fails the record is
+      // re-parked and the note is sent again (ADP-069).
+      this.#settleParked(record.sessionID)
       delivering = true
       const takenOver = (): boolean => ledger.takeovers(record.sessionID) !== takeovers
       void this.#deliverResume(

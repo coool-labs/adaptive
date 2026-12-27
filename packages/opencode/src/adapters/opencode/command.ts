@@ -27,6 +27,11 @@ export interface CommandSource {
   setMode(
     mode: OperatingMode,
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] }>
+  /**
+   * Post the native mode picker instead of the text status (ADP-069). False
+   * means the host has no form surface or the post failed: use the text.
+   */
+  form?(sessionID: string): Promise<boolean>
 }
 
 type Action = { kind: "status" } | { kind: "mode"; mode: OperatingMode } | { kind: "usage" }
@@ -43,7 +48,7 @@ function parse(text: string): Action {
   return mode === undefined ? { kind: "usage" } : { kind: "mode", mode }
 }
 
-function modeLine(prefix: string, mode: OperatingMode): string {
+export function modeLine(prefix: string, mode: OperatingMode): string {
   return `${prefix} ${mode} — ${modeDescription(mode)}.`
 }
 
@@ -63,12 +68,15 @@ function statusLines(snapshot: StatusSnapshot): string[] {
   return [modeLine("Adaptive:", snapshot.mode), ...models, ...HELP]
 }
 
-async function reply(source: CommandSource, text: string): Promise<string[]> {
+async function reply(source: CommandSource, sessionID: string, text: string): Promise<string[]> {
   const action = parse(text)
   switch (action.kind) {
     case "usage":
       return [USAGE]
     case "status":
+      // The mobile apps render a form as native buttons (ADP-069); the text is
+      // the fallback for hosts without that surface.
+      if (source.form !== undefined && (await source.form(sessionID))) return []
       return statusLines(await source.status())
     case "mode": {
       const result = await source.setMode(action.mode)
@@ -86,9 +94,11 @@ async function reply(source: CommandSource, text: string): Promise<string[]> {
  * app never mounts plugin GUI bundles, but it lists server commands in the
  * composer's slash menu, so this is the one channel that reaches it. The name
  * differs from the TUI's `/adaptive` on purpose: a same-named server command
- * appears twice in the TUI palette. Replies are plain text posted without
- * waking the model, one message per line: the web timeline shows each message
- * as a single truncated row, so a long reply would hide its end.
+ * appears twice in the TUI palette. On hosts with the form surface the status
+ * arrives as the native mode picker (ADP-069). Text replies are plain messages
+ * posted without waking the model, one message per line: the web timeline
+ * shows each message as a single truncated row, so a long reply would hide
+ * its end.
  */
 export function adaptiveCommand(
   source: CommandSource,
@@ -98,10 +108,12 @@ export function adaptiveCommand(
     name: COMMAND_NAME,
     description: `Adaptive mode and status: /${COMMAND_NAME} | on | off | observe | active`,
     execute: async (input: { sessionID: string; prompt: { text: string } }): Promise<void> => {
-      const lines = await reply(source, input.prompt.text).catch((error: unknown) => {
-        logFailOpen("command", error)
-        return ["Adaptive could not complete that command."]
-      })
+      const lines = await reply(source, input.sessionID, input.prompt.text).catch(
+        (error: unknown) => {
+          logFailOpen("command", error)
+          return ["Adaptive could not complete that command."]
+        },
+      )
       for (const line of lines) await say(input.sessionID, line)
     },
   }

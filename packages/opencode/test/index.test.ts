@@ -17,6 +17,7 @@ import type { ModelSource } from "../src/adapters/opencode/index.js"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
 import {
   FakeSupervisorSession,
+  flush,
   KeyFailStorage,
   seed,
   settingsJSON,
@@ -51,6 +52,19 @@ function fakeContext(options: {
   instructed?: { sessionID: string; key: string; value: string }[]
   registeredRpc?: (record: { definition: unknown; handlers: unknown }) => void
   emitted?: unknown[][]
+  form?: {
+    create: (input: {
+      sessionID: string
+      metadata?: Record<string, unknown>
+    }) => Promise<{ id: string }>
+    get: (input: { sessionID: string; formID: string }) => Promise<{
+      metadata?: Record<string, unknown>
+    }>
+  }
+  push?: {
+    send: (input: { id: string; sessionID: string; body: string }) => Promise<void>
+    clear: (ids: readonly string[]) => Promise<void>
+  }
 }): Parameters<typeof adaptivePlugin.setup>[0] {
   const infos = options.infos ?? [makeInfo("prov", "a")]
   const model: ModelSource = {
@@ -84,7 +98,9 @@ function fakeContext(options: {
           },
         },
       },
+      ...(options.form === undefined ? {} : { form: options.form }),
     },
+    experimental: { push: options.push },
     command: {
       transform: (cb: (editor: unknown) => void) => {
         cb({
@@ -130,6 +146,63 @@ function startedEvent(): unknown {
 }
 
 describe("plugin entry", () => {
+  it("posts the mobile mode picker and applies the chosen mode (ADP-069)", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    const events = fakeEvents()
+    const created: { sessionID: string; metadata?: Record<string, unknown> }[] = []
+    const said: { sessionID: string; text: string; description: string; resume: boolean }[] = []
+    const addedCommands: unknown[] = []
+    const context = fakeContext({
+      storage,
+      session,
+      events,
+      addedCommands,
+      said,
+      push: {
+        send: () => Promise.resolve(),
+        clear: () => Promise.resolve(),
+      },
+      form: {
+        create: (input) => {
+          created.push(input)
+          return Promise.resolve({ id: "f1" })
+        },
+        get: () => Promise.resolve({ metadata: { "coool.adaptive.mode": "active" } }),
+      },
+    })
+    const cleanup = await adaptivePlugin.setup(context)
+    const command = addedCommands[0] as {
+      execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void>
+    }
+    await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive" } })
+    expect(created).toHaveLength(1)
+    // The picker is the whole reply; no text status is posted beside it.
+    expect(said).toEqual([])
+    events.push({
+      type: "form.replied",
+      created: 100,
+      data: { id: "f1", sessionID: "s1", answer: { mode: "off" } },
+    })
+    await flush()
+    expect(storedSettings(storage).mode).toBe("off")
+    expect(said.map((message) => message.text)).toEqual([
+      "Adaptive switched to off — Adaptive does nothing.",
+    ])
+    // Neither a failing confirmation nor a stream error may escape the pump.
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    vi.spyOn(context.session, "synthetic").mockRejectedValue(new Error("synthetic failed"))
+    events.push({
+      type: "form.replied",
+      created: 100,
+      data: { id: "f1", sessionID: "s1", answer: { mode: "observe" } },
+    })
+    await flush()
+    events.fail(new Error("form stream down"))
+    await flush()
+    await cleanup?.()
+  })
+
   it.each(["tool", "rpc"] as const)(
     "rolls back hooks and events when %s registration fails, despite disposal errors",
     async (stage) => {

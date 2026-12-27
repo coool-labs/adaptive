@@ -10,6 +10,7 @@ import type { SessionOpsSource } from "../adapters/opencode/session-ops.js"
 import type { ModelSource } from "../adapters/opencode/inventory.js"
 import type { StorageSource } from "../adapters/opencode/storage.js"
 import type { ProcessLedger } from "../adapters/opencode/process-ledger.js"
+import type { PhoneNotifications } from "../adapters/opencode/push.js"
 
 /** What the supervisor reads from a session listing (structural, host-free). */
 export interface SupervisedSessionInfo {
@@ -100,6 +101,11 @@ export interface SupervisorOptions {
   readonly goal?: GoalSurface | undefined
   /** Model-facing narration for parent sessions, when the host supports it. */
   readonly parent?: ParentNarration | undefined
+  /**
+   * Phone notifications for parked work (ADP-069), when the host has a push
+   * channel. Omitted hosts pay nothing; the port is never load-bearing.
+   */
+  readonly phones?: PhoneNotifications | undefined
 }
 
 /** The Codex header sensor watches ChatGPT/Codex-backed resources. */

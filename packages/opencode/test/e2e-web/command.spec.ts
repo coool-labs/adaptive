@@ -2,13 +2,14 @@
  * Web command journeys (ADP-034): `/web-adaptive` is the browser app's
  * in-composer way to see and switch the mode, including on mobile widths.
  * Driven through the real composer's slash menu on the built workspace plugin,
- * at desktop and mobile widths. Each reply line lands in the session timeline
- * as its own notice inside a collapsed "Updates" group.
+ * at desktop and mobile widths. The status command posts the native mode picker
+ * (the surface the mobile apps render), while confirmations land in the session
+ * timeline as notices inside a collapsed "Updates" group.
  *
  * Own host per project run: creating a session on the shared host would
  * break the other specs' empty-state assertions.
  */
-// covers: ["ADP-034", "ADP-035"]
+// covers: ["ADP-034", "ADP-035", "ADP-069"]
 import { expect, test, type Page } from "@playwright/test"
 import { join } from "node:path"
 import {
@@ -96,23 +97,25 @@ async function expectReply(page: Page, lines: readonly string[]): Promise<void> 
   }).toPass()
 }
 
+/** The native picker: one tappable row per mode, the current one marked. */
+async function expectPicker(page: Page, current: string): Promise<void> {
+  await expect(page.getByText(`${current} (current)`, { exact: true })).toBeVisible()
+  await expect(
+    page.getByText("Apply routing and recovery decisions", { exact: true }),
+  ).toBeVisible()
+}
+
 test("the slash menu offers /web-adaptive", async ({ page }) => {
   await openComposer(page)
   await typeSlash(page)
 })
 
-test("/web-adaptive shows the mode and ends with how to switch it", async ({ page }) => {
+test("/web-adaptive posts the native mode picker with the current mode selected", async ({
+  page,
+}) => {
   await openComposer(page)
   await runCommand(page)
-  await expectReply(page, [
-    "Adaptive: observe — Record decisions without applying them.",
-    "No models configured yet.",
-    "Switch the mode:",
-    "/web-adaptive off — Adaptive does nothing",
-    "/web-adaptive observe — Record decisions without applying them",
-    "/web-adaptive on — Apply routing and recovery decisions",
-    "/web-adaptive — show this status again",
-  ])
+  await expectPicker(page, "observe")
 })
 
 test("/web-adaptive on and off switch the mode, which the server keeps", async ({ page }) => {
@@ -123,13 +126,27 @@ test("/web-adaptive on and off switch the mode, which the server keeps", async (
 
   await openComposer(page)
   await runCommand(page)
-  await expectReply(page, ["Adaptive: active — Apply routing and recovery decisions."])
+  await expectPicker(page, "active")
 
   await openComposer(page)
   await runCommand(page, "off")
   await expectReply(page, ["Adaptive switched to off — Adaptive does nothing."])
   await expect.poll(mode).toBe("off")
 
+  await rpc(host).settings.set({ mode: "observe" })
+})
+
+test("picking a mode in the native form applies it", async ({ page }) => {
+  await openComposer(page)
+  await runCommand(page)
+  await expectPicker(page, "observe")
+  // The web dock selects a row, then sends the whole form. Rune's
+  // accessibility mirror has pointer-events: none, so these go through the
+  // real pointer path.
+  await clickElement(page.getByRole("option", { name: "off", exact: true }).first())
+  await clickElement(page.getByRole("button", { name: "Send", exact: true }).first())
+  await expect.poll(mode).toBe("off")
+  await expectReply(page, ["Adaptive switched to off — Adaptive does nothing."])
   await rpc(host).settings.set({ mode: "observe" })
 })
 

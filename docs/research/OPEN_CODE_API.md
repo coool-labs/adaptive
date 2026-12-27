@@ -236,3 +236,44 @@ Verified against local OpenCode Desktop/CLI 2.6.4 and `@opencode/plugin@2.6.4`.
 - **Events:** `Server.OnEvent("rpc.<rpcId>.<event>")` / prefix fires for RPC events; `Server.Connected` tracks live server connectivity; `Sessions.RoutedChanged` fires on route/session changes. The desktop host renders the registered contributions and reloads them on `ctx.CreateSignal().Fire()` / host events.
 - **Packaging/build:** bundle `scripts/gui-entry.ts` with esbuild to `dist/gui/init.js` (external `@opencode/plugin`, `@opencode/ui`), write versioned `dist/gui/plugin.toml` and copy `@opencode/plugin/gui-experimental/plugin.schema.json` to `dist/gui/plugin.schema.json`. Package `files: ["dist", ...]`; pack-check requires `package/dist/gui/plugin.toml` and `package/dist/gui/init.js`.
 - **Browser web UI (verified on 2.6.6):** the browser-served app also discovers the Psychoscript GUI manifest. After its plugin-enable prompt is accepted (`Settings → Plugins` capability `server-rpc`), the **OpenCode Adaptive** settings page appears in Settings; it renders on the Rune canvas and exposes an accessibility DOM mirror. The plugin slash command `/adaptive` is Desktop-oriented; `/web-adaptive` remains the in-composer web command.
+
+## Official mobile apps (verified Dec 2026, host 2.6.4)
+
+The official companion app (iOS/iPadOS 26+, Android; launched 28 Nov 2026,
+source `github.com/anomalyco/opencode-mobile`) is a native remote for a computer
+running OpenCode V2, paired with `opencode pair --remote`. It exposes **no
+plugin UI surface** — no settings pages, no custom screens — so a plugin can
+only reach it through three channels it already renders:
+
+- **Server commands.** `GET /api/command` feeds the composer's slash
+  autocomplete (`ios/OpenCode/Composer/AutocompleteModels.swift`,
+  `OpenCodeAutocompleteCommand`), so `/web-adaptive` already appears there.
+- **Forms (V2 questions).** `ios/OpenCode/Composer/AGENTS.md` is explicit:
+  "Questions are V2 forms: Server questions arrive and are answered through
+  `/api/form` … Never re-introduce legacy question endpoints." Forms render in
+  the request dock above the composer (`RequestDockView.swift`,
+  `FormModels.swift`; Android `PermissionPanelParts.kt`), with the app's own
+  notification and a retry state when an answer fails. Verified API on
+  `@opencode/plugin@2.6.4`: `context.session.form.create({ sessionID, title,
+metadata?, fields })` → `FormInfo { id, sessionID, title, metadata?, fields }`,
+  `.get({ sessionID, formID })` → `FormDetail` (adds `state`), `.reply`,
+  `.cancel`; events `form.created`, `form.replied { id, sessionID, answer }`,
+  `form.cancelled { id, sessionID }` (all ephemeral). `metadata` is a free
+  `Record<string, JsonValue>`, which is how a plugin recognizes its own form:
+  answering an agent's question by mistake is otherwise possible. Field types
+  include `string` with `options` (`{ value, label, description? }`) and
+  `default`, plus number/integer/boolean/multiselect/external.
+- **Push.** `context.experimental.push` (`ExperimentalPushDomain`):
+  `send({ id, sessionID, title?, body, attention? })` and
+  `clear(ids)`. Sending with an id that already exists replaces that
+  notification; `attention: true` also reaches phones set to attention-only.
+  `send` is a no-op when no phone is paired. The host's own pushes fire on
+  finished turns, so parked work — where no turn finishes — is invisible
+  without a plugin push.
+
+Two practical consequences for wiring: the domains are newer than the plugin's
+supported floor (2.2.1), so both must be feature-detected rather than assumed,
+and the plugin must keep its text command as the fallback. Also note that a
+second event subscription is required for form replies; each host subscription
+streams independently (the test fake was changed to broadcast per subscription
+for this reason).

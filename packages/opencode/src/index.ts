@@ -4,12 +4,22 @@ import {
   adaptiveCommand,
   escalationTool,
   goalSurface,
+  formSurface,
+  modeForms,
   parentNarration,
+  phoneNotifications,
+  pushDomain,
   processLedger,
   registerSessionHooks,
+  subscribeEvents,
   subscribeSessions,
   tierTool,
   unrefTimeout,
+} from "./adapters/opencode/index.js"
+import type {
+  FormReplyEvent,
+  ModeFormSource,
+  SessionSubscription,
 } from "./adapters/opencode/index.js"
 import { PLUGIN_ID } from "./plugin-id.js"
 import { adaptiveRpc } from "./rpc/definition.js"
@@ -30,6 +40,10 @@ export { PLUGIN_ID } from "./plugin-id.js"
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(context) {
+    // The phone surface is optional (ADP-069): hosts before the push/form
+    // release omit it, and every use is feature-detected rather than assumed.
+    const push = pushDomain(context)
+    const phones = push === undefined ? undefined : phoneNotifications(push, Date.now)
     const supervisor = new Supervisor({
       session: context.session,
       model: context.model,
@@ -39,6 +53,7 @@ export default Plugin.define({
       ledger: processLedger(),
       goal: goalSurface(context.rpc, context.session),
       parent: parentNarration(context.session),
+      ...(phones !== undefined ? { phones } : {}),
     })
     // Every disposal settles independently: a failing dispose is logged, never
     // allowed to mask the other disposals or (during rollback) the original
@@ -136,18 +151,54 @@ export default Plugin.define({
       rpcHolder.registration = rpcRegistration
       disposals.push({ name: "rpc", dispose: () => rpcRegistration.dispose() })
       // The web UI never mounts plugin GUI bundles, but it lists server
-      // commands in the composer's slash menu (ADP-034).
+      // commands in the composer's slash menu (ADP-034), and the mobile apps
+      // render the status as a native form when the host exposes one
+      // (ADP-069).
+      const say = (sessionID: string, text: string): Promise<unknown> =>
+        // The timeline shows a synthetic message as a notice only when it has
+        // a description, and labels it with that description.
+        context.session.synthetic({ sessionID, text, description: text, resume: false })
+      const modeSurface: ModeFormSource = {
+        status: () => supervisor.status(),
+        setMode: (mode) => patchSettings(supervisor, emit, { mode }),
+      }
+      const formApi = formSurface(context.session)
+      const forms =
+        formApi === undefined ? undefined : modeForms({ form: formApi }, modeSurface, say)
+      const formSubscription: SessionSubscription | undefined =
+        forms === undefined
+          ? undefined
+          : subscribeEvents<FormReplyEvent>(
+              context.event,
+              ["form.replied"] as const, // The picker is the only form we read.
+              (event) => event as FormReplyEvent,
+              (event) => {
+                void forms.replied(event).catch((error: unknown) => {
+                  logFailOpen("form", error)
+                })
+              },
+              (error) => {
+                logFailOpen("form-events", error)
+              },
+            )
+      if (formSubscription !== undefined) {
+        disposals.push({
+          name: "forms",
+          dispose: () => {
+            formSubscription.dispose()
+          },
+        })
+      }
       const commandRegistration = await context.command.transform((editor) => {
         editor.add(
           adaptiveCommand(
             {
-              status: () => supervisor.status(),
-              setMode: (mode) => patchSettings(supervisor, emit, { mode }),
+              ...modeSurface,
+              ...(forms !== undefined
+                ? { form: (sessionID: string) => forms.open(sessionID) }
+                : {}),
             },
-            // The web timeline shows a synthetic message as a notice only when
-            // it has a description, and labels it with that description.
-            (sessionID, text) =>
-              context.session.synthetic({ sessionID, text, description: text, resume: false }),
+            say,
           ),
         )
       })

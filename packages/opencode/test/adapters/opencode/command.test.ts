@@ -102,6 +102,30 @@ describe("web command", () => {
     },
   )
 
+  it("posts the native picker in place of the text status (ADP-069)", async () => {
+    const form = vi.fn(() => Promise.resolve(true))
+    const { run } = setup({ form })
+    expect(await run("/web-adaptive")).toEqual([])
+    expect(form).toHaveBeenCalledWith("s1")
+  })
+
+  it("uses the text status when the picker could not be posted", async () => {
+    const { run } = setup({ form: () => Promise.resolve(false) })
+    expect((await run("/web-adaptive"))[0]).toBe(
+      "Adaptive: active — Apply routing and recovery decisions.",
+    )
+  })
+
+  it("does not offer the picker for an explicit mode switch", async () => {
+    const form = vi.fn(() => Promise.resolve(true))
+    const { run, setMode } = setup({ form })
+    expect(await run("/web-adaptive off")).toEqual([
+      "Adaptive switched to off — Adaptive does nothing.",
+    ])
+    expect(form).not.toHaveBeenCalled()
+    expect(setMode).toHaveBeenCalledWith("off")
+  })
+
   it("lists every model with its window, usage and pin", async () => {
     const { run } = setup({
       status: () =>

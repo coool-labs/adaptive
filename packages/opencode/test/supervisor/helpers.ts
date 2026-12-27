@@ -14,6 +14,7 @@ import type {
   SupervisedSessionInfo,
   SupervisorSessionSource,
 } from "../../src/supervisor/types.js"
+import type { PhoneNotifications } from "../../src/adapters/opencode/push.js"
 import { processLedger, type ProcessLedger } from "../../src/adapters/opencode/process-ledger.js"
 import { Supervisor } from "../../src/supervisor/index.js"
 import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
@@ -275,6 +276,7 @@ export function makeSupervisor(options: {
   ledger?: ProcessLedger
   goal?: GoalSurface
   parent?: ParentNarration
+  phones?: PhoneNotifications
 }): Supervisor {
   const infos = options.infos ?? [makeInfo("prov", "a"), makeInfo("prov", "b")]
   const model = {
@@ -297,6 +299,7 @@ export function makeSupervisor(options: {
     ledger: options.ledger ?? processLedger({}),
     ...(options.goal === undefined ? {} : { goal: options.goal }),
     ...(options.parent === undefined ? {} : { parent: options.parent }),
+    ...(options.phones === undefined ? {} : { phones: options.phones }),
   })
 }
 

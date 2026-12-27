@@ -41,10 +41,19 @@ const defaultPause = (ms: number): Promise<void> =>
     setTimeout(resolve, ms)
   })
 
-/** Subscribe and pump session lifecycle reports to `onReport`, resubscribing after stream errors. */
-export function subscribeSessions(
+type SubscribeTypes = NonNullable<NonNullable<Parameters<EventSource["subscribe"]>[0]>["types"]>
+
+/**
+ * Subscribe to the given event types, map each event, and pump the mapped
+ * value to `onEvent`; `null` means "not ours". Resubscribes after stream
+ * errors: an SSE hiccup or host reconnect must not permanently silence
+ * observation. Abort-induced end is quiet.
+ */
+export function subscribeEvents<T>(
   events: EventSource,
-  onReport: (report: EventReport) => void,
+  types: SubscribeTypes,
+  map: (event: unknown) => T | null,
+  onEvent: (event: T) => void,
   onError: (error: unknown) => void,
   /** Injectable so tests never wait on real timers. */
   pause: (ms: number) => Promise<void> = defaultPause,
@@ -63,15 +72,14 @@ export function subscribeSessions(
       let delivered = 0
       try {
         const stream = events.subscribe({
-          types: [...SESSION_EVENT_TYPES],
+          types,
           signal: controller.signal,
         })
-        for await (const event of stream as AsyncIterable<SessionEvent>) {
-          const report = mapSessionEvent(event)
-          if (report !== null) {
-            delivered += 1
-            onReport(report)
-          }
+        for await (const event of stream) {
+          const mapped = map(event)
+          if (mapped === null) continue
+          delivered += 1
+          onEvent(mapped)
         }
         // A clean stream end is still an observation outage: the host closed
         // the subscription, so fall through to the resubscribe path.
@@ -92,4 +100,24 @@ export function subscribeSessions(
     },
     done,
   }
+}
+
+/** Subscribe and pump session lifecycle reports to `onReport`. */
+export function subscribeSessions(
+  events: EventSource,
+  onReport: (report: EventReport) => void,
+  onError: (error: unknown) => void,
+  /** Injectable so tests never wait on real timers. */
+  pause: (ms: number) => Promise<void> = defaultPause,
+): SessionSubscription {
+  return subscribeEvents<EventReport>(
+    events,
+    SESSION_EVENT_TYPES,
+    // The host event union is opaque here (this module must stay host-free);
+    // the mapper owns the payload shapes it understands.
+    (event) => mapSessionEvent(event as SessionEvent),
+    onReport,
+    onError,
+    pause,
+  )
 }
