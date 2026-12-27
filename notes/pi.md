@@ -1,20 +1,21 @@
-# pi-adaptive 1.0.3
+# pi-adaptive 1.8.1
 
-Pi now recognizes OpenAI's depleted-balance replies as quota exhaustion and
-fails over to the next configured provider instead of retrying the account.
-Contended state writes also wait long enough for a subagent burst to finish.
+Pi now carries the same version number as the OpenCode plugin, so one release
+train covers both. Routing is unchanged: this is the 1.0.5 work — which never
+reached the registry — republished under the shared number.
+
+### Changed
+
+- Settings are now version 2 and share OpenCode's schema: they carry named model
+  sets and route requests, and parked/receipt records use a `route` (tier or
+  set) reference. Older payloads migrate on read. Pi still routes per tier only:
+  it reads and validates model sets so a shared file is never rejected or
+  corrupted, but it refuses to write them, and its session Tier control stays
+  tier-only.
 
 ### Fixed
 
-- OpenAI replies saying no credits remain or are left are classified as
-  quota exhaustion. Both the shared-quota message and the textual
-  `no credits remaining` / `no credits left` forms fail over to the next
-  configured provider.
-- A state-file lock now waits up to three seconds for a live holder. A busy
-  subagent burst, or a host under CPU pressure, could previously exceed the
-  one-second budget and fail a legitimate write open.
-
-### Tests
-
-- The Pi error corpus and subscription-recovery suite cover the no-credits
-  reply and assert the failover.
+- An agent's `adaptive_tier` declaration now applies once, to the prompt that
+  starts the next task, and is then spent; it is no longer read as a sticky
+  session request. Only the user's session Tier (or a pinned virtual model) sets
+  a standing tier, so the agent can ask for a tier but cannot pin one.
