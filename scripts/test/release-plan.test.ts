@@ -7,7 +7,7 @@ import {
   parseBumpAnswer,
   parseGitLog,
   parseReleaseArgs,
-  pendingBumps,
+  pendingRequests,
   planReleases,
   publishState,
   releaseCommitMessage,
@@ -50,7 +50,7 @@ const RELEASE: PlannedRelease = {
 it("parses release modes, bumps, skips, notes and confirmation", () => {
   expect(parseReleaseArgs([])).toEqual({
     mode: "release",
-    bumps: {},
+    requests: {},
     skip: [],
     notes: {},
     yes: false,
@@ -68,10 +68,18 @@ it("parses release modes, bumps, skips, notes and confirmation", () => {
     ]),
   ).toEqual({
     mode: "dry-run",
-    bumps: { opencode: "minor" },
+    requests: { opencode: "minor" },
     skip: ["pi"],
     notes: { opencode: "notes.md" },
     yes: true,
+  })
+  // A target version keeps the paired plugins on one release train.
+  expect(parseReleaseArgs(["--pi", "1.8.1"])).toEqual({
+    mode: "release",
+    requests: { pi: { version: "1.8.1" } },
+    skip: [],
+    notes: {},
+    yes: false,
   })
   expect(parseReleaseArgs(["--resume"]).mode).toBe("resume")
   expect(parseReleaseArgs(["--status"]).mode).toBe("status")
@@ -86,12 +94,16 @@ it("rejects malformed release arguments with the offending flag named", () => {
   expect(() => parseReleaseArgs(["--notes", "core=x.md"])).toThrow("received core=x.md")
   expect(() => parseReleaseArgs(["--notes", "pi="])).toThrow("received pi=")
   expect(() => parseReleaseArgs(["--pi"])).toThrow(
-    "--pi: expected patch, minor, major or skip, received nothing",
+    "--pi: expected patch, minor, major, skip or a target version, received nothing",
   )
   expect(() => parseReleaseArgs(["--pi", "huge"])).toThrow("received huge")
+  expect(() => parseReleaseArgs(["--pi", "1.8"])).toThrow("received 1.8")
   expect(() => parseReleaseArgs(["--core", "patch"])).toThrow("Unknown argument: --core")
   expect(() => parseReleaseArgs(["publish"])).toThrow("Unknown argument: publish")
   expect(() => parseReleaseArgs(["--pi", "skip", "--pi", "patch"])).toThrow(
+    "--pi: given both a bump and skip",
+  )
+  expect(() => parseReleaseArgs(["--pi", "skip", "--pi", "1.8.1"])).toThrow(
     "--pi: given both a bump and skip",
   )
 })
@@ -154,22 +166,24 @@ it("counts a never-released package back to the commit that created it", () => {
 
 it("asks only for changed, publishable, unskipped packages", () => {
   const packages = [pkg(), pkg({ id: "pi", name: "@coool/pi-adaptive", version: "0.0.0" })]
-  expect([...pendingBumps(packages, { bumps: {}, skip: [], yes: false })]).toEqual([
+  expect([...pendingRequests(packages, { requests: {}, skip: [], yes: false })]).toEqual([
     ["opencode", undefined],
     ["pi", undefined],
   ])
-  expect([...pendingBumps(packages, { bumps: { pi: "minor" }, skip: [], yes: true })]).toEqual([
+  expect([
+    ...pendingRequests(packages, { requests: { pi: "minor" }, skip: [], yes: true }),
+  ]).toEqual([
     ["opencode", "patch"],
     ["pi", "minor"],
   ])
   expect([
-    ...pendingBumps([pkg({ private: true }), pkg({ id: "pi", commits: [] })], {
-      bumps: {},
+    ...pendingRequests([pkg({ private: true }), pkg({ id: "pi", commits: [] })], {
+      requests: {},
       skip: [],
       yes: true,
     }),
   ]).toEqual([])
-  expect([...pendingBumps(packages, { bumps: {}, skip: ["opencode"], yes: true })]).toEqual([
+  expect([...pendingRequests(packages, { requests: {}, skip: ["opencode"], yes: true })]).toEqual([
     ["pi", "patch"],
   ])
 })
@@ -178,6 +192,7 @@ it("reads interactive bump answers, defaulting to patch", () => {
   expect(parseBumpAnswer("")).toBe("patch")
   expect(parseBumpAnswer("  Minor \n")).toBe("minor")
   expect(parseBumpAnswer("skip")).toBe("skip")
+  expect(parseBumpAnswer(" 1.8.1 ")).toEqual({ version: "1.8.1" })
   expect(() => parseBumpAnswer("yes")).toThrow("received yes")
 })
 
@@ -209,6 +224,32 @@ it("plans releases only for selected publishable packages with changes", () => {
   expect(() => planReleases([pkg()], { pi: "patch" })).toThrow("pi is not a publishable package")
   expect(() => planReleases([pkg({ commits: [] })], { opencode: "patch" })).toThrow(
     "release: opencode has no changes since its last release",
+  )
+})
+
+it("lands a package on an exact target version above its current one", () => {
+  const packages = [
+    pkg(),
+    pkg({ id: "pi", name: "@coool/pi-adaptive", version: "1.0.5", commits: [SHARED] }),
+  ]
+  expect(planReleases(packages, { pi: { version: "1.8.1" } })).toEqual([
+    {
+      id: "pi",
+      name: "@coool/pi-adaptive",
+      previous: "1.0.5",
+      version: "1.8.1",
+      tag: "pi-v1.8.1",
+      commits: [SHARED],
+    },
+  ])
+  // Forward only, and only a real version: a mistaken target is refused, not clamped.
+  expect(() => planReleases(packages, { pi: { version: "1.0.5" } })).toThrow(
+    "release: pi target 1.0.5 must be above the current 1.0.5",
+  )
+  expect(() => planReleases(packages, { pi: { version: "1.0.4" } })).toThrow("must be above")
+  expect(() => planReleases(packages, { pi: { version: "1.0.50" } })).not.toThrow()
+  expect(() => planReleases(packages, { pi: { version: "1.8" } })).toThrow(
+    "version: expected stable semver, received 1.8",
   )
 })
 

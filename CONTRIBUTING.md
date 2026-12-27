@@ -106,6 +106,9 @@ Shared core/testkit commits select both publishable plugins. Private packages ar
 never published. Explicit choices work without prompts:
 `npm run release -- --opencode patch --pi minor --notes opencode=notes/opencode.md --notes pi=notes/pi.md --yes`.
 Omit a nonexistent package or use `--pi skip` to leave an existing package unchanged.
+A package flag also takes an exact version (`--pi 1.8.1`), which puts a plugin that
+lagged back on its paired plugin's number; a target must be above the manifest
+version so a release never moves backwards.
 Notes files must be committed or outside the working tree; the real release
 requires a clean `main` branch. Without `--notes`, an interactive run opens
 each draft in `nano`; drafts survive failed verification in `test-artifacts/release/`.

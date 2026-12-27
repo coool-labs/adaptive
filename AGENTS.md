@@ -206,6 +206,7 @@ clean — not merely when it compiles.
   separate: `npm run publish:opencode` / `npm run publish:pi` publish and then
   certify with post-publish tags (`opencode-vX.Y.Z`, `pi-vX.Y.Z`, from the
   just-published package.json). Historical `vX.Y.Z` tags belong to OpenCode
-  pre-monorepo only. Agents drive the flow non-interactively (explicit bumps,
-  `--notes <pkg>=<file>`, `--yes`); partial publication recovers with
-  `npm run release -- --resume`. See the Releases section of CONTRIBUTING.md.
+  pre-monorepo only. Agents drive the flow non-interactively (explicit bumps or
+  an exact `--<pkg> X.Y.Z` target version, `--notes <pkg>=<file>`, `--yes`);
+  partial publication recovers with `npm run release -- --resume`. See the
+  Releases section of CONTRIBUTING.md.

@@ -6,6 +6,7 @@ export type ReleaseMode = "release" | "dry-run" | "resume" | "status"
 export const PLUGINS: readonly Plugin[] = ["opencode", "pi"]
 const BUMPS: readonly Bump[] = ["patch", "minor", "major"]
 const BUMP_POSITION: Readonly<Record<Bump, number>> = { major: 0, minor: 1, patch: 2 }
+const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const MODE_FLAGS = new Map<string, ReleaseMode>([
   ["--dry-run", "dry-run"],
   ["--resume", "resume"],
@@ -42,9 +43,20 @@ export interface PlannedRelease {
   commits: readonly ReleaseCommit[]
 }
 
+/**
+ * A caller-chosen version instead of a relative bump. The paired plugins share
+ * one release train, so a plugin that lags must land on the other's exact
+ * number rather than on whatever its own patch bump happens to give.
+ */
+export interface Target {
+  version: string
+}
+
+export type Request = Bump | Target
+
 export interface ReleaseOptions {
   mode: ReleaseMode
-  bumps: Partial<Record<Plugin, Bump>>
+  requests: Partial<Record<Plugin, Request>>
   skip: readonly Plugin[]
   notes: Partial<Record<Plugin, string>>
   yes: boolean
@@ -61,7 +73,7 @@ function isBump(value: string): value is Bump {
 export function parseReleaseArgs(args: readonly string[]): ReleaseOptions {
   const options: ReleaseOptions = {
     mode: "release",
-    bumps: {},
+    requests: {},
     skip: [],
     notes: {},
     yes: false,
@@ -89,10 +101,11 @@ export function parseReleaseArgs(args: readonly string[]): ReleaseOptions {
     } else if (isPlugin(plugin)) {
       const value = iterator.next().value ?? ""
       if (value === "skip") skip.add(plugin)
-      else if (isBump(value)) options.bumps[plugin] = value
+      else if (isBump(value)) options.requests[plugin] = value
+      else if (STABLE_SEMVER.test(value)) options.requests[plugin] = { version: value }
       else
         throw new Error(
-          `${arg}: expected patch, minor, major or skip, received ${value || "nothing"}`,
+          `${arg}: expected patch, minor, major, skip or a target version, received ${value || "nothing"}`,
         )
     } else {
       throw new Error(`Unknown argument: ${arg}`)
@@ -103,20 +116,35 @@ export function parseReleaseArgs(args: readonly string[]): ReleaseOptions {
   if (selected !== undefined) options.mode = selected
   options.skip = [...skip]
   for (const plugin of skip) {
-    if (options.bumps[plugin] !== undefined)
+    if (options.requests[plugin] !== undefined)
       throw new Error(`--${plugin}: given both a bump and skip`)
   }
   return options
 }
 
-export function nextVersion(version: string, bump: Bump): string {
-  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+function versionParts(version: string): number[] {
+  if (!STABLE_SEMVER.test(version)) {
     throw new Error(`version: expected stable semver, received ${version}`)
   }
   const parts = version.split(".").map(Number)
   if (!parts.every((part) => Number.isSafeInteger(part + 1))) {
     throw new Error(`version: exceeds safe integer range: ${version}`)
   }
+  return parts
+}
+
+/**
+ * Canonical ordering key: every part is validated and zero-padded to sixteen
+ * digits (the widest safe integer), so a plain string compare ranks versions.
+ */
+function versionKey(version: string): string {
+  return versionParts(version)
+    .map((part) => String(part).padStart(16, "0"))
+    .join(".")
+}
+
+export function nextVersion(version: string, bump: Bump): string {
+  const parts = versionParts(version)
   const target = BUMP_POSITION[bump]
   return parts
     .map((part, position) => {
@@ -125,6 +153,13 @@ export function nextVersion(version: string, bump: Bump): string {
       return 0
     })
     .join(".")
+}
+
+/** A target only moves the release forward, and only by naming a real version. */
+export function targetVersion(id: Plugin, previous: string, version: string): string {
+  if (!(versionKey(version) > versionKey(previous)))
+    throw new Error(`release: ${id} target ${version} must be above the current ${previous}`)
+  return version
 }
 
 /** Parses `git log --format=%x1e%H%x1f%s --name-only` output. */
@@ -163,24 +198,25 @@ export function commitsSinceCreation(
   return commits.slice(0, index + 1)
 }
 
-/** Bumps for every changed, publishable, unskipped package; `undefined` means ask. */
-export function pendingBumps(
+/** Requests for every changed, publishable, unskipped package; `undefined` means ask. */
+export function pendingRequests(
   packages: readonly ReleasePackage[],
-  options: Pick<ReleaseOptions, "bumps" | "skip" | "yes">,
-): Map<Plugin, Bump | undefined> {
-  const pending = new Map<Plugin, Bump | undefined>()
+  options: Pick<ReleaseOptions, "requests" | "skip" | "yes">,
+): Map<Plugin, Request | undefined> {
+  const pending = new Map<Plugin, Request | undefined>()
   for (const pkg of packages) {
     if (pkg.private || pkg.commits.length === 0 || options.skip.includes(pkg.id)) continue
-    pending.set(pkg.id, options.bumps[pkg.id] ?? (options.yes ? "patch" : undefined))
+    pending.set(pkg.id, options.requests[pkg.id] ?? (options.yes ? "patch" : undefined))
   }
   return pending
 }
 
-export function parseBumpAnswer(answer: string): Bump | "skip" {
+export function parseBumpAnswer(answer: string): Request | "skip" {
   const value = answer.trim().toLowerCase()
   if (value === "") return "patch"
   if (value === "skip" || isBump(value)) return value
-  throw new Error(`expected patch, minor, major or skip, received ${value}`)
+  if (STABLE_SEMVER.test(value)) return { version: value }
+  throw new Error(`expected patch, minor, major, skip or a version, received ${value}`)
 }
 
 export function releaseTagPatterns(id: Plugin): readonly string[] {
@@ -197,20 +233,23 @@ export function tagName(id: Plugin, version: string): string {
 
 export function planReleases(
   packages: readonly ReleasePackage[],
-  bumps: Readonly<Partial<Record<Plugin, Bump>>>,
+  requests: Readonly<Partial<Record<Plugin, Request>>>,
 ): PlannedRelease[] {
-  for (const id of Object.keys(bumps)) {
+  for (const id of Object.keys(requests)) {
     if (!packages.some((pkg) => pkg.id === id && !pkg.private)) {
       throw new Error(`release: ${id} is not a publishable package`)
     }
   }
   return packages.flatMap((pkg) => {
-    const bump = bumps[pkg.id]
-    if (bump !== undefined && pkg.commits.length === 0) {
+    const request = requests[pkg.id]
+    if (request !== undefined && pkg.commits.length === 0) {
       throw new Error(`release: ${pkg.id} has no changes since its last release`)
     }
-    if (pkg.private || bump === undefined) return []
-    const version = nextVersion(pkg.version, bump)
+    if (pkg.private || request === undefined) return []
+    const version =
+      typeof request === "string"
+        ? nextVersion(pkg.version, request)
+        : targetVersion(pkg.id, pkg.version, request.version)
     return [
       {
         id: pkg.id,

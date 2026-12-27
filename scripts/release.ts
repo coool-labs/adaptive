@@ -12,7 +12,7 @@ import {
   parseBumpAnswer,
   parseGitLog,
   parseReleaseArgs,
-  pendingBumps,
+  pendingRequests,
   planReleases,
   publishState,
   releaseCommitMessage,
@@ -26,9 +26,9 @@ import {
   stripNotes,
   taggedReleases,
   updateChangelog,
-  type Bump,
   type Plugin,
   type ReleasePackage,
+  type Request,
 } from "./release/plan.js"
 
 function capture(command: string, args: readonly string[]): string {
@@ -170,25 +170,25 @@ async function main(): Promise<void> {
 
   const dry = options.mode === "dry-run"
   if (!dry) requireReleaseEnvironment(false)
-  const bumps: Partial<Record<Plugin, Bump>> = { ...options.bumps }
-  const pending = pendingBumps(inventory, { ...options, yes: dry || options.yes })
-  for (const [id, bump] of pending) {
-    if (bump !== undefined) bumps[id] = bump
+  const requests: Partial<Record<Plugin, Request>> = { ...options.requests }
+  const pending = pendingRequests(inventory, { ...options, yes: dry || options.yes })
+  for (const [id, request] of pending) {
+    if (request !== undefined) requests[id] = request
     else {
       if (!process.stdin.isTTY)
         throw new Error("release: pass explicit bumps or --yes in non-interactive mode")
       const input = createInterface({ input: process.stdin, output: process.stdout })
       try {
         const answer = parseBumpAnswer(
-          await input.question(`${id}: patch / minor / major / skip [patch]: `),
+          await input.question(`${id}: patch / minor / major / skip / version [patch]: `),
         )
-        if (answer !== "skip") bumps[id] = answer
+        if (answer !== "skip") requests[id] = answer
       } finally {
         input.close()
       }
     }
   }
-  const plan = planReleases(inventory, bumps)
+  const plan = planReleases(inventory, requests)
   if (plan.length === 0) {
     console.log("release: nothing to release")
     return
