@@ -7,11 +7,13 @@
  * parent spawns the child through the host's real `subagent` tool; neither
  * side is faked.
  */
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import type { FakeProviderBehavior } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
 import { rpc, startHost, type StartedHost } from "./helpers.js"
-import { MODELS, MODEL_B, callPrompt, configureSets, reply } from "./sets.js"
+import { MODELS, MODEL_B, callPrompt, configureSets, poll, reply } from "./sets.js"
 
 const hosts: StartedHost[] = []
 
@@ -73,23 +75,40 @@ describe("runtime e2e: a parent switched off keeps its subagent off (ADP-054/ADP
     await host.client.session.prompt({ sessionID: parent.id, text: "spawn one subagent" })
     await host.client.session.wait({ sessionID: parent.id })
 
+    // The parent's wait can settle while the spawned child is still being
+    // admitted; poll for the child's own turn before judging the run.
+    const calls = await poll(
+      () =>
+        Promise.resolve(
+          host.provider.calls.map((call) => {
+            const body = JSON.parse(call.body) as { model?: string }
+            return { model: body.model, prompt: callPrompt(call) }
+          }),
+        ),
+      (seen) => seen.some((call) => call.prompt.includes(CHILD_PROMPT)),
+      60_000,
+    )
+    const logPath = join(host.home, "data", "opencode", "log", "opencode.log")
+    const log = existsSync(logPath)
+      ? readFileSync(logPath, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+      : []
     const diagnostic = JSON.stringify({
       parent: parent.id,
-      requests: host.provider.calls.map((call) => {
-        const body = JSON.parse(call.body) as { model?: string }
-        return { model: body.model, prompt: callPrompt(call) }
-      }),
+      requests: calls,
       stderr: host.stderrLines().slice(-12),
+      log: log.slice(-20),
     })
     // The child really ran: its own prompt reached the provider.
     expect(
-      host.provider.calls.some((call) => callPrompt(call).includes(CHILD_PROMPT)),
+      calls.some((call) => call.prompt.includes(CHILD_PROMPT)),
       diagnostic,
     ).toBe(true)
     // Nothing was switched: every turn, parent and child, stayed on the
     // host's default model instead of the ladder's MODEL_B.
     expect(
-      host.provider.calls.map((call) => (JSON.parse(call.body) as { model?: string }).model),
+      calls.map((call) => call.model),
       diagnostic,
     ).not.toContain(MODEL_B.id)
   })
