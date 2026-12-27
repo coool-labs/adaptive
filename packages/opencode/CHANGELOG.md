@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.1] — 2026-12-27
+
+# opencode-adaptive 1.8.1
+
+A session switched to **off** now keeps the subagents it spawns off as well.
+
+### Fixed
+
+- A subagent whose creation and first turn reached the supervisor at the same
+  time could still be routed and switched while its parent session was off.
+  The parent link is now resolved before the effective mode is decided, and a
+  report that arrives while that link is still being read waits for the read
+  instead of falling back to the global mode. An off session stays fully
+  inert — no model switch and no receipt — for itself and for everything it
+  spawns.
+
+### Tests
+
+- A unit regression reproduces the racing reports that previously switched the
+  child, and a real-host E2E has an off parent spawn a subagent through the
+  host's own tool and asserts that no turn leaves the host's default model.
+
 ## [1.8.0] — 2026-12-26
 
 # opencode-adaptive 1.8.0
@@ -715,6 +737,7 @@ Initial release.
 - Capacity awareness from provider response headers (best-effort, never load-bearing).
 - Fail-open on internal plugin failure; privacy and configured-provider restrictions fail closed.
 
+[1.8.1]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.8.1
 [1.8.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.8.0
 [1.7.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.7.0
 [1.6.11]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.6.11
