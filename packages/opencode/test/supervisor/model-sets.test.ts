@@ -392,4 +392,43 @@ describe("manual model sets: subagent inheritance", () => {
     expect(h.session.log).toEqual([])
     expect(storedReceipts(h.storage)).toBeUndefined()
   })
+
+  it("keeps a child off when its start races the creation's parent probe", async () => {
+    const h = harness(setStorage([], "active", { standard: [wireRef("prov", "b")] }))
+    await h.supervisor.setSessionMode("parent", "off")
+    // The event pump does not serialize reports (a fail-open choice), so the
+    // host's back-to-back child creation and first start run concurrently.
+    // Hold the host's parent read open until the start report has entered the
+    // supervisor: the start must join the in-flight probe instead of resolving
+    // the child's mode against the global default and switching it.
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      release = () => {
+        resolve()
+      }
+    })
+    const get = h.session.source.get.bind(h.session.source)
+    h.session.source.get = async (input) => {
+      await gate
+      return get(input)
+    }
+    const created = h.supervisor.handleReport({
+      kind: "agent-selected",
+      sessionID: "child",
+      agent: "general",
+      parentID: "parent",
+    })
+    await flush()
+    const started = h.supervisor.handleReport({
+      kind: "execution-started",
+      sessionID: "child",
+      at: 10,
+    })
+    await flush()
+    release?.()
+    await Promise.all([created, started])
+
+    expect(h.session.log).toEqual([])
+    expect(storedReceipts(h.storage)).toBeUndefined()
+  })
 })

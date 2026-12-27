@@ -261,6 +261,14 @@ export class Supervisor {
    * a root session must not cost one host read per report.
    */
   readonly #parentProbes = new Set<string>()
+  /**
+   * Parent walks currently in flight, keyed by the reported session. Reports
+   * are pumped without serialization (fail-open), so a child's creation and
+   * its first start can overlap: the start joins the creation's walk here
+   * instead of treating the in-flight probe as a finished miss and resolving
+   * the child against the global mode (ADP-068).
+   */
+  readonly #parentSeeds = new Map<string, Promise<void>>()
   /** Bound on the ancestor walk (ADP-068): a subagent tree is shallow. */
   static readonly MAX_PARENT_DEPTH = 8
   /** Orchestrators that already carry the standing subagent note. */
@@ -677,6 +685,24 @@ export class Supervisor {
    * resolves to the global mode and ladder.
    */
   async #seedParent(sessionID: string): Promise<void> {
+    // Join the walk already running for this session rather than reading the
+    // in-flight probe as a completed miss: a report that raced the probe would
+    // otherwise resolve the child's mode before its parent link is known.
+    const pending = this.#parentSeeds.get(sessionID)
+    if (pending !== undefined) {
+      await pending
+      return
+    }
+    const walk = this.#walkParentLinks(sessionID)
+    this.#parentSeeds.set(sessionID, walk)
+    try {
+      await walk
+    } finally {
+      this.#parentSeeds.delete(sessionID)
+    }
+  }
+
+  async #walkParentLinks(sessionID: string): Promise<void> {
     // Walk from the reported session toward the root so a grandchild whose
     // intermediate ancestor was never named by a live report still inherits
     // that ancestor's mode and route. Bounded by the same depth as
@@ -717,6 +743,12 @@ export class Supervisor {
     this.#markLive()
     try {
       const settings = await this.#ensureSettings()
+      // Learn the parent link before deciding the effective mode: a child
+      // inherits its parent's mode (ADP-068), and reports are pumped without
+      // serialization, so the OFF filter must resolve the child's inheritance
+      // rather than fall back to the global mode while the creation's probe is
+      // still in flight.
+      await this.#seedParent(report.sessionID)
       // An OFF session is fully inert — no supervision, no receipts, no
       // health evidence. Idle is the exception: it is the bookkeeping
       // boundary (parked-work sweep, dead-session override pruning) and runs
@@ -1178,9 +1210,6 @@ export class Supervisor {
   }
 
   async #dispatch(report: EventReport, settings: Settings): Promise<void> {
-    // Learn the parent link before any routing decision: a child session
-    // inherits its parent's effective mode and route (ADP-068).
-    await this.#seedParent(report.sessionID)
     switch (report.kind) {
       case "agent-selected":
         this.#noteParent(report.sessionID, report.parentID)
