@@ -1,4 +1,4 @@
-// covers: ["ADP-066", "ADP-067", "ADP-068"]
+// covers: ["ADP-066", "ADP-067", "ADP-068", "ADP-069", "ADP-074"]
 /**
  * Runtime E2E on a real OpenCode host: a subagent session inherits its
  * parent's manual model set, so the child is admitted on the set's own
@@ -18,7 +18,7 @@ import {
   poll,
   receipts,
   reply,
-  routeSession,
+  pinSession,
   setOf,
 } from "./sets.js"
 
@@ -53,9 +53,11 @@ describe("runtime e2e: subagents inherit a manual model set (ADP-068)", () => {
   it("admits a spawned subagent on its parent's set route", { timeout: 180_000 }, async () => {
     const host = await startHost({ models: MODELS })
     hosts.push(host)
-    await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_B])], {
-      tiers: { standard: [MODEL_A] },
-    })
+    await configureSets(
+      host,
+      [setOf("standard", "Standard", [MODEL_A]), setOf("opus-only", "Opus only", [MODEL_B])],
+      { defaultSetId: "standard" },
+    )
     host.provider.setModelScripts({
       // The parent is admitted on the set, so its title, model call, the
       // subagent launch, the child's own turn, and the parent's completion
@@ -73,7 +75,7 @@ describe("runtime e2e: subagents inherit a manual model set (ADP-068)", () => {
       },
     })
     const parent = await host.client.session.create()
-    await routeSession(host, parent.id, { kind: "set", id: "opus-only" })
+    await pinSession(host, parent.id, { kind: "set", setId: "opus-only" })
     await host.client.session.prompt({ sessionID: parent.id, text: "spawn one subagent" })
     await host.client.session.wait({ sessionID: parent.id })
 

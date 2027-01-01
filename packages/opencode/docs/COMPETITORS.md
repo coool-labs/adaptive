@@ -27,16 +27,16 @@ The closest competitor is `opencode-runtime-fallback`. It already continues from
 
 Each item is something I can back with a requirement and an automated test in this repo. "Not in the README" means the README I read does not mention it. It does not mean the plugin cannot do it.
 
-1. **Capability and availability are separate.** Outages, limits and timeouts only move work within the same tier. A stronger tier is used only on structured evidence: explicit request, reviewer rejection, failed verification, repeated structured failure, or an explicit blocker, with a finite per-task budget. The fallback plugins read treat every failure as "next model in the list".
-2. **Tiers, not one list.** quick / standard / advanced, each with its own ordered resources. No hidden borrowing across tiers: if a tier is exhausted, work parks and resumes, rather than silently landing on a different class of model.
+1. **Availability is not capability.** Outages, limits and timeouts only move work within the selected model set. There is no automatic capability ladder; another set is used only on explicit user intent (global/session pin, default set) or an explicit one-shot agent selection tool call. The fallback plugins read treat every failure as "next model in the list".
+2. **Model sets, not one list.** Each set has a name, description, ordered models and an `Agent can choose`/`Pin only` visibility choice. No hidden borrowing across sets: if a set is exhausted, work parks and resumes within it, rather than silently landing on another set's models. Pins are tri-state (off, exact model with no failover, one set).
 3. **Quarantine at the narrowest justified scope.** Provider, account, model or variant, depending on the evidence. A shared subscription limit ("session", "usage", "weekly" limit, out of credits) blocks the whole provider. A model-specific limit blocks only that model. The same model name on another configured provider stays usable (ADP-006, ADP-007). `opencode-runtime-fallback` has a provider-level skip for workspace rate limits; the scope rules and the shared-versus-model split are not in its README.
 4. **Circuit breaker with a single half-open probe.** One probe request tests a recovering resource. Concurrent callers do not stampede it. 429s do not count toward breaker trips. `azumag` has a breaker; the single-probe rule is not in its README.
 5. **Durable state.** Health, quarantines, settings, per-session modes and parked work survive restarts. `opencode-runtime-fallback` states that its background delivery has no durable ledger across cold restarts.
 6. **Never replays the original prompt.** Recovery continues from session and workspace state with a fixed continuation prompt (ADP-023). `azumag`, `Aldo-f` and `@ichisay` describe resending the last user message.
 7. **Safe-boundary routing.** Routing happens at work-unit start or end. A steering message during active work does not switch the model, and a productive model is never pulled away mid-work.
 8. **Observe mode and receipts.** Observe mode runs the same scheduler as active mode but applies nothing. Every decision leaves a bounded receipt with the reason and the resources skipped.
-9. **Manual intent wins** while the picked model is usable, and yields only when it is health-blocked (ADP-028).
-10. **Verification depth.** 100% coverage gate, real-host end-to-end suites against OpenCode itself (runtime, web, terminal UI), and packed-plugin tests across three host versions.
+9. **Manual intent wins.** Explicit global/session pins and the host's manual model choice are respected; Adaptive never fights manual model changes (ADP-028).
+10. **Verification depth.** 100% coverage gate, real-host end-to-end suites against OpenCode itself (runtime, web, terminal UI, real Desktop app, GUI adapter), cross-surface sync, and packed-plugin tests across three host versions plus a packed Pi minimum/latest matrix.
 
 ## Where competitors are ahead or equal
 
@@ -48,7 +48,7 @@ Each item is something I can back with a requirement and an automated test in th
 ## Messaging rules
 
 - Never say "no other plugin does this" or "the first". It is false and easy to disprove in the comments.
-- Lead with what is actually different: availability never changes capability, tiers with narrow-scope quarantine, durable state, no prompt replay, observe mode.
+- Lead with what is actually different: availability never changes the selected model set, explicit tri-state pins and model sets with narrow-scope quarantine, durable state, no prompt replay, observe mode.
 - Describe the subscription-limit pain as the motivating case, not as the unique feature.
 - Credit `opencode-runtime-fallback` and `azumag` by name. A visible comparison reads as honest and pre-empts the "this already exists" reply.
 

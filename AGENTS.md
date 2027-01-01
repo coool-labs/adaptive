@@ -2,13 +2,13 @@
 
 Adaptive is a multi-host **execution supervisor**. The existing OpenCode v2 plugin
 is `@coool/opencode-adaptive`; the Pi integration (`packages/pi`) is undergoing final release acceptance. Adaptive
-assigns each execution episode to a capability tier (quick / standard /
-advanced), escalates capability only on structured evidence, recovers within a
-tier through provider failures and quota limits, and restores preferred
-resources at safe boundaries. The host owns sessions, agents, tools, goals,
-planning, and model invocation; Adaptive owns routing, health, capacity
-awareness, failover, durable parking, and observability. It must never become
-an agent framework, planner, task manager, goal engine, or provider marketplace.
+assigns each execution episode to a configured model set (or an exact pinned model),
+runs horizontal recovery within that set through provider failures and quota limits,
+and restores preferred resources at safe boundaries. The host owns sessions, agents,
+tools, goals, planning, and model invocation; Adaptive owns model-set routing, health,
+capacity awareness, failover, durable parking, and observability. It must never become
+an agent framework, planner, task manager, goal engine, provider marketplace, or
+automatic capability ladder.
 
 Architecture and conventions are cloned from `@coool/opencode-decision-mode`
 and `@coool/opencode-custom-provider`. Product contract: `docs/PRODUCT.md`;
@@ -43,16 +43,29 @@ Requirements with stable IDs: `docs/REQUIREMENTS.md` (`ADP-xxx`).
 
 ## Product invariants (violating any of these is a bug, not a feature)
 
-- **Capability and availability are separate.** Infra failure (429, quota,
-  timeout, 503, outage) triggers horizontal recovery _within the required
-  tier_, never capability escalation. Escalation happens only on structured
-  capability evidence (explicit request, reviewer rejection, deterministic
-  verification failure, repeated structured failure, explicit blocker) with
-  the schema requiring reason + evidence.
+- **Model sets replace capability tiers.** A model set is a stable id, editable
+  label, bounded description, ordered models (provider/model/variant), and
+  `Agent can choose` versus `Pin only`. There are no tiers, ranks, levels or
+  automatic capability escalation. Poor work output surfaces to the orchestrator
+  or user; an agent may explicitly choose another set for its next work unit or,
+  on OpenCode, its `nextChild` retry. Infra failure (429, quota, timeout, 503,
+  outage) triggers horizontal recovery _within the selected set_, never a set
+  change. No cross-set borrowing. Model pins never fail over or park; set pins
+  may failover/park inside that set, and a missing/empty pinned set waits
+  visibly as an explicit broken pin with no remap.
 - **No LLM classifier and no keyword soup in the routing path.** Routing
-  priority: user pin > explicit tier request > supported role hint >
-  deterministic local evidence > default `standard`. Ambiguity defaults to
-  `standard`; the scheduler may return `defer` (OpenCode's own choice stands).
+  precedence: global pin > nearest session pin (parent inheritance) > pending
+  agent one-shot selection > default set > `defer`. Pins are tri-state
+  (`off`, `model`, `set`). The dynamic read-only `adaptive_model_sets` catalog
+  and one-shot `adaptive_select_set` tool (`self` or OpenCode `nextChild`) are
+  explicit tool calls, Active-only, cleared/revalidated at the target boundary,
+  and never sticky. The scheduler may return `defer` (host choice stands).
+- **Defaults are explicit.** A single optional default set must be
+  `Agent can choose`; it may be empty pending setup. Deleting the default
+  promotes the first remaining usable selectable set, else the first selectable
+  set, else none; adding models never auto-assigns a default. Creating a set
+  never makes it default. Demoting the default requires choosing a replacement
+  or explicitly no default. Empty sets are valid but not routable or pinnable.
 - **Routing happens at safe boundaries only** (work-unit start/termination).
   A work unit is one execution episode; tool continuations stay in-unit,
   subagents are separate units sharing health. Never switch models mid-unit
@@ -63,10 +76,9 @@ Requirements with stable IDs: `docs/REQUIREMENTS.md` (`ADP-xxx`).
 - **Half-open admits exactly one probe.** Concurrent callers join the probe's
   outcome or stay rejected — no thundering herd. 429s do not count toward
   breaker trips.
-- **No hidden cross-tier borrowing.** Availability alone never silently moves
-  work to another tier; if the tier is exhausted, park/wait (unless escalation
-  independently established a stronger tier). Recovery of a preferred
-  resource makes it eligible only at the next safe boundary.
+- **No hidden cross-set borrowing.** Availability alone never silently moves
+  work to another set; if the selected set is exhausted, park/wait. Recovery of
+  a preferred resource makes it eligible only at the next safe boundary.
 - **Partial work is durable.** Completed tool side effects are treated as
   durable; recovery continues from session/workspace state (native
   continuation where the API supports it) — never a replayed original prompt,
@@ -78,8 +90,9 @@ Requirements with stable IDs: `docs/REQUIREMENTS.md` (`ADP-xxx`).
   nothing and changes nothing.
 - **Fail-open by default.** An internal Adaptive failure (sensor, receipts,
   optional adapter, unknown metadata) logs/notify-throttles and defers to
-  ordinary OpenCode behavior. Privacy/configured-provider restrictions fail
-  closed.
+  ordinary OpenCode behavior. Zero sets or no default defers to OpenCode.
+  Privacy/configured-provider restrictions fail closed. An explicit broken set
+  pin is not fail-open: it waits visibly instead of falling back.
 - **Privacy**: no telemetry leaves the machine; no secrets in state,
   receipts, logs, or RPC payloads; receipts are bounded (ring, oldest
   evicted) and never injected into prompts.
@@ -139,7 +152,19 @@ before relying on them on a new surface:
 - A dialog as tall as the terminal loses its last row; keep one spare row.
 - Pi writes a session file only once it holds a conversation.
 
-## Testing rules
+## Testing rules (model-set gate)
+
+- **Surface matrix**: real E2E covers Desktop (real OpenCode.app, required gate
+  fails on macOS release verification when unavailable), Web (Playwright
+  Chromium desktop + narrow 390x844 + WebKit), TUI (Termwright real PTY
+  80x24/100x30/200x50, global and project-local), GUI stand-in adapter suite,
+  runtime real-host/fake-provider, and Pi SDK/JSON/packed matrix/PTY. Cross-
+  surface sync covers Desktop↔Web, Desktop↔TUI, Web↔TUI and Pi two-process.
+  Requirements declare required surfaces in `docs/REQUIREMENTS.md`; the
+  traceability gate fails if any required surface lacks real E2E coverage.
+- **No silent gate skips**: final verification evidence must report
+  `skipped: none`; a missing desktop app/build fails the release gate. Local
+  stand-in coverage never substitutes for required real-surface mappings.
 
 - **Coverage gate is 100%** for statements, branches, functions, and lines
   (`vitest.config.ts` thresholds; `npm run coverage` fails otherwise). If a

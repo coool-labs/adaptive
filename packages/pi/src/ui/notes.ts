@@ -2,7 +2,6 @@
 import { sameModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import type { Decision, ParkReason } from "@coool/adaptive-core/routing/scheduler/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { NoteVerbosity } from "../preferences.js"
 
 export interface AdaptiveNote {
@@ -38,7 +37,7 @@ const PARKED: Record<ParkReason, string> = {
   "all-blocked": "all models unavailable",
   "no-candidates": "no models configured",
   "no-compatible-resource": "no compatible model",
-  "pin-blocked": "pinned model unavailable",
+  "broken-pin": "pinned set missing or empty",
 }
 const APPLIED: Partial<Record<Extract<Decision, { kind: "apply" }>["reason"], string>> = {
   fallback: " · fallback",
@@ -50,17 +49,16 @@ export function pausedNote(model: { readonly provider: string; readonly id: stri
   return `Paused · you picked ${model.provider}/${model.id}`
 }
 
-export function decisionNote(decision: Decision, tier: TierName, retry = false): string {
+/** `set` is the set id (or `pinned` for exact-model routing). */
+export function decisionNote(decision: Decision, set: string, retry = false): string {
   switch (decision.kind) {
     case "observe-only":
-      return `Observing · would ${decisionNote(decision.would, tier, retry)}`
+      return `Observing · would ${decisionNote(decision.would, set, retry)}`
     case "apply":
-      return `${tier} → ${resourceLabel(decision.model)}${retry ? " · retry" : (APPLIED[decision.reason] ?? "")}`
+      return `set ${set} → ${resourceLabel(decision.model)}${retry ? " · retry" : (APPLIED[decision.reason] ?? "")}`
     case "park":
-      return `${tier} waiting · ${PARKED[decision.reason]}`
+      return `set ${set} waiting · ${PARKED[decision.reason]}`
     case "defer":
       return `Not routing · ${decision.reason.replaceAll("-", " ")} · /adaptive why`
-    case "escalate":
-      return `Escalated to ${decision.tier} for this task → ${resourceLabel(decision.target)}`
   }
 }

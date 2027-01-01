@@ -33,7 +33,7 @@ describe("parked continuation admission", () => {
             {
               id: "s1#1",
               sessionID: "s1",
-              route: { kind: "tier", tier: "standard" },
+              route: { kind: "set", id: "standard" },
               reason: "all-blocked",
               parkedAt: 0,
             },
@@ -83,7 +83,7 @@ describe("parked continuation admission", () => {
     },
   )
 
-  it("resumes the parked tier rather than a later sticky session tier", async () => {
+  it("lets an explicit session pin steer the resumed parked set", async () => {
     const storage = new KeyFailStorage("unused")
     seed(
       storage,
@@ -99,7 +99,7 @@ describe("parked continuation admission", () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 0,
         },
@@ -107,12 +107,12 @@ describe("parked continuation admission", () => {
     })
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
-    expect(session.log).toContain("switch:s1:prov/b")
+    expect(session.log).toContain("switch:s1:prov/a")
     expect((await supervisor.receipts())[0]?.decision).toMatchObject({
       kind: "apply",
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "quick" },
     })
   })
 })

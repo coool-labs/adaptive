@@ -1,4 +1,4 @@
-// covers: ["ADP-034", "ADP-036", "ADP-066", "ADP-067"]
+// covers: ["ADP-034", "ADP-036", "ADP-055", "ADP-066", "ADP-067"]
 import { describe, expect, it } from "vitest"
 
 import {
@@ -12,7 +12,7 @@ import {
   type DesktopRpcServer,
   type RpcClient,
 } from "../../../src/ui/gui/rpc.js"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 
@@ -43,11 +43,11 @@ function fakeRpc(
 
 const SNAPSHOT: StatusSnapshot = {
   mode: "observe",
-  pin: null,
-  tiers: { quick: [], standard: [], advanced: [] },
+  pin: { kind: "off" },
+  defaultSetId: null,
   sets: [],
   parked: 0,
-  waiting: [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: 5 }],
+  waiting: [{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt: 5 }],
   held: [],
   receipts: 0,
 }
@@ -212,8 +212,8 @@ describe("createAdaptiveApi and createAdaptiveActions", () => {
       "receipts.list": () => [],
       "session-mode.get": () => ({ mode: "active" }),
       "session-mode.set": () => ({ ok: true }),
-      "route-request.get": () => ({ route: { kind: "tier", tier: "advanced" } }),
-      "route-request.set": () => ({ ok: true }),
+      "session-pin.get": () => ({ pin: { kind: "set", setId: "standard" } }),
+      "session-pin.set": () => ({ ok: true }),
       "health.reset": () => undefined,
       "parked.resume": () => "resumed",
       "parked.cancel": () => "cancelled",
@@ -227,8 +227,8 @@ describe("createAdaptiveApi and createAdaptiveActions", () => {
     await expect(api.receipts()).resolves.toEqual([])
     await expect(api.sessionMode("ses_1")).resolves.toBe("active")
     await api.setSessionMode("ses_1", "off")
-    await expect(api.routeRequest("ses_1")).resolves.toEqual({ kind: "tier", tier: "advanced" })
-    await api.setRouteRequest("ses_1", null)
+    await expect(api.sessionPin("ses_1")).resolves.toEqual({ kind: "set", setId: "standard" })
+    await api.setSessionPin("ses_1", { kind: "off" })
     if (
       actions.resetHealth === undefined ||
       actions.resume === undefined ||
@@ -247,8 +247,8 @@ describe("createAdaptiveApi and createAdaptiveActions", () => {
       ["receipts.list", undefined, "/work/app"],
       ["session-mode.get", { sessionID: "ses_1" }, "/work/app"],
       ["session-mode.set", { sessionID: "ses_1", mode: "off" }, "/work/app"],
-      ["route-request.get", { sessionID: "ses_1" }, "/work/app"],
-      ["route-request.set", { sessionID: "ses_1", route: null }, "/work/app"],
+      ["session-pin.get", { sessionID: "ses_1" }, "/work/app"],
+      ["session-pin.set", { sessionID: "ses_1", pin: { kind: "off" } }, "/work/app"],
       ["health.reset", { providerID: "prov", id: "a" }, "/work/app"],
       ["parked.resume", { sessionID: "ses_1" }, "/work/app"],
       ["parked.cancel", { sessionID: "ses_1" }, "/work/app"],
@@ -265,41 +265,37 @@ describe("createAdaptiveApi and createAdaptiveActions", () => {
     expect(calls.map((call) => call.directory)).toEqual([undefined, undefined])
   })
 
-  it("reads and writes a session route request at the current location", async () => {
+  it("reads and writes an exact model session pin at the current location", async () => {
     const { rpc, calls } = fakeRpc({
-      "route-request.get": () => ({ route: { kind: "tier", tier: "quick" } }),
-      "route-request.set": () => ({ ok: true }),
+      "session-pin.get": () => ({ pin: { kind: "model", model: { providerID: "prov", id: "a" } } }),
+      "session-pin.set": () => ({ ok: true }),
     })
     const api = createAdaptiveApi(rpc, () => "/work/app")
-    const tierRoute: RouteRef = { kind: "tier", tier: "quick" }
-    await expect(api.routeRequest("ses_7")).resolves.toEqual(tierRoute)
-    await api.setRouteRequest("ses_7", tierRoute)
+    const pin: Pin = { kind: "model", model: { providerID: "prov", id: "a" } }
+    await expect(api.sessionPin("ses_7")).resolves.toEqual(pin)
+    await api.setSessionPin("ses_7", pin)
     expect(calls).toEqual([
-      { method: "route-request.get", input: { sessionID: "ses_7" }, directory: "/work/app" },
+      { method: "session-pin.get", input: { sessionID: "ses_7" }, directory: "/work/app" },
       {
-        method: "route-request.set",
-        input: { sessionID: "ses_7", route: { kind: "tier", tier: "quick" } },
+        method: "session-pin.set",
+        input: { sessionID: "ses_7", pin },
         directory: "/work/app",
       },
     ])
   })
 
-  it("round-trips a manual model set route through the GUI API", async () => {
-    const route: RouteRef = { kind: "set", id: "opus-only" }
+  it("round-trips a model set pin through the GUI API", async () => {
+    const pin: Pin = { kind: "set", setId: "opus-only" }
     const { rpc, calls } = fakeRpc({
-      "route-request.get": () => ({ route }),
-      "route-request.set": () => ({ ok: true }),
+      "session-pin.get": () => ({ pin }),
+      "session-pin.set": () => ({ ok: true }),
     })
     const api = createAdaptiveApi(rpc, () => "/work/app")
-    await expect(api.routeRequest("ses_8")).resolves.toEqual({ kind: "set", id: "opus-only" })
-    await api.setRouteRequest("ses_8", route)
+    await expect(api.sessionPin("ses_8")).resolves.toEqual({ kind: "set", setId: "opus-only" })
+    await api.setSessionPin("ses_8", pin)
     expect(calls.map((call) => [call.method, call.input, call.directory])).toEqual([
-      ["route-request.get", { sessionID: "ses_8" }, "/work/app"],
-      [
-        "route-request.set",
-        { sessionID: "ses_8", route: { kind: "set", id: "opus-only" } },
-        "/work/app",
-      ],
+      ["session-pin.get", { sessionID: "ses_8" }, "/work/app"],
+      ["session-pin.set", { sessionID: "ses_8", pin }, "/work/app"],
     ])
   })
 })

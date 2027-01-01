@@ -1,5 +1,5 @@
 // @vitest-environment node
-// covers: ["ADP-024", "ADP-031", "ADP-034", "ADP-036"]
+// covers: ["ADP-024", "ADP-031", "ADP-034", "ADP-036", "ADP-055", "ADP-067", "ADP-069", "ADP-070", "ADP-071"]
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -7,6 +7,7 @@ import {
   renderFooterChip,
   renderSettingsPage,
 } from "../src/ui/gui/desktop.js"
+import { cacheModels, createGuiCache } from "../src/ui/gui/cache.js"
 import { GUI_PAGE_ID, SETTINGS_TARGET_ID } from "../src/ui/gui/constants.js"
 import { pluginManifest } from "../scripts/gui-manifest.js"
 import type {
@@ -37,13 +38,47 @@ const FAKE = { providerID: "prov", id: "a" }
 function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return {
     mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [], advanced: [] },
+    pin: { kind: "off" },
+    defaultSetId: null,
     sets: [],
     parked: 0,
     waiting: [],
     held: [],
     receipts: 0,
+    ...overrides,
+  }
+}
+
+function setStatus(
+  id: string,
+  label: string,
+  resources: StatusSnapshot["sets"][number]["resources"],
+  overrides: Partial<StatusSnapshot["sets"][number]> = {},
+): StatusSnapshot["sets"][number] {
+  return {
+    id,
+    label,
+    description: "",
+    exists: true,
+    isDefault: false,
+    agentSelectable: true,
+    resources,
+    ...overrides,
+  }
+}
+
+function resource(
+  ref: { providerID: string; id: string },
+  overrides: Partial<StatusSnapshot["sets"][number]["resources"][number]> = {},
+): StatusSnapshot["sets"][number]["resources"][number] {
+  return {
+    ref,
+    health: "healthy",
+    breaker: "closed",
+    windowed: false,
+    windowUntil: null,
+    usedPercent: null,
+    resetAt: null,
     ...overrides,
   }
 }
@@ -76,26 +111,13 @@ function findNode(
 }
 
 const flush = async (): Promise<void> => {
-  for (let turn = 0; turn < 30; turn += 1) await Promise.resolve()
+  for (let turn = 0; turn < 200; turn += 1) await Promise.resolve()
 }
 
 function configuredSnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return snapshot({
-    tiers: {
-      quick: [],
-      standard: [
-        {
-          ref: FAKE,
-          health: "healthy",
-          breaker: "closed",
-          windowed: false,
-          windowUntil: null,
-          usedPercent: null,
-          resetAt: null,
-        },
-      ],
-      advanced: [],
-    },
+    defaultSetId: "standard",
+    sets: [setStatus("standard", "Standard", [resource(FAKE)], { isDefault: true })],
     ...overrides,
   })
 }
@@ -128,6 +150,10 @@ function rpcHandler(
         return ok("cancelled")
       case "doctor.run":
         return ok([])
+      case "session-pin.get":
+        return ok({ pin: { kind: "off" } })
+      case "session-pin.set":
+        return ok({ ok: true })
       default:
         return fail(`unknown ${name}`)
     }
@@ -156,6 +182,7 @@ describe("renderSettingsPage", () => {
       receipts: [receipt(1)],
       saved: true,
       onModeChange: () => undefined,
+      onOpen: () => undefined,
     }) as UiNodeRecord
     const nodes = walk(node)
     const row = nodes.find((entry) => entry.kind === "settingsRow")
@@ -171,22 +198,24 @@ describe("renderSettingsPage", () => {
     const { ui } = fakeUi()
     const status = snapshot({
       mode: "active",
-      pin: FAKE,
-      tiers: {
-        quick: [],
-        standard: [
-          {
-            ref: FAKE,
-            health: "rate_limited",
-            breaker: "open",
-            windowed: true,
-            windowUntil: null,
-            usedPercent: 80,
-            resetAt: null,
-          },
-        ],
-        advanced: [],
-      },
+      pin: { kind: "model", model: FAKE },
+      defaultSetId: "standard",
+      sets: [
+        setStatus(
+          "standard",
+          "Standard",
+          [
+            resource(FAKE, {
+              health: "rate_limited",
+              breaker: "open",
+              windowed: true,
+              usedPercent: 80,
+            }),
+          ],
+          { isDefault: true },
+        ),
+        setStatus("opus-only", "Opus only", [], { agentSelectable: false }),
+      ],
       parked: 2,
       receipts: 7,
     })
@@ -196,6 +225,7 @@ describe("renderSettingsPage", () => {
       receipts,
       saved: true,
       onModeChange: (mode) => changed.push(mode),
+      onOpen: () => undefined,
     }) as UiNodeRecord
     const nodes = walk(node)
     const select = nodes.find((entry) => entry.kind === "select")
@@ -214,9 +244,17 @@ describe("renderSettingsPage", () => {
     expect(rows.find((entry) => entry.props["title"] === "Mode")?.props["id"]).toBe(
       SETTINGS_TARGET_ID,
     )
-    expect(
-      rows.find((entry) => entry.props["title"] === "Tier standard")?.props["description"],
-    ).toContain("rate_limited")
+    expect(rows.find((entry) => entry.props["title"] === "Global pin")?.props["description"]).toBe(
+      "Model: prov/a",
+    )
+    expect(rows.find((entry) => entry.props["title"] === "Default set")?.props["description"]).toBe(
+      "Standard",
+    )
+    const standardRow = rows.find((entry) => entry.props["title"] === "Set Standard")
+    expect(standardRow?.props["description"]).toContain("default · agent can choose")
+    expect(standardRow?.props["description"]).toContain("rate_limited")
+    const opusRow = rows.find((entry) => entry.props["title"] === "Set Opus only")
+    expect(opusRow?.props["description"]).toBe("pin only · no models — add models to use this set")
     expect(nodes.find((entry) => entry.props["key"] === "adaptive-saved")?.props["content"]).toBe(
       "Saved",
     )
@@ -233,12 +271,57 @@ describe("renderSettingsPage", () => {
       receipts: [],
       saved: false,
       onModeChange: () => undefined,
+      onOpen: () => undefined,
     }) as UiNodeRecord
     const nodes = walk(node)
     expect(
       nodes.find((entry) => entry.props["key"] === "adaptive-receipt-empty")?.props["title"],
     ).toBe("No decisions recorded yet.")
     expect(nodes.some((entry) => entry.props["key"] === "adaptive-saved")).toBe(false)
+  })
+
+  it("renders warning badges for disconnected or missing status and the settings controls", () => {
+    const { ui } = fakeUi()
+    const offline = walk(
+      renderSettingsPage(ui, {
+        snapshot: undefined,
+        receipts: [],
+        saved: false,
+        onModeChange: () => undefined,
+        onOpen: () => undefined,
+      }) as UiNodeRecord,
+    )
+    const disconnected = offline.find((entry) => entry.kind === "settingsRow")
+    expect(disconnected?.control?.kind).toBe("badge")
+    expect(disconnected?.control?.props).toMatchObject({
+      text: "disconnected",
+      variant: "warning",
+    })
+
+    const opened: (string | undefined)[] = []
+    const node = renderSettingsPage(ui, {
+      snapshot: snapshot({ defaultSetId: "gone", sets: [] }),
+      receipts: [],
+      saved: false,
+      onModeChange: () => undefined,
+      onOpen: (initial) => opened.push(initial),
+    }) as UiNodeRecord
+    const nodes = walk(node)
+    const defaultRow = nodes.find(
+      (entry) => entry.kind === "settingsRow" && entry.props["title"] === "Default set",
+    )
+    expect(defaultRow?.props["description"]).toBe("gone (missing) — OpenCode handles routing")
+    const button = (key: string): void => {
+      const found = nodes.find((entry) => entry.props["key"] === key)
+      const onPress = found?.props["onPress"]
+      if (typeof onPress !== "function") throw new Error(`no button ${key}`)
+      ;(onPress as () => void)()
+    }
+    button("adaptive-open-pin-button")
+    button("adaptive-open-models-button")
+    button("adaptive-open-mode-button")
+    button("adaptive-open-all-button")
+    expect(opened).toEqual(["pin", "models", "mode", undefined])
   })
 })
 
@@ -440,24 +523,7 @@ describe("Desktop window registration", () => {
     // first-run hint on a host that only uses sets.
     current = snapshot({
       mode: "observe",
-      sets: [
-        {
-          id: "opus",
-          label: "Opus only",
-          resources: [
-            {
-              ref: FAKE,
-              health: "healthy",
-              breaker: "closed",
-              windowed: false,
-              windowUntil: null,
-              usedPercent: null,
-              resetAt: null,
-            },
-          ],
-          exists: true,
-        },
-      ],
+      sets: [setStatus("opus", "Opus only", [resource(FAKE)])],
     })
     f.events.fire({})
     await flush()
@@ -477,7 +543,7 @@ describe("Desktop window registration", () => {
     const resumeAt = Date.now() + 3_600_000
     current = configuredSnapshot({
       mode: "off",
-      waiting: [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt }],
+      waiting: [{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt }],
     })
     f.events.fire({})
     await flush()
@@ -590,6 +656,44 @@ describe("Desktop window registration", () => {
     ).toBe("Saved")
   })
 
+  it("opens the shared flow from the settings page controls at the chosen screen", async () => {
+    const seen: string[] = []
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => configuredSnapshot()),
+      select: (spec) => {
+        seen.push(spec.title)
+        return undefined
+      },
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const page = pageSpec(registrations)
+    const node = page.render(fakeView()) as UiNodeRecord
+    const press = (key: string): void => {
+      const found = walk(node).find((entry) => entry.props["key"] === key)
+      const onPress = found?.props["onPress"]
+      if (typeof onPress !== "function") throw new Error(`no button ${key}`)
+      ;(onPress as () => void)()
+    }
+    for (const [key, title] of [
+      ["adaptive-open-pin-button", "Pin"],
+      ["adaptive-open-models-button", "Model sets"],
+      ["adaptive-open-mode-button", "Mode"],
+      ["adaptive-open-all-button", "Adaptive (observe)"],
+    ] as const) {
+      seen.length = 0
+      press(key)
+      await flush()
+      expect(seen[0]).toBe(title)
+      const dialog = registrations.find((item) => item.kind === "dialog")?.spec as
+        { onDismiss?: () => void } | undefined
+      dialog?.onDismiss?.()
+      await flush()
+    }
+  })
+
   it("does not claim a save when the write fails or the page refresh is stale", async () => {
     const f = fakeHost({
       rpc: rpcHandler(() => snapshot({ mode: "observe" }), {
@@ -650,7 +754,7 @@ describe("Desktop window registration", () => {
   it("shows a waiting composer pill only for parked sessions and updates it from polling", async () => {
     vi.useFakeTimers()
     let waiting: StatusSnapshot["waiting"] = [
-      { sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
+      { sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt: null },
     ]
     let failing = false
     const f = fakeHost({
@@ -681,7 +785,7 @@ describe("Desktop window registration", () => {
     })
     f.setNow(new Date(2026, 10, 7, 18, 41).getTime())
     const resumeAt = new Date(2026, 10, 8, 18, 42).getTime()
-    waiting = [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt }]
+    waiting = [{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt }]
     await vi.advanceTimersByTimeAsync(10_000)
     await flush()
     expect(pill.show({ sessionId: "ses_1" })?.label).toMatch(/^Waiting · resumes /)
@@ -705,6 +809,9 @@ describe("Desktop window registration", () => {
       rpc: rpcHandler(() => snapshot()),
       select: (spec) => {
         if (spec.title === "Adaptive (observe)" && !doctorPicked) {
+          return spec.options.find((option) => option.label === "Diagnostics")?.value
+        }
+        if (spec.title === "Diagnostics" && !doctorPicked) {
           doctorPicked = true
           return spec.options.find((option) => option.label === "Doctor")?.value
         }
@@ -753,6 +860,9 @@ describe("Desktop window registration", () => {
       rpc: rpcHandler(() => snapshot()),
       select: (spec) => {
         if (spec.title === "Adaptive (observe)" && !doctorPicked) {
+          return spec.options.find((option) => option.label === "Diagnostics")?.value
+        }
+        if (spec.title === "Diagnostics" && !doctorPicked) {
           doctorPicked = true
           return spec.options.find((option) => option.label === "Doctor")?.value
         }
@@ -833,9 +943,7 @@ describe("Desktop window registration", () => {
       entry?.resolve(
         ok(
           snapshot({
-            waiting: [
-              { sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: 1 },
-            ],
+            waiting: [{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt: 1 }],
           }),
         ),
       )
@@ -931,5 +1039,365 @@ describe("Desktop window registration", () => {
     } finally {
       spy.mockRestore()
     }
+  })
+  it("writes settings from the flow and runs background refresh hooks", async () => {
+    let wrote = false
+    let doctorCalls = 0
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      models: [{ providerId: "prov", modelId: "a", name: "Model A" }],
+      rpc: rpcHandler(() => configuredSnapshot(), {
+        "settings.set": () => {
+          wrote = true
+          return ok({ ok: true, settings: { ...defaultSettings(), inviteDismissed: true } })
+        },
+        "doctor.run": () => {
+          doctorCalls += 1
+          return ok([])
+        },
+      }),
+      select: (spec) => {
+        if (spec.title === "Mode") {
+          return spec.options.find((option) => option.label === "Global")?.value
+        }
+        if (spec.title !== "Global mode") return undefined
+        return spec.options.find((option) => option.label === "off")?.value
+      },
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const node = pageSpec(registrations).render(fakeView()) as UiNodeRecord
+    const button = findNode(node, (entry) => entry.props["key"] === "adaptive-open-mode-button")
+    const onPress = button?.props["onPress"]
+    if (typeof onPress === "function") (onPress as () => void)()
+    await flush()
+    expect(wrote).toBe(true)
+    expect(doctorCalls).toBeGreaterThan(0)
+  })
+
+  it("uses the host model catalog when adding a model and skips cached pin reads", async () => {
+    let pinGets = 0
+    const answers: Record<string, string> = {
+      "Model sets": "Standard",
+      "Set: Standard": "Models",
+      "Models: Standard": "Add model…",
+    }
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      models: [],
+      rpc: rpcHandler(() => configuredSnapshot(), {
+        "session-pin.get": () => {
+          pinGets += 1
+          return ok({ pin: { kind: "set", setId: "standard" } })
+        },
+      }),
+      select: (spec) => {
+        const prefix = answers[spec.title]
+        if (prefix === undefined || prefix === "") return undefined
+        const option = spec.options.find((candidate) => candidate.label.startsWith(prefix))
+        if (option === undefined) return undefined
+        answers[spec.title] = ""
+        return option.value
+      },
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const node = pageSpec(registrations).render(fakeView()) as UiNodeRecord
+    const button = findNode(node, (entry) => entry.props["key"] === "adaptive-open-models-button")
+    const onPress = button?.props["onPress"]
+    if (typeof onPress === "function") (onPress as () => void)()
+    await flush()
+    const slot = registrations.find((item) => item.kind === "slot")?.spec as
+      { render: (view: ViewLike, props: { readonly sessionId?: string }) => unknown } | undefined
+    slot?.render(fakeView(), { sessionId: "ses_1" })
+    await flush()
+    slot?.render(fakeView(), { sessionId: "ses_1" })
+    await flush()
+    expect(pinGets).toBe(1)
+  })
+
+  it("prefetches a session override and pin once and skips settings when status fails", async () => {
+    let modeReads = 0
+    let pinReads = 0
+    const f = fakeHost({
+      session: { id: "ses_1", serverId: "local", directory: "/work/app" },
+      currentServer: "local",
+      rpc: rpcHandler(() => configuredSnapshot(), {
+        "session-mode.get": () => {
+          modeReads += 1
+          return ok({ mode: "active" })
+        },
+        "session-pin.get": () => {
+          pinReads += 1
+          return ok({ pin: { kind: "set", setId: "standard" } })
+        },
+      }),
+    })
+    const { registrations } = setup(f)
+    await flush()
+    const command = registrations.find((item) => item.kind === "command")?.spec as
+      { run: () => Promise<void> } | undefined
+    await command?.run()
+    await flush()
+    await command?.run()
+    await flush()
+    expect(modeReads).toBe(1)
+    expect(pinReads).toBe(1)
+
+    const broken = fakeHost({
+      rpc: rpcHandler(() => configuredSnapshot(), {
+        "status.get": () => fail("status down"),
+      }),
+    })
+    setup(broken)
+    await flush()
+    expect(broken.requests.some((request) => request.path.includes("settings.get"))).toBe(false)
+
+    const unreadable = fakeHost({
+      rpc: rpcHandler(() => configuredSnapshot(), {
+        "settings.get": () => fail("settings down"),
+      }),
+    })
+    setup(unreadable)
+    await flush()
+    expect(unreadable.requests.some((request) => request.path.includes("settings.get"))).toBe(true)
+  })
+})
+
+describe("desktop gui cache", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve()
+  }
+
+  function rpcStub(responders: ((method: string, input: unknown) => Promise<unknown>)[]): {
+    calls: { method: string; input: unknown }[]
+    rpc: { call: <T>(method: string, input?: unknown) => Promise<T> }
+  } {
+    const calls: { method: string; input: unknown }[] = []
+    return {
+      calls,
+      rpc: {
+        call: <T>(method: string, input?: unknown): Promise<T> => {
+          calls.push({ method, input })
+          const responder = responders.shift()
+          return (
+            responder === undefined ? Promise.resolve(undefined) : responder(method, input)
+          ) as Promise<T>
+        },
+      },
+    }
+  }
+
+  it("serves cached settings, optimistic patches, session state and model fallback", async () => {
+    const defaultSettingsValue = defaultSettings()
+    const base = {
+      ...defaultSettingsValue,
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Default",
+          models: [FAKE],
+          agentSelectable: true,
+        },
+      ],
+      defaultSetId: "standard",
+    } as typeof defaultSettingsValue
+    const initialSnapshot: StatusSnapshot = snapshot({
+      defaultSetId: "standard",
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Default",
+          exists: true,
+          isDefault: true,
+          agentSelectable: true,
+          resources: [
+            {
+              ref: FAKE,
+              health: "healthy",
+              breaker: "closed",
+              windowed: false,
+              windowUntil: null,
+              usedPercent: null,
+              resetAt: null,
+            },
+          ],
+        },
+      ],
+    })
+    const writes: string[] = []
+    const done: number[] = []
+    const { rpc } = rpcStub([() => Promise.resolve()])
+    const state = {
+      settings: base,
+      snapshot: initialSnapshot,
+      receipts: [] as Receipt[],
+      models: [] as { providerID: string; modelID: string; name: string; variants: string[] }[],
+      doctor: [],
+      overrides: new Map<string, "off" | "observe" | "active" | null>(),
+      pins: new Map<
+        string,
+        { kind: "off" } | { kind: "model"; model: typeof FAKE } | { kind: "set"; setId: string }
+      >(),
+    }
+    const cache = createGuiCache({
+      rpc: rpc,
+      directory: () => "/work",
+      state: state,
+      isDisposed: () => false,
+      onWriteDone: () => done.push(1),
+    })
+    await expect(cache.api.settings()).resolves.toBe(base)
+    await expect(cache.api.status()).resolves.toBe(initialSnapshot)
+    await expect(cache.api.receipts()).resolves.toEqual([])
+    await expect(cache.api.sessionMode("ses_1")).resolves.toBeNull()
+    await expect(cache.api.sessionPin("ses_1")).resolves.toEqual({ kind: "off" })
+
+    const invalid = await cache.api.setSettings({ defaultSetId: "missing" })
+    expect(invalid).toMatchObject({ ok: false })
+    const patched = await cache.api.setSettings({
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Default",
+          models: [FAKE, { providerID: "prov", id: "b" }],
+          agentSelectable: true,
+        },
+      ],
+    })
+    expect(patched).toMatchObject({ ok: true })
+    await flushMicrotasks()
+    expect(done).toHaveLength(1)
+    expect(
+      cacheModels(state as never, [
+        { providerID: "fallback", modelID: "m", name: "Fallback", variants: [] },
+      ]),
+    ).toEqual([{ providerID: "fallback", modelID: "m", name: "Fallback", variants: [] }])
+    state.models = [{ providerID: "prov", modelID: "a", name: "A", variants: [] }]
+    expect(cacheModels(state as never, [])).toEqual(state.models)
+
+    const modeSet = await cache.api.setSessionMode("ses_1", "active")
+    expect(modeSet).toEqual({ ok: true })
+    await expect(cache.api.sessionMode("ses_1")).resolves.toBe("active")
+    await cache.api.setSessionMode("ses_1", null)
+    await expect(cache.api.sessionMode("ses_1")).resolves.toBeNull()
+    await cache.api.setSessionPin("ses_1", { kind: "set", setId: "standard" })
+    await expect(cache.api.sessionPin("ses_1")).resolves.toEqual({ kind: "set", setId: "standard" })
+    await cache.api.setSessionPin("ses_1", { kind: "off" })
+    await expect(cache.api.sessionPin("ses_1")).resolves.toEqual({ kind: "off" })
+    await flushMicrotasks()
+    expect(done.length).toBeGreaterThanOrEqual(2)
+
+    // No snapshot yet: status falls back to an empty snapshot reconciled from settings.
+    const fallbackState = { ...state, settings: base, snapshot: undefined }
+    const cacheFallback = createGuiCache({
+      rpc: rpcStub([() => Promise.reject(new Error("write failed"))]).rpc,
+      directory: () => undefined,
+      state: fallbackState,
+      isDisposed: () => false,
+      onWriteDone: () => undefined,
+    })
+    const fallback = await cacheFallback.api.status()
+    expect(fallback.sets[0]?.resources[0]?.ref).toEqual(FAKE)
+    await cacheFallback.api.setSettings({ mode: "observe" })
+    await flushMicrotasks()
+    writes.push("done")
+  })
+
+  it("covers doctor, parked actions and session-pin refresh branches", async () => {
+    const parkedSnapshot = snapshot({
+      waiting: [{ sessionID: "ses_wait", route: { kind: "set", id: "standard" }, resumeAt: null }],
+      held: [{ sessionID: "ses_held", route: { kind: "set", id: "standard" } }],
+    })
+    let disposed = false
+    const calls: { method: string; input: unknown }[] = []
+    const responders: (() => Promise<unknown>)[] = []
+    const rpc = {
+      call: <T>(method: string, input?: unknown): Promise<T> => {
+        calls.push({ method, input })
+        const responder = responders.shift() ?? (() => Promise.resolve(undefined))
+        return responder() as Promise<T>
+      },
+    }
+    const state = {
+      settings: defaultSettings(),
+      snapshot: parkedSnapshot,
+      receipts: [] as Receipt[],
+      models: [],
+      doctor: [{ id: "check", status: "ok", detail: "fine" }],
+      overrides: new Map(),
+      pins: new Map(),
+    }
+    const done: number[] = []
+    const cache = createGuiCache({
+      rpc: rpc,
+      directory: () => undefined,
+      state: state as never,
+      isDisposed: () => disposed,
+      onWriteDone: () => done.push(1),
+    })
+    await expect(cache.actions.doctor?.()).resolves.toEqual([
+      { id: "check", status: "ok", detail: "fine" },
+    ])
+    await cache.actions.resetHealth?.(FAKE)
+    await expect(cache.actions.resume?.("ses_wait")).resolves.toBe("resumed")
+    await expect(cache.actions.resume?.("ses_held")).resolves.toBe("resumed")
+    await expect(cache.actions.resume?.("ses_none")).resolves.toBe("not-parked")
+    await expect(cache.actions.cancel?.("ses_wait")).resolves.toBe("cancelled")
+    await expect(cache.actions.cancel?.("ses_held")).resolves.toBe("cancelled")
+    await expect(cache.actions.cancel?.("ses_none")).resolves.toBe("not-parked")
+    await flushMicrotasks()
+    expect(calls.map((entry) => entry.method)).toEqual(
+      expect.arrayContaining(["doctor.run", "health.reset", "parked.resume", "parked.cancel"]),
+    )
+    expect(done.length).toBeGreaterThan(0)
+
+    // Doctor: rejection is swallowed; disposed ignores late success.
+    responders.push(() => Promise.reject(new Error("doctor down")))
+    cache.refreshDoctor()
+    await flushMicrotasks()
+    disposed = true
+    responders.push(() => Promise.resolve([{ id: "late", status: "ok", detail: "x" }]))
+    cache.refreshDoctor()
+    await flushMicrotasks()
+    disposed = false
+
+    // Session pin refresh: off deletes, set stores, missing/disposed/rejection ignored.
+    state.pins.set("ses_1", { kind: "set", setId: "standard" })
+    responders.push(() => Promise.resolve({ pin: { kind: "off" } }))
+    cache.refreshSessionPin("ses_1")
+    await flushMicrotasks()
+    expect(state.pins.has("ses_1")).toBe(false)
+    responders.push(() => Promise.resolve({ pin: { kind: "model", model: FAKE } }))
+    cache.refreshSessionPin("ses_1")
+    await flushMicrotasks()
+    expect(state.pins.get("ses_1")).toEqual({ kind: "model", model: FAKE })
+    responders.push(() => Promise.resolve({}))
+    cache.refreshSessionPin("ses_1")
+    await flushMicrotasks()
+    disposed = true
+    responders.push(() => Promise.resolve({ pin: { kind: "off" } }))
+    cache.refreshSessionPin("ses_1")
+    await flushMicrotasks()
+    disposed = false
+    responders.push(() => Promise.reject(new Error("pin down")))
+    cache.refreshSessionPin("ses_1")
+    await flushMicrotasks()
+
+    // Empty snapshot means no parked work.
+    const emptyCache = createGuiCache({
+      rpc: rpc,
+      directory: () => undefined,
+      state: { ...state, snapshot: undefined } as never,
+      isDisposed: () => false,
+      onWriteDone: () => undefined,
+    })
+    await expect(emptyCache.actions.resume?.("ses_wait")).resolves.toBe("not-parked")
+    await expect(emptyCache.actions.cancel?.("ses_wait")).resolves.toBe("not-parked")
   })
 })

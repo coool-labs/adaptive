@@ -1,6 +1,6 @@
-// covers: ["ADP-024"]
+// covers: ["ADP-024", "ADP-069", "ADP-074"]
 /**
- * Runtime E2E on a real OpenCode host: when every model of the tier is out of
+ * Runtime E2E on a real OpenCode host: when every model of the set is out of
  * quota the unit parks, and the wake timer resumes it on its own once a quota
  * window ends — no user prompt, no idle boundary from another session.
  */
@@ -10,6 +10,7 @@ import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 
 import { REPO_ROOT, rpc, startHost, type StartedHost } from "./helpers.js"
+import { configureSets, MODEL_A, MODEL_B, setOf } from "./sets.js"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
@@ -99,21 +100,12 @@ const succeededFor =
         r.outcome?.status === "succeeded",
     )
 
-/** Configure both models in the standard tier, run them out of quota, and wait for the park. */
+/** Configure both models in the standard set, run them out of quota, and wait for the park. */
 const parkSession = async (
   host: StartedHost,
 ): Promise<{ sessionID: string; snap: StatusSnapshot }> => {
-  await rpc(host).settings.set({
-    version: 1,
-    mode: "active",
-    tiers: {
-      quick: [],
-      standard: [
-        { providerID: "fake", id: "fake-model" },
-        { providerID: "fake", id: "fake-model-2" },
-      ],
-      advanced: [],
-    },
+  await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+    defaultSetId: "standard",
   })
   host.provider.setModelScripts({ "fake-model": exhausted, "fake-model-2": exhausted })
   const session = await host.client.session.create()
@@ -128,7 +120,7 @@ const parkSession = async (
 
 describe("runtime e2e: parked work wakes when quota returns", () => {
   it(
-    "continues a session whose every tier model ran out of quota once one resets",
+    "continues a session whose every set model ran out of quota once one resets",
     { timeout: 180_000 },
     async () => {
       const host = await startHost({ models: MODELS })
@@ -136,7 +128,7 @@ describe("runtime e2e: parked work wakes when quota returns", () => {
       const { sessionID, snap: waiting } = await parkSession(host)
       const entry = waiting.waiting.find((item) => item.sessionID === sessionID)
       expect(entry, JSON.stringify(waiting)).toMatchObject({
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
       })
       expect(entry?.resumeAt).toEqual(expect.any(Number))
       expect(entry?.resumeAt ?? 0).toBeLessThan(Date.now() + 60_000)

@@ -2,7 +2,7 @@
  * Fault-injection matrix (T-22, TEST_STRATEGY): every error evidence drives
  * the right horizontal-vs-escalation fork through the real supervisor seams.
  */
-// covers: ["ADP-008", "ADP-013", "ADP-015"]
+// covers: ["ADP-008", "ADP-013", "ADP-015", "ADP-073"]
 import { describe, expect, it } from "vitest"
 
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
@@ -203,7 +203,7 @@ describe("fault-injection matrix", () => {
     })
   })
 
-  it("escalates capability failures to the next tier (context rejection)", async () => {
+  it("never escalates or fails over on a capability failure (context rejection)", async () => {
     const storage = activeStorage()
     seed(
       storage,
@@ -228,21 +228,14 @@ describe("fault-injection matrix", () => {
       },
     })
     await flush()
-    // Capability evidence — escalation to the next tier, never a horizontal
-    // fallback within the same capability.
-    expect(session.log).toEqual([
-      "switch:s1:prov/a",
-      "wait:s1",
-      "switch:s1:prov/b",
-      "prompt:s1:Continue the interrupted work from the current session state. Do not repeat completed work; resume from what the session already produced.",
-    ])
+    // No capability escalation, no cross-set borrowing, no park: the failed
+    // unit's outcome is recorded and the next boundary re-routes fresh.
+    expect(session.log).toEqual(["switch:s1:prov/a"])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts[1]?.decision).toMatchObject({
-      kind: "escalate",
-      step: "tier",
-      tier: "advanced",
-      target: ref("prov", "b"),
-    })
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]?.decision).toMatchObject({ kind: "apply", model: ref("prov", "a") })
+    expect(receipts[0]?.outcome).toMatchObject({ status: "failed", category: "context_overflow" })
+    expect(receipts.every((receipt) => receipt.decision.kind !== "escalate")).toBe(true)
     expect(parseParkedPayload(storedParked(storage))).toHaveLength(0)
   })
 

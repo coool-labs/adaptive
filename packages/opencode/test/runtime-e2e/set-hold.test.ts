@@ -1,27 +1,22 @@
-// covers: ["ADP-024", "ADP-066", "ADP-067"]
+// covers: ["ADP-024", "ADP-066", "ADP-067", "ADP-069", "ADP-073", "ADP-074"]
 /**
  * Runtime E2E on a real OpenCode host: parked work routed to a manual model set
- * that the user deletes is HELD, never rerouted to another tier and never
- * dropped. Restoring the set releases the same parked continuation.
+ * that the user deletes is HELD, never rerouted to another set and never
+ * dropped. Deleted ids are never reused; an explicit cancel clears the held work.
  */
 import { afterAll, describe, expect, it } from "vitest"
 
-import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
-
-import { rpc, startHost, type StartedHost } from "./helpers.js"
+import { rpc, rpcRaw, startHost, type StartedHost } from "./helpers.js"
 import {
   MODEL_A,
   MODEL_B,
   MODELS,
-  appliedModel,
-  callPrompt,
   configureSets,
-  continuationCalls,
   exhausted,
   poll,
   receipts,
   recovered,
-  routeSession,
+  pinSession,
   setOf,
   settle,
   status,
@@ -46,13 +41,15 @@ const modelOf = (call: { body: string }): string | undefined => {
   }
 }
 
-/** Install the set, route a fresh session to it, run both models out of quota, and wait for the park. */
+/** Install the sets, pin a fresh session to the manual set, exhaust it, and wait for the park. */
 const parkOnSet = async (host: StartedHost): Promise<string> => {
-  await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_A])], {
-    tiers: { standard: [MODEL_B] },
-  })
+  await configureSets(
+    host,
+    [setOf("standard", "Standard", [MODEL_B]), setOf("opus-only", "Opus only", [MODEL_A])],
+    { defaultSetId: "standard" },
+  )
   const session = await host.client.session.create()
-  await routeSession(host, session.id, { kind: "set", id: "opus-only" })
+  await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
   host.provider.setModelScripts({ "fake-model": exhausted, "fake-model-2": exhausted })
   await host.client.session.prompt({ sessionID: session.id, text: "set-check: finish this" })
   await poll(
@@ -65,7 +62,7 @@ const parkOnSet = async (host: StartedHost): Promise<string> => {
 
 describe("runtime e2e: deleting a parked set holds its work", () => {
   it(
-    "holds the parked continuation across the deleted set and resumes it on restore",
+    "holds the parked continuation across the deleted set and clears it only on cancel",
     { timeout: 180_000 },
     async () => {
       const host = await startHost({ models: MODELS })
@@ -74,7 +71,9 @@ describe("runtime e2e: deleting a parked set holds its work", () => {
       const callsAtPark = host.provider.calls.length
 
       // The user deletes the set while the unit is parked on it.
-      const deleted = (await rpc(host).settings.set({ version: 2, sets: [] })) as {
+      const deleted = (await rpc(host).settings.set({
+        sets: [setOf("standard", "Standard", [MODEL_B])],
+      })) as {
         ok: boolean
         errors?: readonly string[]
       }
@@ -91,7 +90,7 @@ describe("runtime e2e: deleting a parked set holds its work", () => {
       })
 
       // Quota returns, but the deleted set must NOT be rerouted to the
-      // standard tier, nor the parked payload dropped.
+      // default set, nor the parked payload dropped.
       host.provider.setModelScripts(recovered("held until the set returns"))
       await settle(5_000)
       const heldReceipts = await receipts(host)
@@ -114,29 +113,34 @@ describe("runtime e2e: deleting a parked set holds its work", () => {
         exists: false,
       })
 
-      // Restoring the set reconfigures the route the parked record waits on.
-      const restored = (await rpc(host).settings.set({
-        version: 2,
-        sets: [setOf("opus-only", "Opus only", [MODEL_A])],
+      // Deleted set ids are never reused: re-adding the same id is rejected.
+      const reused = (await rpc(host).settings.set({
+        sets: [
+          setOf("standard", "Standard", [MODEL_B]),
+          setOf("opus-only", "Opus only", [MODEL_A]),
+        ],
       })) as { ok: boolean; errors?: readonly string[] }
-      expect(restored.ok, JSON.stringify(restored)).toBe(true)
+      expect(reused.ok).toBe(false)
+      expect(reused.errors?.join(" ")).toContain("already used by a deleted set")
 
-      const after = await poll(() => receipts(host), succeededFor(sessionID), 60_000)
-      expect(succeededFor(sessionID)(after), JSON.stringify(after)).toBe(true)
+      // Held work stays parked and untouched even when the restored quota
+      // would let another set succeed; no continuation is replayed.
+      const afterHeld = await receipts(host)
+      expect(succeededFor(sessionID)(afterHeld)).toBe(false)
+      const afterPark = host.provider.calls.slice(callsAtPark)
+      expect(afterPark.filter((call) => modelOf(call) === MODEL_B.id)).toHaveLength(0)
+      expect(afterPark.filter((call) => modelOf(call) === MODEL_A.id)).toHaveLength(0)
+
+      // Explicitly cancelling parked work releases the held record.
+      const cancelled = await rpcRaw(host, "parked.cancel", { input: { sessionID } })
+      expect(cancelled.ok).toBe(true)
+      expect((await cancelled.json()) as { output: unknown }).toMatchObject({ output: "cancelled" })
 
       const snap = await status(host)
+      expect(snap.parked).toBe(0)
       expect(snap.waiting).toEqual([])
       expect(snap.held).toEqual([])
-      expect(appliedModel(after, sessionID)).toEqual(MODEL_A)
-
-      const afterPark = host.provider.calls.slice(callsAtPark)
-      expect(continuationCalls(afterPark)).toBe(1)
-      const continuations = afterPark.filter((call) => callPrompt(call) === CONTINUATION_PROMPT)
-      expect(continuations).toHaveLength(1)
-      expect(continuations[0] === undefined ? undefined : modelOf(continuations[0])).toBe(
-        MODEL_A.id,
-      )
-      expect(host.provider.calls.filter((call) => modelOf(call) === MODEL_B.id)).toHaveLength(0)
+      expect(snap.sets.find((set) => set.id === "opus-only")).toMatchObject({ exists: false })
     },
   )
 })

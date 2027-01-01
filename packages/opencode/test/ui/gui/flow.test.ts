@@ -1,8 +1,9 @@
-// covers: ["ADP-033", "ADP-034", "ADP-066", "ADP-067"]
+// covers: ["ADP-033", "ADP-034", "ADP-066", "ADP-067", "ADP-069", "ADP-070"]
 import { describe, expect, it } from "vitest"
 
 import {
   fetchModelSummaries,
+  guardedView,
   guiView,
   modelSummaries,
   openAdaptive,
@@ -10,7 +11,8 @@ import {
   rpcDirectory,
 } from "../../../src/ui/gui/flow.js"
 import { hostServices } from "../../../src/ui/gui/host.js"
-import { createFlowDialog } from "../../../src/ui/gui/flow-dialog.js"
+import { createFlowDialog, FLOW_CANCELLED } from "../../../src/ui/gui/flow-dialog.js"
+import type { AdaptiveApi, AdaptiveView } from "@coool/adaptive-core/flow/controller"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import {
@@ -33,13 +35,45 @@ const FAKE = { providerID: "prov", id: "a" }
 function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return {
     mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [], advanced: [] },
+    pin: { kind: "off" },
+    defaultSetId: null,
     sets: [],
     parked: 0,
     waiting: [],
     held: [],
     receipts: 0,
+    ...overrides,
+  }
+}
+
+function starterStatus(): StatusSnapshot {
+  const settings = defaultSettings()
+  return snapshot({
+    defaultSetId: settings.defaultSetId,
+    sets: settings.sets.map((set) =>
+      setStatus(set.id, set.label, [], {
+        description: set.description,
+        isDefault: settings.defaultSetId === set.id,
+        agentSelectable: set.agentSelectable,
+      }),
+    ),
+  })
+}
+
+function setStatus(
+  id: string,
+  label: string,
+  resources: StatusSnapshot["sets"][number]["resources"],
+  overrides: Partial<StatusSnapshot["sets"][number]> = {},
+): StatusSnapshot["sets"][number] {
+  return {
+    id,
+    label,
+    description: "",
+    exists: true,
+    isDefault: false,
+    agentSelectable: true,
+    resources,
     ...overrides,
   }
 }
@@ -365,13 +399,15 @@ describe("openAdaptive", () => {
           return ok(status)
         case "receipts.list":
           return ok([])
+        case "models.list":
+          return ok([{ providerID: "prov", modelID: "a", name: "Model A", variants: [] }])
         case "session-mode.get":
           return ok({ mode: null })
         case "session-mode.set":
           return ok({ ok: true })
-        case "route-request.get":
-          return ok({ route: { kind: "tier", tier: "advanced" } })
-        case "route-request.set":
+        case "session-pin.get":
+          return ok({ pin: { kind: "off" } })
+        case "session-pin.set":
           return ok({ ok: true })
         case "health.reset":
           return voidOk()
@@ -411,12 +447,14 @@ describe("openAdaptive", () => {
   it("runs the shared flow with real model choices and a session location", async () => {
     const order: string[] = []
     const script: (readonly [string, string | undefined])[] = [
-      ["Adaptive (observe)", "Models"],
-      ["Models", "standard (0)"],
-      ["Tier: standard", "Add model…"],
+      ["Adaptive (observe)", "Model sets"],
+      ["Model sets", "Standard · Default · Agent can choose · No models"],
+      ["Set: Standard", "Models (0)"],
+      ["Models: Standard", "Add model…"],
       ["Add model", "prov/a"],
-      ["Tier: standard", undefined],
-      ["Models", undefined],
+      ["Models: Standard", undefined],
+      ["Set: Standard", undefined],
+      ["Model sets", undefined],
       ["Adaptive (observe)", undefined],
     ]
     let step = 0
@@ -424,7 +462,7 @@ describe("openAdaptive", () => {
       session: { id: "ses_1", serverId: "local", directory: "/work/app" },
       currentServer: "local",
       models: [{ providerId: "prov", modelId: "a", name: "Model A" }],
-      rpc: rpcHandler(snapshot()),
+      rpc: rpcHandler(starterStatus()),
       select: (spec) => {
         order.push(spec.title)
         const expected = script[step]
@@ -443,23 +481,37 @@ describe("openAdaptive", () => {
     const { flow } = fakeFlow(f, ui)
     await openAdaptive(f.host, flow)
     expect(order).toEqual(script.map(([title]) => title))
+    const rpc = (method: string): string =>
+      `/api/rpc/coool.adaptive/${method}?location%5Bdirectory%5D=%2Fwork%2Fapp`
     expect(f.requests.map((request) => request.path)).toEqual([
       "/api/model?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/session-mode.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/route-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.set?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/settings.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/status.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
-      "/api/rpc/coool.adaptive/route-request.get?location%5Bdirectory%5D=%2Fwork%2Fapp",
+      rpc("settings.get"),
+      rpc("session-mode.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-mode.get"),
+      rpc("session-pin.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-pin.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-pin.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("settings.set"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-pin.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-pin.get"),
+      rpc("settings.get"),
+      rpc("status.get"),
+      rpc("session-mode.get"),
+      rpc("session-pin.get"),
     ])
     expect(f.toasts).toEqual([{ title: "Settings saved", variant: "success" }])
   })
@@ -467,24 +519,34 @@ describe("openAdaptive", () => {
   it("wires health reset, parked work and the doctor table to the session location", async () => {
     const status = snapshot({
       parked: 1,
-      waiting: [{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: 5 }],
-      tiers: {
-        quick: [],
-        advanced: [],
-        standard: [
-          {
-            ref: FAKE,
-            health: "rate_limited",
-            breaker: "closed",
-            windowed: false,
-            windowUntil: null,
-            usedPercent: null,
-            resetAt: null,
-          },
-        ],
-      },
+      defaultSetId: "standard",
+      waiting: [{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt: 5 }],
+      sets: [
+        setStatus(
+          "standard",
+          "Standard",
+          [
+            {
+              ref: FAKE,
+              health: "rate_limited",
+              breaker: "closed",
+              windowed: false,
+              windowUntil: null,
+              usedPercent: null,
+              resetAt: null,
+            },
+          ],
+          { isDefault: true },
+        ),
+      ],
     })
-    const mainAnswers: (string | undefined)[] = ["Health", "Parked work", "Parked work", "Doctor"]
+    const mainAnswers: (string | undefined)[] = [
+      "Diagnostics",
+      "Diagnostics",
+      "Parked work (1)",
+      "Diagnostics",
+    ]
+    const diagnosticsAnswers: (string | undefined)[] = ["Health", "Parked work", "Doctor"]
     const parkedAnswers: (string | undefined)[] = ["This session", "This session"]
     const parkedSessionAnswers: (string | undefined)[] = ["Cancel", "Resume now"]
     const f = fakeHost({
@@ -495,6 +557,10 @@ describe("openAdaptive", () => {
       select: (spec) => {
         if (spec.title === "Adaptive (observe)") {
           const next = mainAnswers.shift()
+          return next === undefined ? undefined : pick(spec, next)
+        }
+        if (spec.title === "Diagnostics") {
+          const next = diagnosticsAnswers.shift()
           return next === undefined ? undefined : pick(spec, next)
         }
         if (spec.title === "Health · select a model to reset") return pick(spec, "prov/a")
@@ -545,19 +611,21 @@ describe("openAdaptive", () => {
   it("ignores a foreign session and falls back to home-side calls without a location", async () => {
     const f = scriptedHost(
       {
-        "Adaptive (observe)": ["Models"],
-        Models: ["standard (0)"],
-        "Tier: standard": ["Add model…"],
+        "Adaptive (observe)": ["Model sets"],
+        "Model sets": ["Standard · Default · Agent can choose · No models"],
+        "Set: Standard": ["Models (0)"],
+        "Models: Standard": ["Add model…"],
         "Add model": ["prov/a"],
       },
       { session: { id: "ses_f", serverId: "other", directory: "/tmp" }, currentServer: "local" },
     )
-    // A foreign session yields no session-mode/route-request reads and a location-less path.
+    // A foreign session yields no session-mode/session-pin reads and a location-less path.
     const { ui } = fakeUi()
     const { flow } = fakeFlow(f, ui)
     await openAdaptive(f.host, flow)
     expect(f.requests.some((request) => request.path.includes("location"))).toBe(false)
     expect(f.requests.some((request) => request.path.includes("session-mode.get"))).toBe(false)
+    expect(f.requests.some((request) => request.path.includes("session-pin.get"))).toBe(false)
   })
 
   it("unwinds a cancelled invite without a toast or remembering dismissal", async () => {
@@ -583,5 +651,67 @@ describe("openAdaptive", () => {
     await expect(openAdaptive(f.host, fakeFlow(f).flow)).resolves.toBeUndefined()
     expect(f.toasts).toEqual([{ title: "dialog broke", variant: "error" }])
     expect(f.requests.some((request) => request.path.includes("location"))).toBe(false)
+  })
+})
+
+describe("guardedView and superseded flows", () => {
+  it("passes active dialogs and rejects every stale call", async () => {
+    let active = true
+    let toasts = 0
+    const base = {
+      select: () => Promise.resolve("picked"),
+      selectPaged: () => Promise.resolve({ picked: "paged", action: undefined }),
+      confirm: () => Promise.resolve(true),
+      input: () => Promise.resolve("name"),
+      alert: () => Promise.resolve(undefined),
+      table: () => Promise.resolve(undefined),
+      toast: () => {
+        toasts += 1
+      },
+    } as unknown as AdaptiveView
+    const view = guardedView(base, () => active)
+    await expect(view.select({ title: "t", options: [] })).resolves.toBe("picked")
+    await expect(view.selectPaged({ title: "t", options: [], actions: [] })).resolves.toEqual({
+      picked: "paged",
+      action: undefined,
+    })
+    await expect(view.confirm({ title: "t", message: "m" })).resolves.toBe(true)
+    await expect(view.input({ title: "t", placeholder: "p" })).resolves.toBe("name")
+    await expect(view.alert({ title: "t", message: "m" })).resolves.toBeUndefined()
+    await expect(view.table({ title: "t", lines: [] })).resolves.toBeUndefined()
+    view.toast("ok", "success")
+    expect(toasts).toBe(1)
+
+    active = false
+    await expect(view.select({ title: "t", options: [] })).rejects.toBe(FLOW_CANCELLED)
+    await expect(view.selectPaged({ title: "t", options: [], actions: [] })).rejects.toBe(
+      FLOW_CANCELLED,
+    )
+    await expect(view.confirm({ title: "t", message: "m" })).rejects.toBe(FLOW_CANCELLED)
+    await expect(view.input({ title: "t", placeholder: "p" })).rejects.toBe(FLOW_CANCELLED)
+    await expect(view.alert({ title: "t", message: "m" })).rejects.toBe(FLOW_CANCELLED)
+    await expect(view.table({ title: "t", lines: [] })).rejects.toBe(FLOW_CANCELLED)
+    view.toast("ignored", "error")
+    expect(toasts).toBe(1)
+  })
+
+  it("lets a superseded invocation unwind without finishing the replacement", async () => {
+    const f = fakeHost()
+    const { ui } = fakeUi()
+    const { flow } = fakeFlow(f, ui)
+    const api: AdaptiveApi = {
+      settings: () => Promise.resolve({ ...defaultSettings(), inviteDismissed: true }),
+      setSettings: () => Promise.resolve({ ok: true, settings: defaultSettings() }),
+      status: () => Promise.resolve(snapshot()),
+      receipts: () => Promise.resolve([]),
+      sessionMode: () => Promise.resolve(null),
+      setSessionMode: () => Promise.resolve({ ok: true }),
+      sessionPin: () => Promise.resolve({ kind: "off" }),
+      setSessionPin: () => Promise.resolve({ ok: true }),
+    }
+    const deps = { api, actions: {}, models: () => [] }
+    const first = openAdaptive(f.host, flow, undefined, deps)
+    const second = openAdaptive(f.host, flow, undefined, deps)
+    await Promise.all([first, second])
   })
 })

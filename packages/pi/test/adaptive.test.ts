@@ -37,13 +37,15 @@ const everything = [...models, virtual]
 const configured: Settings = {
   ...defaultSettings(),
   inviteDismissed: true,
-  tiers: { quick: [], standard: [{ providerID: "local", id: "a" }], advanced: [] },
+  sets: defaultSettings().sets.map((set) =>
+    set.id === "standard" ? { ...set, models: [{ providerID: "local", id: "a" }] } : set,
+  ),
 }
 
 function setup(
   options: { settings?: Settings; branch?: unknown[]; hasUI?: boolean; find?: boolean } = {},
 ) {
-  const settings = memoryFile(options.settings ?? configured)
+  const settingsFile = memoryFile(options.settings ?? configured)
   const sources: AdaptiveSources = {
     settings: () => Promise.resolve(options.settings ?? configured),
     capabilities: () => Promise.resolve([{ providerID: "local", id: "a", tools: true }]),
@@ -69,7 +71,7 @@ function setup(
     pi,
     sources,
     {
-      settings,
+      settings: settingsFile,
       capabilities: memoryFile(),
       version: "1.5.0",
       minimum: "1.5.0",
@@ -113,20 +115,51 @@ function setup(
     if (commands.options === undefined) throw new Error("commands missing")
     return commands.options.env(ctx)
   }
-  return { sources, settings, pi, parking, surface, shown, choose, confirm, ctx, env, refresh }
+  return {
+    sources,
+    settings: settingsFile,
+    pi,
+    parking,
+    surface,
+    shown,
+    choose,
+    confirm,
+    ctx,
+    env,
+    refresh,
+  }
 }
 
-it("refreshes feedback after successful mode/settings changes, never rejected patches", async () => {
+it("refreshes feedback after successful mode/settings/pin changes, never rejected patches", async () => {
   const f = setup()
   const { api } = await f.env()
   await api.setSettings({ mode: "off" })
   expect(f.refresh).toHaveBeenCalledTimes(1)
-  await api.setSettings({ pin: { providerID: "", id: "" } })
-  expect(f.refresh).toHaveBeenCalledTimes(1)
+  await api.setSettings({ pin: { kind: "set", setId: "standard" } })
+  expect(f.refresh).toHaveBeenCalledTimes(2)
+  await api.setSettings({ pin: { kind: "set", setId: "bad id" } })
+  expect(f.refresh).toHaveBeenCalledTimes(2)
   await api.setSessionMode("s", "active")
-  expect(f.refresh).toHaveBeenCalledTimes(2)
+  expect(f.refresh).toHaveBeenCalledTimes(3)
   await api.setSessionMode("wrong", "off")
-  expect(f.refresh).toHaveBeenCalledTimes(2)
+  expect(f.refresh).toHaveBeenCalledTimes(3)
+  await api.setSessionPin("s", { kind: "set", setId: "standard" })
+  expect(f.refresh).toHaveBeenCalledTimes(4)
+  await api.setSessionPin("s", { kind: "set", setId: "bad id" })
+  expect(f.refresh).toHaveBeenCalledTimes(4)
+})
+
+it("reports live session set pins as requested routes in status", async () => {
+  const branch = [
+    {
+      type: "custom",
+      customType: "adaptive.session",
+      data: { version: 2, pin: { kind: "set", setId: "gone" } },
+    },
+  ]
+  const f = setup({ branch })
+  const status = await (await f.env()).api.status()
+  expect(status.sets.find((set) => set.id === "gone")).toMatchObject({ exists: false })
 })
 
 it("does not refresh a replaced session when an old command finishes", async () => {
@@ -137,7 +170,7 @@ it("does not refresh a replaced session when an old command finishes", async () 
   expect(f.refresh).not.toHaveBeenCalled()
 })
 
-it("lists only physical models for the tier editor", async () => {
+it("lists only physical models for the set editor", async () => {
   const f = setup()
   expect((await f.env()).models().map((model) => model.modelID)).toEqual(["a", "b"])
 })
@@ -159,7 +192,7 @@ it("pauses a virtual session on the last manual model and refuses when there is 
   const { api } = await f.env()
   expect(await api.setSessionMode("s", "off")).toEqual({ ok: true })
   expect(f.pi.setModel).toHaveBeenCalledWith(models[1])
-  expect(f.pi.appendEntry).toHaveBeenCalledWith("adaptive.session", { version: 1, mode: "off" })
+  expect(f.pi.appendEntry).toHaveBeenCalledWith("adaptive.session", { version: 2, mode: "off" })
   const bare = setup({ branch: [adaptive] })
   expect(await (await bare.env()).api.setSessionMode("s", "off")).toMatchObject({ ok: false })
   const missing = setup({ branch: [manual, adaptive], find: false })
@@ -167,7 +200,7 @@ it("pauses a virtual session on the last manual model and refuses when there is 
   expect(missing.pi.setModel).not.toHaveBeenCalled()
 })
 
-it("reports parked work for this and other sessions through the status snapshot", async () => {
+it("reports parked work and held broken pins with set refs through the status snapshot", async () => {
   const f = setup()
   const { api } = await f.env()
   expect((await api.status()).waiting).toEqual([])
@@ -175,19 +208,37 @@ it("reports parked work for this and other sessions through the status snapshot"
     next: {
       version: 1,
       records: [
-        { session: "s", token: "t1", tier: "standard", due: 5_000, wakes: 0, claimed: false },
-        { session: "other", token: "t2", tier: "quick", due: 6_000, wakes: 0, claimed: false },
+        {
+          session: "s",
+          token: "t1",
+          route: { kind: "set", id: "standard" },
+          reason: "all-blocked",
+          due: 5_000,
+          wakes: 0,
+          claimed: false,
+        },
+        {
+          session: "other",
+          token: "t2",
+          route: { kind: "set", id: "quick" },
+          reason: "broken-pin",
+          due: 6_000,
+          wakes: 0,
+          claimed: false,
+        },
       ],
     },
     result: undefined,
   }))
   expect((await api.status()).waiting).toEqual([
-    { sessionID: "s", route: { kind: "tier", tier: "standard" }, resumeAt: 5_000 },
-    { sessionID: "other", route: { kind: "tier", tier: "quick" }, resumeAt: 6_000 },
+    { sessionID: "s", route: { kind: "set", id: "standard" }, resumeAt: 5_000 },
+  ])
+  expect((await api.status()).held).toEqual([
+    { sessionID: "other", route: { kind: "set", id: "quick" } },
   ])
 })
 
-it("resets the health of a configured resource, and shows the Pi settings for a default", async () => {
+it("resets the health of a configured resource, and shows Pi settings and preferences", async () => {
   const f = setup()
   await withHealth(f.sources.health, (registry) => {
     registry.observe({
@@ -204,10 +255,11 @@ it("resets the health of a configured resource, and shows the Pi settings for a 
   await need(actions?.defaults)()
   expect(f.shown.at(-1)).toContain(DEFAULT_MODEL_HELP.split("\n")[0])
   await need(actions?.preferences)()
-  expect(f.shown.at(-1)).toContain("Preferences")
+  expect(f.shown.some((text) => text.includes("Transcript notes"))).toBe(true)
+  expect(f.shown.at(-1)).toBe("Preferences saved")
 })
 
-it("declares tool support for the configured models from the capabilities file", async () => {
+it("declares tool support for the configured model-set models from the capabilities file", async () => {
   const f = setup()
   f.choose.mockImplementation((_title, choices) => choices[0])
   await need((await f.env()).actions?.tools)()
@@ -243,18 +295,32 @@ it("offers first-run setup only with a UI and stays silent without one", async (
   log.mockRestore()
   expect(headless.shown).toEqual([])
   expect(await headless.settings.read()).toMatchObject({ inviteDismissed: false })
-  const interactive = setup({ settings: { ...configured, inviteDismissed: false } })
+  const fresh = {
+    ...configured,
+    inviteDismissed: false,
+    sets: defaultSettings().sets.map((set) => ({ ...set, models: [] })),
+  }
+  const interactive = setup({ settings: fresh })
   interactive.choose.mockImplementation((_title, choices) =>
     choices.find((choice) => choice.includes("use Adaptive this session")),
   )
   await interactive.surface.onboard(interactive.ctx)
   expect(interactive.shown[0]).toContain("Adaptive is installed")
   expect(interactive.pi.setModel).toHaveBeenCalledWith(virtual)
+  expect(await interactive.settings.read()).toMatchObject({
+    inviteDismissed: true,
+    mode: "observe",
+  })
 })
 
-it("edits the suggested tiers before saving them", async () => {
-  const f = setup({ settings: { ...configured, inviteDismissed: false } })
-  const answers = ["Edit suggested tiers", "Back"]
+it("edits the suggested model sets before saving them", async () => {
+  const fresh = {
+    ...configured,
+    inviteDismissed: false,
+    sets: defaultSettings().sets.map((set) => ({ ...set, models: [] })),
+  }
+  const f = setup({ settings: fresh })
+  const answers = ["Edit model sets", "Back"]
   f.choose.mockImplementation((_title, choices) => {
     const wanted = answers.shift()
     return wanted === undefined ? undefined : choices.find((choice) => choice.includes(wanted))

@@ -6,6 +6,7 @@
  * parameters are bivariant, so `ctx.session` satisfies the mirror.
  */
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
+import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import type { SessionOpsSource } from "../adapters/opencode/session-ops.js"
 import type { ModelSource } from "../adapters/opencode/inventory.js"
 import type { StorageSource } from "../adapters/opencode/storage.js"
@@ -86,6 +87,14 @@ export interface ParentNarration {
   resumed(parentID: string, model: ModelRef): Promise<void>
 }
 
+/**
+ * Standing model-set instructions for a session (ADP-055). Optional — a host
+ * without this surface omits the port and pays nothing.
+ */
+export interface AgentInstructions {
+  modelSets(sessionID: string): Promise<void>
+}
+
 /** Everything the supervisor needs from the host. */
 export interface SupervisorOptions {
   readonly session: SupervisorSessionSource
@@ -101,6 +110,8 @@ export interface SupervisorOptions {
   readonly goal?: GoalSurface | undefined
   /** Model-facing narration for parent sessions, when the host supports it. */
   readonly parent?: ParentNarration | undefined
+  /** Standing model-set instructions, when the host supports them. */
+  readonly instructions?: AgentInstructions | undefined
   /**
    * Phone notifications for parked work (ADP-069), when the host has a push
    * channel. Omitted hosts pay nothing; the port is never load-bearing.
@@ -110,3 +121,27 @@ export interface SupervisorOptions {
 
 /** The Codex header sensor watches ChatGPT/Codex-backed resources. */
 export const CODEX_PROVIDER_ID = "openai"
+
+/** One usable, agent-selectable model set shown in the agent catalog. */
+export interface AgentCatalogSet {
+  readonly id: string
+  readonly label: string
+  readonly description: string
+  readonly models: readonly ModelRef[]
+  readonly isDefault: boolean
+  readonly usable: boolean
+}
+
+/** Snapshot of the agent-selectable model sets and whether a pin locks them. */
+export interface AgentCatalog {
+  readonly mode: OperatingMode
+  readonly locked: boolean
+  readonly lockReason: string | null
+  readonly sets: readonly AgentCatalogSet[]
+}
+
+/** Result of recording a one-shot agent model-set selection. */
+export interface AgentSelectionResult {
+  readonly accepted: boolean
+  readonly message: string
+}

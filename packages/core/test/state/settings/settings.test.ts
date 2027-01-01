@@ -1,29 +1,31 @@
 /**
- * Settings module tests (ADP-029/032/036/005/066): bounded shape validation,
- * migration-on-read, patch application, manual model sets, and the store over
- * a narrow storage seam. The read path is total — arbitrary garbage must
- * degrade to defaults, never throw (ADP-031 discipline for state).
+ * Settings module tests (ADP-029/032/036/005/069): v3 model-set shape
+ * validation, migration-on-read from v0-v2 tiers/sets/pins, strict patch
+ * validation, set helper invariants, and the store over a narrow storage seam.
  */
-// covers: ["ADP-005", "ADP-028", "ADP-029", "ADP-032", "ADP-036", "ADP-066"]
+// covers: ["ADP-005", "ADP-028", "ADP-029", "ADP-032", "ADP-036", "ADP-069", "ADP-071", "ADP-072"]
 import fc from "fast-check"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import {
-  MAX_AGENT_TIERS,
+  DEFAULT_SET_ID,
+  MAX_SET_DESCRIPTION,
   MAX_SET_LABEL,
-  MAX_SET_RESOURCES,
+  MAX_SET_MODELS,
   MAX_SETS,
-  MAX_TIER_RESOURCES,
   SETTINGS_KEY,
   SETTINGS_VERSION,
+  STARTER_SETS,
   SettingsStore,
   applyPatch,
+  defaultAfterDelete,
   defaultSettings,
+  findDefaultSet,
+  isSetUsable,
   migrateSettings,
-  parseAgentTiers,
   parseMode,
   parsePin,
   parseSets,
-  parseTierLists,
+  replacementDefault,
 } from "../../../src/state/settings/index.js"
 import type {
   ModelSet,
@@ -32,31 +34,38 @@ import type {
   SettingsStorage,
 } from "../../../src/state/settings/index.js"
 import { OPERATING_MODES } from "../../../src/routing/scheduler/types.js"
-import { MAX_MODEL_SET_ID, TIERS, isModelSetId } from "../../../src/routing/tier-policy/types.js"
+import { MAX_MODEL_SET_ID, isModelSetId } from "../../../src/routing/set-policy/types.js"
 
 function ref(providerID: string, id: string, variant?: string) {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
 }
 
 function set(overrides: Partial<ModelSet> = {}): ModelSet {
-  return { id: "coding", label: "Coding", resources: [ref("p", "m")], ...overrides }
+  return {
+    id: "coding",
+    label: "Coding",
+    description: "",
+    models: [ref("p", "m")],
+    agentSelectable: true,
+    ...overrides,
+  }
 }
 
 const STORED: Settings = {
-  version: 2,
+  version: 3,
   mode: "active",
-  tiers: { quick: [ref("p", "m")], standard: [], advanced: [] },
-  sets: [set()],
-  pin: ref("p", "m", "high"),
-  agentTiers: { build: "advanced" },
+  sets: [set(), set({ id: "review", label: "Review", models: [], agentSelectable: false })],
+  retiredSetIds: [],
+  defaultSetId: "coding",
+  pin: { kind: "model", model: ref("p", "m", "high") },
   inviteDismissed: true,
 }
 
-/** The same record as written by v1: no manual sets, schema version 1. */
-const STORED_V1 = {
-  version: 1,
+const LEGACY_V2 = {
+  version: 2,
   mode: "active",
-  tiers: { quick: [ref("p", "m")], standard: [], advanced: [] },
+  tiers: { quick: [ref("p", "m")], standard: [], advanced: [ref("q", "n", "max")] },
+  sets: [set({ id: "coding", label: "Coding" })],
   pin: ref("p", "m", "high"),
   agentTiers: { build: "advanced" },
   inviteDismissed: true,
@@ -93,11 +102,6 @@ class FakeStorage implements SettingsStorage {
   }
 }
 
-/**
- * Storage whose FIRST write stays pending until released by the test — the
- * knob for proving two concurrent updates cannot interleave their reads and
- * writes (lost-update regression).
- */
 class GatedStorage implements SettingsStorage {
   #raw: unknown = undefined
   #gated: Promise<void> | undefined
@@ -127,522 +131,683 @@ class GatedStorage implements SettingsStorage {
   }
 }
 
-describe("runtime constants", () => {
-  test("settings key is namespaced under the plugin", () => {
+describe("runtime constants and starter sets", () => {
+  test("settings key and schema version are pinned", () => {
     expect(SETTINGS_KEY).toBe("coool.adaptive/settings")
-  })
-
-  test("current schema version is 2", () => {
-    expect(SETTINGS_VERSION).toBe(2)
+    expect(SETTINGS_VERSION).toBe(3)
+    expect(DEFAULT_SET_ID).toBe("standard")
   })
 
   test("product bounds are pinned", () => {
-    expect(MAX_TIER_RESOURCES).toBe(32)
-    expect(MAX_AGENT_TIERS).toBe(64)
     expect(MAX_SETS).toBe(16)
-    expect(MAX_SET_RESOURCES).toBe(32)
+    expect(MAX_SET_MODELS).toBe(32)
     expect(MAX_SET_LABEL).toBe(48)
+    expect(MAX_SET_DESCRIPTION).toBe(160)
     expect(MAX_MODEL_SET_ID).toBe(64)
+  })
+
+  test("starter sets are quick/standard/advanced, empty, selectable and described", () => {
+    expect(STARTER_SETS.map((entry) => entry.id)).toEqual(["quick", "standard", "advanced"])
+    for (const entry of STARTER_SETS) {
+      expect(entry.models).toEqual([])
+      expect(entry.agentSelectable).toBe(true)
+      expect(entry.description.length).toBeGreaterThan(0)
+      expect(isModelSetId(entry.id)).toBe(true)
+    }
   })
 })
 
 describe("defaultSettings", () => {
-  test("first install: observe mode, empty configuration (ADP-029/032)", () => {
+  test("first install: observe mode, starter sets, standard default, off pin", () => {
     expect(defaultSettings()).toEqual({
-      version: 2,
+      version: 3,
       mode: "observe",
-      tiers: { quick: [], standard: [], advanced: [] },
-      sets: [],
-      pin: null,
-      agentTiers: {},
+      sets: STARTER_SETS,
+      retiredSetIds: [],
+      defaultSetId: "standard",
+      pin: { kind: "off" },
       inviteDismissed: false,
     })
   })
 })
 
 describe("parseMode", () => {
-  test("accepts each operating mode", () => {
+  test("accepts each operating mode and rejects everything else", () => {
     for (const mode of OPERATING_MODES) expect(parseMode(mode)).toBe(mode)
-  })
-
-  test("rejects unknown strings and non-strings", () => {
     expect(parseMode("auto")).toBeUndefined()
+    expect(parseMode("control")).toBeUndefined()
     expect(parseMode(1)).toBeUndefined()
     expect(parseMode(null)).toBeUndefined()
   })
 })
 
-describe("parseTierLists", () => {
-  test("normalizes each tier: drops invalid, dedupes, keeps order", () => {
-    const parsed = parseTierLists({
-      quick: [ref("p", "a"), ref("p", "a"), ref("", "x"), null, ref("p", "b")],
-      standard: [ref("p", "c", "high")],
-      advanced: [],
-    })
-    expect(parsed).toEqual({
-      quick: [ref("p", "a"), ref("p", "b")],
-      standard: [ref("p", "c", "high")],
-      advanced: [],
-    })
-  })
-
-  test("missing and non-array tiers become empty lists; unknown keys are dropped", () => {
-    const parsed = parseTierLists({ standard: "nope", bogus: [ref("p", "x")] })
-    expect(parsed).toEqual({ quick: [], standard: [], advanced: [] })
-  })
-
-  test("caps each list at MAX_TIER_RESOURCES", () => {
-    const many = Array.from({ length: 40 }, (_, i) => ref("p", String(i)))
-    const parsed = parseTierLists({ quick: many })
-    expect(parsed?.quick).toHaveLength(MAX_TIER_RESOURCES)
-    expect(parsed?.quick[0]).toEqual(ref("p", "0"))
-  })
-
-  test("non-object input is rejected", () => {
-    expect(parseTierLists(undefined)).toBeUndefined()
-    expect(parseTierLists([])).toBeUndefined()
-  })
-
-  test("garbage elements never throw (null element regression)", () => {
-    const parsed = parseTierLists({ quick: [null, 3, "x", {}, { providerID: "p" }] })
-    expect(parsed?.quick).toEqual([])
-  })
-})
-
 describe("parsePin", () => {
-  test("null explicitly clears the pin", () => {
-    expect(parsePin(null)).toBeNull()
-  })
-
-  test("valid ref with and without variant", () => {
-    expect(parsePin(ref("p", "m", "high"))).toEqual(ref("p", "m", "high"))
-    expect(parsePin({ providerID: "p", id: "m", extra: true })).toEqual(ref("p", "m"))
-  })
-
-  test("rejects missing/empty fields and non-objects", () => {
-    expect(parsePin({ providerID: "p" })).toBeUndefined()
-    expect(parsePin({ id: "m" })).toBeUndefined()
-    expect(parsePin({ providerID: "", id: "m" })).toBeUndefined()
-    expect(parsePin({ providerID: "p", id: "" })).toBeUndefined()
-    expect(parsePin(42)).toBeUndefined()
-    expect(parsePin(undefined)).toBeUndefined()
-  })
-
-  test("empty variant string is dropped, not kept", () => {
-    expect(parsePin({ providerID: "p", id: "m", variant: "" })).toEqual(ref("p", "m"))
-  })
-})
-
-describe("parseAgentTiers", () => {
-  test("keeps valid entries and drops invalid ones", () => {
-    const parsed = parseAgentTiers({
-      build: "advanced",
-      plan: "quick",
-      x: "nope",
-      "": "quick",
-      y: 3,
+  test("accepts the tri-state pins", () => {
+    expect(parsePin({ kind: "off" })).toEqual({ kind: "off" })
+    expect(parsePin({ kind: "set", setId: "coding" })).toEqual({ kind: "set", setId: "coding" })
+    expect(parsePin({ kind: "model", model: ref("p", "m", "high") })).toEqual({
+      kind: "model",
+      model: ref("p", "m", "high"),
     })
-    expect(parsed).toEqual({ build: "advanced", plan: "quick" })
   })
 
-  test("non-object input is rejected", () => {
-    expect(parseAgentTiers("nope")).toBeUndefined()
-    expect(parseAgentTiers(null)).toBeUndefined()
+  test("drops an empty variant string and ignores extra fields", () => {
+    expect(parsePin({ kind: "model", model: { providerID: "p", id: "m", variant: "" } })).toEqual({
+      kind: "model",
+      model: ref("p", "m"),
+    })
+    expect(parsePin({ kind: "model", model: { providerID: "p", id: "m", extra: true } })).toEqual({
+      kind: "model",
+      model: ref("p", "m"),
+    })
   })
 
-  test("caps entries at MAX_AGENT_TIERS", () => {
-    const raw: Record<string, unknown> = {}
-    for (let i = 0; i < 70; i += 1) raw[String(i)] = "quick"
-    const parsed = parseAgentTiers(raw)
-    expect(Object.keys(parsed ?? {})).toHaveLength(MAX_AGENT_TIERS)
-  })
-
-  test("a __proto__ key from parsed JSON stays an own property", () => {
-    const raw = JSON.parse('{"__proto__":"quick","build":"advanced"}') as Record<string, unknown>
-    const parsed = parseAgentTiers(raw)
-    expect(Object.hasOwn(parsed ?? {}, "__proto__")).toBe(true)
-    expect(Object.getPrototypeOf(parsed ?? {})).toBe(Object.prototype)
-    expect(parsed?.["build"]).toBe("advanced")
+  test("rejects malformed pins, model refs and non-objects", () => {
+    const invalid: unknown[] = [
+      null,
+      undefined,
+      42,
+      "off",
+      [],
+      {},
+      { kind: "bogus" },
+      { kind: "set" },
+      { kind: "set", setId: "" },
+      { kind: "set", setId: "Bad Id" },
+      { kind: "set", setId: "auto" },
+      { kind: "set", setId: 7 },
+      { kind: "model" },
+      { kind: "model", model: null },
+      { kind: "model", model: 7 },
+      { kind: "model", model: [] },
+      { kind: "model", model: { providerID: "p" } },
+      { kind: "model", model: { id: "m" } },
+      { kind: "model", model: { providerID: "", id: "m" } },
+      { kind: "model", model: { providerID: "p", id: "" } },
+      { kind: "model", model: { providerID: "p", id: "m", variant: 7 } },
+    ]
+    for (const raw of invalid) expect(parsePin(raw)).toBeUndefined()
   })
 })
 
 describe("parseSets (read-path repair)", () => {
-  test("keeps valid sets with a trimmed label and normalized resources", () => {
+  test("keeps valid sets with trimmed label, description and normalized models", () => {
     const parsed = parseSets([
       {
         id: "coding",
         label: "  Coding  ",
-        resources: [ref("p", "a"), ref("p", "a"), ref("", "x"), null, ref("p", "b")],
+        description: "  Day to day  ",
+        models: [ref("p", "a"), ref("p", "a"), ref("", "x"), null, ref("p", "b")],
+        agentSelectable: false,
       },
     ])
     expect(parsed).toEqual([
-      { id: "coding", label: "Coding", resources: [ref("p", "a"), ref("p", "b")] },
+      {
+        id: "coding",
+        label: "Coding",
+        description: "Day to day",
+        models: [ref("p", "a"), ref("p", "b")],
+        agentSelectable: false,
+      },
     ])
   })
 
-  test("non-array input yields no sets", () => {
+  test("defaults description to empty and agentSelectable to true; reads legacy resources", () => {
+    const parsed = parseSets([
+      { id: "coding", label: "Coding", resources: [ref("p", "a")] },
+      { id: "raw", label: "Raw", description: 7, models: [], agentSelectable: "yes" },
+    ])
+    expect(parsed).toEqual([
+      {
+        id: "coding",
+        label: "Coding",
+        description: "",
+        models: [ref("p", "a")],
+        agentSelectable: true,
+      },
+      {
+        id: "raw",
+        label: "Raw",
+        description: "",
+        models: [],
+        agentSelectable: true,
+      },
+    ])
+  })
+
+  test("truncates an oversized description instead of dropping the set", () => {
+    const parsed = parseSets([
+      {
+        id: "coding",
+        label: "Coding",
+        description: "x".repeat(MAX_SET_DESCRIPTION + 10),
+        models: [],
+      },
+    ])
+    expect(parsed[0]?.description).toBe("x".repeat(MAX_SET_DESCRIPTION))
+  })
+
+  test("non-array input yields no sets and junk entries are dropped", () => {
     expect(parseSets(undefined)).toEqual([])
     expect(parseSets({ id: "coding" })).toEqual([])
     expect(parseSets("coding")).toEqual([])
+    expect(parseSets([null, 7, "x", [], { id: "a" }])).toEqual([])
   })
 
-  test("drops non-record entries", () => {
-    expect(parseSets([null, 7, "x", []])).toEqual([])
-  })
-
-  test("drops sets whose id is malformed, reserved, or too long", () => {
+  test("drops sets whose id is malformed or duplicated", () => {
     const parsed = parseSets([
-      { id: "Bad Id", label: "Bad", resources: [] },
-      { id: "", label: "Empty", resources: [] },
-      { id: "x".repeat(MAX_MODEL_SET_ID + 1), label: "Long", resources: [] },
-      { id: 7, label: "Number", resources: [] },
-      { id: "quick", label: "Tier", resources: [] },
-      { id: "advanced", label: "Tier", resources: [] },
-      { id: "auto", label: "Auto", resources: [] },
-      { id: "good", label: "Good", resources: [] },
+      { id: "Bad Id", label: "Bad", models: [] },
+      { id: "", label: "Empty", models: [] },
+      { id: "x".repeat(MAX_MODEL_SET_ID + 1), label: "Long", models: [] },
+      { id: 7, label: "Number", models: [] },
+      { id: "auto", label: "Auto", models: [] },
+      { id: "coding", label: "First", models: [] },
+      { id: "coding", label: "Second", models: [ref("p", "m")] },
+      { id: "standard", label: "Standard", models: [] },
     ])
-    expect(parsed.map((entry) => entry.id)).toEqual(["good"])
+    expect(parsed.map((entry) => entry.id)).toEqual(["coding", "standard"])
   })
 
-  test("keeps the first entry for a duplicated id (read-path dedupe)", () => {
+  test("drops sets with missing/overlong labels or duplicate labels", () => {
     const parsed = parseSets([
-      { id: "coding", label: "First", resources: [] },
-      { id: "coding", label: "Second", resources: [ref("p", "m")] },
+      { id: "a", label: "", models: [] },
+      { id: "b", label: "   ", models: [] },
+      { id: "c", label: 7, models: [] },
+      { id: "d", label: "x".repeat(MAX_SET_LABEL + 1), models: [] },
+      { id: "e", models: [] },
+      { id: "f", label: "Same", models: [] },
+      { id: "g", label: "Same", models: [] },
+      { id: "h", label: "x".repeat(MAX_SET_LABEL), models: [] },
     ])
-    expect(parsed).toEqual([{ id: "coding", label: "First", resources: [] }])
+    expect(parsed.map((entry) => entry.id)).toEqual(["f", "h"])
   })
 
-  test("drops sets with a missing, empty, non-string, or oversized label", () => {
-    const parsed = parseSets([
-      { id: "a", label: "", resources: [] },
-      { id: "b", label: "   ", resources: [] },
-      { id: "c", label: 7, resources: [] },
-      { id: "d", label: "x".repeat(MAX_SET_LABEL + 1), resources: [] },
-      { id: "e", resources: [] },
-      { id: "f", label: "x".repeat(MAX_SET_LABEL), resources: [] },
-    ])
-    expect(parsed.map((entry) => entry.id)).toEqual(["f"])
-  })
-
-  test("keeps only MAX_SETS entries", () => {
-    const many = Array.from({ length: MAX_SETS + 5 }, (_, index) => ({
+  test("caps sets and models, with junk not consuming the cap", () => {
+    const manySets = Array.from({ length: MAX_SETS + 5 }, (_, index) => ({
       id: `set-${String(index)}`,
       label: `Set ${String(index)}`,
-      resources: [],
+      models: [],
     }))
-    const parsed = parseSets(many)
+    const parsed = parseSets([null, {}, ...manySets])
     expect(parsed).toHaveLength(MAX_SETS)
     expect(parsed[0]?.id).toBe("set-0")
     expect(parsed[MAX_SETS - 1]?.id).toBe(`set-${String(MAX_SETS - 1)}`)
-  })
 
-  test("junk before valid sets does not consume the read cap", () => {
-    const many = Array.from({ length: MAX_SETS }, (_, index) => ({
-      id: `set-${String(index)}`,
-      label: `Set ${String(index)}`,
-      resources: [],
-    }))
-    const parsed = parseSets([null, {}, ...many])
-    expect(parsed).toHaveLength(MAX_SETS)
-    expect(parsed[0]?.id).toBe("set-0")
-    expect(parsed[MAX_SETS - 1]?.id).toBe(`set-${String(MAX_SETS - 1)}`)
-  })
-
-  test("non-array resources become an empty list; an empty set is still valid", () => {
-    expect(parseSets([{ id: "empty", label: "Empty", resources: "nope" }])).toEqual([
-      { id: "empty", label: "Empty", resources: [] },
-    ])
-    expect(parseSets([{ id: "empty", label: "Empty", resources: [] }])).toEqual([
-      { id: "empty", label: "Empty", resources: [] },
-    ])
-  })
-
-  test("normalizes and caps set resources like a tier list", () => {
-    const many = Array.from({ length: MAX_SET_RESOURCES + 10 }, (_, index) =>
+    const manyModels = Array.from({ length: MAX_SET_MODELS + 10 }, (_, index) =>
       ref("p", String(index)),
     )
-    const parsed = parseSets([{ id: "capped", label: "Capped", resources: [...many, many[0]] }])
-    const [capped] = parsed
-    expect(capped?.resources).toHaveLength(MAX_SET_RESOURCES)
-    expect(capped?.resources[0]).toEqual(ref("p", "0"))
-    const ids = (capped?.resources ?? []).map((entry) => `${entry.providerID}|${entry.id}`)
-    expect(new Set(ids).size).toBe(ids.length)
+    const capped = parseSets([{ id: "capped", label: "Capped", models: [null, ...manyModels] }])[0]
+    expect(capped?.models).toHaveLength(MAX_SET_MODELS)
+    expect(capped?.models[0]).toEqual(ref("p", "0"))
   })
 
-  test("a ModelSet round-trips through the read path unchanged", () => {
-    const original = set({ resources: [ref("p", "a"), ref("p", "b", "high")] })
+  test("non-array models become an empty list; a ModelSet round-trips unchanged", () => {
+    expect(parseSets([{ id: "empty", label: "Empty", models: "nope" }])[0]?.models).toEqual([])
+    const original = set({
+      description: "desc",
+      models: [ref("p", "a"), ref("p", "b", "high")],
+      agentSelectable: false,
+    })
     expect(parseSets([original])).toEqual([original])
     expect(parseSets(parseSets([original]))).toEqual([original])
   })
 })
 
+describe("set helpers", () => {
+  test("isSetUsable requires existence and at least one model", () => {
+    expect(isSetUsable(undefined)).toBe(false)
+    expect(isSetUsable(set({ models: [] }))).toBe(false)
+    expect(isSetUsable(set())).toBe(true)
+  })
+
+  test("findDefaultSet resolves null, missing, and existing defaults", () => {
+    const sets = [set()]
+    expect(findDefaultSet(sets, null)).toBeUndefined()
+    expect(findDefaultSet(sets, "gone")).toBeUndefined()
+    expect(findDefaultSet(sets, "coding")).toBe(sets[0])
+  })
+
+  test("defaultAfterDelete prefers first usable selectable, else first selectable, else null", () => {
+    expect(
+      defaultAfterDelete([
+        set({ id: "pin", agentSelectable: false }),
+        set({ id: "empty", models: [] }),
+        set({ id: "usable" }),
+      ]),
+    ).toBe("usable")
+    expect(
+      defaultAfterDelete([
+        set({ id: "pin", agentSelectable: false }),
+        set({ id: "empty-a", models: [] }),
+        set({ id: "empty-b", models: [] }),
+      ]),
+    ).toBe("empty-a")
+    expect(defaultAfterDelete([set({ id: "pin", agentSelectable: false })])).toBeNull()
+    expect(defaultAfterDelete([])).toBeNull()
+  })
+
+  test("replacementDefault keeps a different default and promotes when demoting the default", () => {
+    const sets = [
+      set({ id: "coding" }),
+      set({ id: "pin", agentSelectable: false }),
+      set({ id: "empty", models: [] }),
+    ]
+    expect(replacementDefault(sets, "coding", "other")).toBe("other")
+    expect(replacementDefault(sets, "coding", null)).toBeNull()
+    expect(replacementDefault(sets, "coding", "coding")).toBe("empty")
+    expect(replacementDefault([set({ id: "coding" })], "coding", "coding")).toBeNull()
+  })
+})
+
 describe("migrateSettings", () => {
-  test("empty/absent record → first-install defaults", () => {
+  test("empty/absent and wrong-version records fall back to defaults", () => {
     expect(migrateSettings(undefined)).toEqual(defaultSettings())
     expect(migrateSettings(null)).toEqual(defaultSettings())
     expect(migrateSettings(42)).toEqual(defaultSettings())
     expect(migrateSettings("junk")).toEqual(defaultSettings())
+    expect(migrateSettings({ version: 4, mode: "active" })).toEqual(defaultSettings())
+    expect(migrateSettings({ version: "3", mode: "active" })).toEqual(defaultSettings())
   })
 
-  test("v0 (versionless draft with recognized fields) migrates and stamps v2", () => {
+  test("v0 versionless draft migrates tiers to starter sets, default standard", () => {
     const migrated = migrateSettings({
       mode: "active",
       tiers: { standard: [ref("p", "m")] },
       pin: { providerID: "p", id: "m" },
-      agentTiers: { build: "quick" },
       inviteDismissed: true,
     })
     expect(migrated).toEqual({
-      version: 2,
+      version: 3,
       mode: "active",
-      tiers: { quick: [], standard: [ref("p", "m")], advanced: [] },
-      sets: [],
-      pin: ref("p", "m"),
-      agentTiers: { build: "quick" },
+      sets: STARTER_SETS.map((starter, index) => ({
+        ...starter,
+        models: index === 1 ? [ref("p", "m")] : [],
+      })),
+      retiredSetIds: [],
+      defaultSetId: "standard",
+      pin: { kind: "model", model: ref("p", "m") },
       inviteDismissed: true,
     })
   })
 
-  test("version 0 migrates like a versionless draft", () => {
-    expect(migrateSettings({ version: 0, mode: "off" }).mode).toBe("off")
+  test("version 0 migrates like versionless; legacy control mode becomes active", () => {
+    expect(migrateSettings({ version: 0, mode: "control" }).mode).toBe("active")
+    expect(migrateSettings({ version: 1, mode: "off" }).mode).toBe("off")
   })
 
-  test("v1 record migrates to v2 with no manual sets", () => {
-    expect(migrateSettings(STORED_V1)).toEqual({
-      ...STORED_V1,
+  test("v1/v2 tiers become agent-selectable sets; old manual sets stay Pin-only", () => {
+    const migrated = migrateSettings(LEGACY_V2)
+    expect(migrated.version).toBe(3)
+    expect(migrated.mode).toBe("active")
+    expect(migrated.sets.map((entry) => [entry.id, entry.agentSelectable])).toEqual([
+      ["quick", true],
+      ["standard", true],
+      ["advanced", true],
+      ["coding", false],
+    ])
+    expect(migrated.sets[0]?.models).toEqual([ref("p", "m")])
+    expect(migrated.sets[2]?.models).toEqual([ref("q", "n", "max")])
+    expect(migrated.defaultSetId).toBe("standard")
+    expect(migrated.pin).toEqual({ kind: "model", model: ref("p", "m", "high") })
+    expect(migrated.inviteDismissed).toBe(true)
+  })
+
+  test("legacy manual sets never collide with migrated tier ids or labels", () => {
+    const migrated = migrateSettings({
       version: 2,
-      sets: [],
+      mode: "observe",
+      tiers: {},
+      sets: [
+        { id: "standard", label: "My Standard", resources: [ref("p", "m")] },
+        { id: "custom", label: "Standard", resources: [ref("p", "m")] },
+        { id: "other", label: "Other", resources: [] },
+      ],
     })
+    expect(migrated.sets.map((entry) => entry.id)).toEqual([
+      "quick",
+      "standard",
+      "advanced",
+      "other",
+    ])
+    expect(migrated.sets.find((entry) => entry.id === "other")?.agentSelectable).toBe(false)
   })
 
-  test("v2 record validates field-wise", () => {
-    expect(migrateSettings(STORED)).toEqual(STORED)
-  })
-
-  test("v1 manual sets (if present) are still parsed on migration", () => {
-    const migrated = migrateSettings({ ...STORED_V1, sets: [set()] })
-    expect(migrated.sets).toEqual([set()])
-  })
-
-  test("the legacy mode name `control` migrates to `active` on read (rename regression)", () => {
-    expect(migrateSettings({ version: 1, mode: "control" }).mode).toBe("active")
-    expect(migrateSettings({ mode: "control" }).mode).toBe("active")
-  })
-
-  test("v1 record with unusable fields falls back per field", () => {
+  test("legacy record with unusable fields falls back per field", () => {
     const migrated = migrateSettings({
       version: 1,
       mode: "auto",
       tiers: "nope",
       pin: 7,
-      agentTiers: [],
       inviteDismissed: "yes",
     })
-    expect(migrated).toEqual(defaultSettings())
+    expect(migrated.mode).toBe("observe")
+    expect(migrated.sets).toEqual(STARTER_SETS.map((entry) => ({ ...entry, models: [] })))
+    expect(migrated.pin).toEqual({ kind: "off" })
+    expect(migrated.inviteDismissed).toBe(false)
   })
 
-  test("a record from a newer version is not guessed at: defaults", () => {
-    expect(migrateSettings({ version: 3, mode: "active" })).toEqual(defaultSettings())
-    expect(migrateSettings({ version: "1", mode: "active" })).toEqual(defaultSettings())
+  test("legacy settings cap the combined tier and manual sets at MAX_SETS", () => {
+    const manual = Array.from({ length: MAX_SETS + 5 }, (_, index) => ({
+      id: `set-${String(index)}`,
+      label: `Set ${String(index)}`,
+      resources: [],
+    }))
+    const migrated = migrateSettings({ version: 2, tiers: {}, sets: manual })
+    expect(migrated.sets).toHaveLength(MAX_SETS)
+    expect(migrated.sets.slice(0, 3).map((entry) => entry.id)).toEqual([
+      "quick",
+      "standard",
+      "advanced",
+    ])
   })
 
-  test("invalid persisted sets are repaired, not fatal", () => {
+  test("v3 record validates field-wise, drops a missing/invalid/default-pin-only default", () => {
+    expect(migrateSettings(STORED)).toEqual(STORED)
     const migrated = migrateSettings({
-      version: 2,
-      sets: [{ id: "Bad", label: "x", resources: [] }, set()],
+      version: 3,
+      mode: "control",
+      sets: [
+        { ...set(), description: "desc" },
+        set({ id: "pin", label: "Pin", agentSelectable: false }),
+      ],
+      retiredSetIds: ["coding", "old"],
+      defaultSetId: "pin",
+      pin: { kind: "bogus" },
+      inviteDismissed: true,
     })
-    expect(migrated.sets).toEqual([set()])
+    expect(migrated.mode).toBe("active")
+    expect(migrated.defaultSetId).toBeNull()
+    expect(migrated.pin).toEqual({ kind: "off" })
+    expect(migrated.sets).toHaveLength(2)
+  })
+
+  test("v3 default accepts a selectable empty set, rejects non-strings and unknown ids", () => {
+    const emptySet = set({ id: "empty", label: "Empty", models: [] })
+    expect(
+      migrateSettings({ version: 3, sets: [emptySet], defaultSetId: "empty" }).defaultSetId,
+    ).toBe("empty")
+    expect(
+      migrateSettings({ version: 3, sets: [emptySet], defaultSetId: "gone" }).defaultSetId,
+    ).toBeNull()
+    expect(
+      migrateSettings({ version: 3, sets: [emptySet], defaultSetId: 7 }).defaultSetId,
+    ).toBeNull()
+    expect(migrateSettings({ version: 3, sets: [emptySet] }).defaultSetId).toBeNull()
+  })
+
+  test("v3 retiredSetIds keeps valid unique absent ids, bounded to the newest 256", () => {
+    const many = Array.from({ length: 300 }, (_, index) => `old-${String(index)}`)
+    const migrated = migrateSettings({
+      version: 3,
+      sets: [set()],
+      retiredSetIds: ["dup", "dup", 7, "coding", "Bad Id", ...many, "gone"],
+    })
+    expect(migrated.retiredSetIds).not.toContain("coding")
+    expect(migrated.retiredSetIds).toContain("gone")
+    expect(migrated.retiredSetIds).toHaveLength(256)
+    expect(migrated.retiredSetIds.at(-1)).toBe("gone")
+    expect(migrateSettings({ version: 3, sets: [], retiredSetIds: "nope" }).retiredSetIds).toEqual(
+      [],
+    )
+  })
+
+  test("v3 keeps valid pins (off, model, set) and repairs invalid sets", () => {
+    expect(
+      migrateSettings({ version: 3, sets: [], pin: { kind: "set", setId: "gone" } }).pin,
+    ).toEqual({
+      kind: "set",
+      setId: "gone",
+    })
+    expect(migrateSettings({ version: 3, sets: [set()], pin: { kind: "off" } }).pin).toEqual({
+      kind: "off",
+    })
+    expect(
+      migrateSettings({ version: 3, sets: [{ id: "Bad", label: "x", models: [] }, set()] }).sets,
+    ).toEqual([set()])
   })
 })
 
 describe("applyPatch", () => {
-  test("a non-object patch is rejected, not trusted by its type", () => {
-    expect(applyPatch(defaultSettings(), null)).toEqual({
-      ok: false,
-      errors: ["invalid patch"],
-    })
-    expect(applyPatch(defaultSettings(), 3)).toEqual({
-      ok: false,
-      errors: ["invalid patch"],
-    })
-  })
-
-  test("empty patch returns equal settings", () => {
-    const result = applyPatch(STORED, {})
-    expect(result).toEqual({ ok: true, settings: STORED })
+  test("non-object patch rejected; empty patch returns equal settings", () => {
+    expect(applyPatch(defaultSettings(), null)).toEqual({ ok: false, errors: ["invalid patch"] })
+    expect(applyPatch(defaultSettings(), 3)).toEqual({ ok: false, errors: ["invalid patch"] })
+    expect(applyPatch(STORED, {})).toEqual({ ok: true, settings: STORED })
   })
 
   test.each(["off", "observe", "active"] as const)("updates mode to %s", (mode) => {
-    const result = applyPatch(defaultSettings(), { mode })
-    expect(result).toEqual({ ok: true, settings: { ...defaultSettings(), mode } })
-  })
-
-  test("patches reject the legacy mode name; only persisted records migrate", () => {
-    const result = applyPatch(defaultSettings(), { mode: "control" })
-    expect(result).toEqual({ ok: false, errors: ["invalid mode"] })
-  })
-
-  test("updates tier lists, normalized and capped", () => {
-    const result = applyPatch(defaultSettings(), {
-      tiers: { quick: [ref("p", "a"), ref("p", "a")], standard: [], advanced: [] },
+    expect(applyPatch(defaultSettings(), { mode })).toEqual({
+      ok: true,
+      settings: { ...defaultSettings(), mode },
     })
-    expect(result.ok).toBe(true)
-    if (result.ok) expect(result.settings.tiers.quick).toEqual([ref("p", "a")])
   })
 
-  test("sets the pin; pin null clears it; pin undefined leaves it", () => {
-    const pinned = applyPatch(defaultSettings(), { pin: ref("p", "m", "high") })
-    expect(pinned.ok && pinned.settings.pin).toEqual(ref("p", "m", "high"))
-    const cleared = applyPatch({ ...STORED }, { pin: null })
-    expect(cleared.ok && cleared.settings.pin).toBeNull()
-    const untouched = applyPatch(STORED, {})
-    expect(untouched.ok && untouched.settings.pin).toEqual(STORED.pin)
-  })
-
-  test("updates agentTiers and inviteDismissed", () => {
-    const result = applyPatch(defaultSettings(), {
-      agentTiers: { build: "advanced" },
-      inviteDismissed: true,
+  test("rejects the legacy mode name and updates inviteDismissed", () => {
+    expect(applyPatch(defaultSettings(), { mode: "control" })).toEqual({
+      ok: false,
+      errors: ["invalid mode"],
     })
-    expect(result.ok && result.settings.agentTiers).toEqual({ build: "advanced" })
+    const result = applyPatch(defaultSettings(), { inviteDismissed: true })
     expect(result.ok && result.settings.inviteDismissed).toBe(true)
+    expect(applyPatch(defaultSettings(), { inviteDismissed: "yes" })).toEqual({
+      ok: false,
+      errors: ["invalid inviteDismissed"],
+    })
   })
 
-  test("accepts all six patch fields in one call", () => {
+  test("updates the pin tri-state; absent leaves it", () => {
+    const pinned = applyPatch(defaultSettings(), { pin: { kind: "model", model: ref("p", "m") } })
+    expect(pinned.ok && pinned.settings.pin).toEqual({ kind: "model", model: ref("p", "m") })
+    const setPin = applyPatch(STORED, { pin: { kind: "set", setId: "coding" } })
+    expect(setPin.ok && setPin.settings.pin).toEqual({ kind: "set", setId: "coding" })
+    const cleared = applyPatch(STORED, { pin: { kind: "off" } })
+    expect(cleared.ok && cleared.settings.pin).toEqual({ kind: "off" })
+    expect(applyPatch(STORED, { pin: "nope" })).toEqual({
+      ok: false,
+      errors: ["invalid pin"],
+    })
+  })
+
+  test("replaces sets and accepts [] to clear every set with defaultSetId null", () => {
+    const replaced = applyPatch(STORED, {
+      sets: [set({ id: "solo", label: "Solo", models: [ref("q", "n")] })],
+      defaultSetId: "solo",
+    })
+    expect(replaced.ok && replaced.settings.sets).toEqual([
+      set({ id: "solo", label: "Solo", models: [ref("q", "n")] }),
+    ])
+    const cleared = applyPatch(STORED, { sets: [], defaultSetId: null })
+    expect(cleared.ok && cleared.settings.sets).toEqual([])
+    expect(cleared.ok && cleared.settings.defaultSetId).toBeNull()
+  })
+
+  test("clearing sets while leaving a default pointing at a removed set is rejected", () => {
+    expect(applyPatch(STORED, { sets: [] })).toEqual({
+      ok: false,
+      errors: ['invalid defaultSetId: no set named "coding"'],
+    })
+  })
+
+  test("defaultSetId patch accepts a selectable empty set, rejects missing/non-selectable/non-string", () => {
+    const emptySet = set({ id: "empty", label: "Empty", models: [] })
+    const base = {
+      ...defaultSettings(),
+      sets: [emptySet, set({ id: "pin", label: "Pin", agentSelectable: false })],
+      defaultSetId: "empty",
+    }
+    expect(applyPatch(base, { defaultSetId: "empty" })).toMatchObject({
+      ok: true,
+      settings: { defaultSetId: "empty" },
+    })
+    expect(applyPatch(base, { defaultSetId: "gone" })).toEqual({
+      ok: false,
+      errors: ['invalid defaultSetId: no set named "gone"'],
+    })
+    expect(applyPatch(base, { defaultSetId: "pin" })).toEqual({
+      ok: false,
+      errors: [
+        'invalid defaultSetId: "pin" is Pin only; the default set must be selectable by the agent',
+      ],
+    })
+    expect(applyPatch(base, { defaultSetId: 7 })).toEqual({
+      ok: false,
+      errors: ["invalid defaultSetId: must be a set id or null"],
+    })
+  })
+
+  test("accepts all five patch fields in one call", () => {
     const result = applyPatch(defaultSettings(), {
       mode: "active",
-      tiers: { quick: [ref("p", "q")], standard: [], advanced: [] },
       sets: [set()],
-      pin: ref("p", "m", "high"),
-      agentTiers: { build: "advanced" },
+      defaultSetId: "coding",
+      pin: { kind: "model", model: ref("p", "m", "high") },
       inviteDismissed: true,
     })
     expect(result).toEqual({
       ok: true,
       settings: {
-        version: 2,
+        version: 3,
         mode: "active",
-        tiers: { quick: [ref("p", "q")], standard: [], advanced: [] },
         sets: [set()],
-        pin: ref("p", "m", "high"),
-        agentTiers: { build: "advanced" },
+        retiredSetIds: ["quick", "standard", "advanced"],
+        defaultSetId: "coding",
+        pin: { kind: "model", model: ref("p", "m", "high") },
         inviteDismissed: true,
       },
     })
   })
 
-  test("a sets patch replaces the whole list, and [] clears every set", () => {
-    const replaced = applyPatch(STORED, {
-      sets: [set({ id: "solo", label: "Solo", resources: [ref("q", "n")] })],
+  test("rejects an explicit set pin to a missing or empty set", () => {
+    expect(applyPatch(STORED, { pin: { kind: "set", setId: "gone" } })).toEqual({
+      ok: false,
+      errors: ['invalid pin: no model set named "gone"'],
     })
-    expect(replaced.ok && replaced.settings.sets).toEqual([
-      set({ id: "solo", label: "Solo", resources: [ref("q", "n")] }),
-    ])
-    const cleared = applyPatch(STORED, { sets: [] })
-    expect(cleared.ok && cleared.settings.sets).toEqual([])
+    const empty = {
+      ...defaultSettings(),
+      sets: [set({ id: "empty", label: "Empty", models: [] })],
+      defaultSetId: "empty",
+    }
+    expect(applyPatch(empty, { pin: { kind: "set", setId: "empty" } })).toEqual({
+      ok: false,
+      errors: ['invalid pin: model set "empty" has no models'],
+    })
   })
 
-  test("a patch set's resources are normalized but identity is not dropped", () => {
-    const result = applyPatch(defaultSettings(), {
-      sets: [{ id: "coding", label: "Coding", resources: [ref("p", "a"), ref("p", "a")] }],
+  test("retires removed set ids and rejects reusing them", () => {
+    const deleted = applyPatch(STORED, {
+      sets: [set({ id: "review", label: "Review" })],
+      defaultSetId: "review",
     })
-    expect(result.ok && result.settings.sets).toEqual([
-      { id: "coding", label: "Coding", resources: [ref("p", "a")] },
-    ])
+    expect(deleted.ok && deleted.settings.retiredSetIds).toEqual(["coding"])
+    if (!deleted.ok) throw new Error("expected delete")
+    expect(deleted.settings.retiredSetIds).toEqual(["coding"])
+    expect(
+      applyPatch(deleted.settings, {
+        sets: [
+          set({ id: "review", label: "Review" }),
+          set({ id: "coding", label: "Coding again" }),
+        ],
+        defaultSetId: "review",
+      }),
+    ).toEqual({
+      ok: false,
+      errors: [
+        'invalid sets[1].id: "coding" was already used by a deleted set and cannot be reused',
+      ],
+    })
   })
 
-  test("a non-array sets patch is rejected", () => {
+  test("retired set ids stay bounded and re-adding an existing id does not retire it", () => {
+    const base = {
+      ...defaultSettings(),
+      sets: [],
+      retiredSetIds: Array.from({ length: 256 }, (_, index) => `old-${String(index)}`),
+      defaultSetId: null,
+    }
+    const added = applyPatch(base, {
+      sets: [set({ id: "fresh", label: "Fresh" })],
+      defaultSetId: "fresh",
+    })
+    expect(added.ok && added.settings.retiredSetIds.at(-1)).toBe("old-255")
+    expect(added.ok && added.settings.retiredSetIds.length).toBe(256)
+    const oneLeft = applyPatch(base, {
+      sets: [set({ id: "fresh", label: "Fresh" })],
+      defaultSetId: "fresh",
+    })
+    expect(oneLeft.ok).toBe(true)
+    const both = applyPatch(
+      {
+        ...defaultSettings(),
+        sets: [set({ id: "keep", label: "Keep" }), set({ id: "drop", label: "Drop" })],
+        defaultSetId: "keep",
+      },
+      { sets: [set({ id: "keep", label: "Keep" })], defaultSetId: "keep" },
+    )
+    expect(both.ok && both.settings.retiredSetIds).toEqual(["drop"])
+  })
+
+  test("sets patch validation: non-array, too many, non-record", () => {
     expect(applyPatch(defaultSettings(), { sets: "nope" })).toEqual({
       ok: false,
       errors: ["invalid sets"],
     })
-  })
-
-  test("a sets patch beyond MAX_SETS is rejected, not truncated", () => {
     const tooMany = Array.from({ length: MAX_SETS + 1 }, (_, index) =>
-      set({ id: `set-${String(index)}`, label: `Set ${String(index)}`, resources: [] }),
+      set({ id: `set-${String(index)}`, label: `Set ${String(index)}`, models: [] }),
     )
     expect(applyPatch(defaultSettings(), { sets: tooMany })).toEqual({
       ok: false,
       errors: [`invalid sets: more than ${String(MAX_SETS)} entries`],
     })
-  })
-
-  test("duplicate set labels are rejected, naming the duplicate", () => {
-    expect(
-      applyPatch(defaultSettings(), {
-        sets: [
-          set({ id: "one", label: "Same", resources: [] }),
-          set({ id: "two", label: "Same", resources: [] }),
-        ],
-      }),
-    ).toEqual({
-      ok: false,
-      errors: ['invalid sets[1].label: duplicate "Same"'],
-    })
-  })
-
-  test("a set patch beyond MAX_SET_RESOURCES is rejected, not truncated", () => {
-    const tooMany = Array.from({ length: MAX_SET_RESOURCES + 1 }, (_, index) =>
-      ref("p", String(index)),
-    )
-    expect(applyPatch(defaultSettings(), { sets: [set({ resources: tooMany })] })).toEqual({
-      ok: false,
-      errors: [`invalid sets[0].resources: more than ${String(MAX_SET_RESOURCES)} entries`],
-    })
-  })
-
-  test("a non-record set entry is rejected naming its index", () => {
     expect(applyPatch(defaultSettings(), { sets: [null] })).toEqual({
       ok: false,
       errors: ["invalid sets[0]"],
     })
   })
 
-  test("a malformed set id is rejected with a bounded rendering of the value", () => {
+  test("sets patch rejects malformed ids with bounded value descriptions", () => {
     const longBad = `Bad ${"x".repeat(80)}`
     const cases: readonly (readonly [unknown, string])[] = [
       [null, "invalid sets[0].id: null"],
       [7, "invalid sets[0].id: 7"],
+      [true, "invalid sets[0].id: true"],
       [{}, "invalid sets[0].id: object"],
       [undefined, "invalid sets[0].id: undefined"],
       ["Bad Id", 'invalid sets[0].id: "Bad Id"'],
+      ["auto", 'invalid sets[0].id: "auto"'],
       [longBad, `invalid sets[0].id: ${JSON.stringify(longBad).slice(0, 64)}…`],
     ]
     for (const [id, error] of cases) {
-      expect(applyPatch(defaultSettings(), { sets: [{ id, label: "x", resources: [] }] })).toEqual({
-        ok: false,
-        errors: [error],
-      })
+      expect(
+        applyPatch(defaultSettings(), {
+          sets: [{ id, label: "x", description: "", models: [], agentSelectable: true }],
+        }),
+      ).toEqual({ ok: false, errors: [error] })
     }
   })
 
-  test("a reserved set id is rejected, naming the id", () => {
-    for (const id of ["quick", "standard", "advanced", "auto"]) {
-      expect(applyPatch(defaultSettings(), { sets: [{ id, label: "x", resources: [] }] })).toEqual({
-        ok: false,
-        errors: [`invalid sets[0].id: ${JSON.stringify(id)} is reserved`],
-      })
-    }
-  })
-
-  test("a duplicate set id is rejected, naming the duplicate", () => {
+  test("sets patch rejects duplicate ids and duplicate labels", () => {
     expect(
       applyPatch(defaultSettings(), {
         sets: [
-          set({ id: "coding", label: "One", resources: [] }),
-          set({ id: "coding", label: "Two", resources: [] }),
+          set({ id: "one", label: "One", models: [] }),
+          set({ id: "one", label: "Two", models: [] }),
         ],
       }),
-    ).toEqual({ ok: false, errors: ['invalid sets[1].id: duplicate "coding"'] })
+    ).toEqual({ ok: false, errors: ['invalid sets[1].id: duplicate "one"'] })
+    expect(
+      applyPatch(defaultSettings(), {
+        sets: [
+          set({ id: "one", label: "Same", models: [] }),
+          set({ id: "two", label: "Same", models: [] }),
+        ],
+      }),
+    ).toEqual({ ok: false, errors: ['invalid sets[1].label: duplicate "Same"'] })
   })
 
-  test("a missing, empty, non-string, or oversized label is rejected", () => {
-    const cases: unknown[] = [undefined, "", "   ", 7, "x".repeat(MAX_SET_LABEL + 1)]
-    for (const label of cases) {
+  test("sets patch rejects invalid labels", () => {
+    for (const label of [undefined, "", "   ", 7, "x".repeat(MAX_SET_LABEL + 1)]) {
       expect(
         applyPatch(defaultSettings(), {
-          sets: [{ id: "coding", label, resources: [] }],
+          sets: [{ id: "coding", label, description: "", models: [], agentSelectable: true }],
         }),
       ).toEqual({
         ok: false,
@@ -651,167 +816,148 @@ describe("applyPatch", () => {
     }
   })
 
-  test("a non-array resources field is rejected, not repaired", () => {
+  test("sets patch trims label and description, rejects non-string or overlong description", () => {
+    const ok = applyPatch(defaultSettings(), {
+      sets: [
+        {
+          id: "coding",
+          label: "  Coding ",
+          description: "  Hello  ",
+          models: [],
+          agentSelectable: true,
+        },
+      ],
+      defaultSetId: "coding",
+    })
+    expect(ok.ok && ok.settings.sets[0]).toEqual({
+      id: "coding",
+      label: "Coding",
+      description: "Hello",
+      models: [],
+      agentSelectable: true,
+    })
     expect(
       applyPatch(defaultSettings(), {
-        sets: [{ id: "coding", label: "Coding", resources: "nope" }],
+        sets: [
+          { id: "coding", label: "Coding", description: 7, models: [], agentSelectable: true },
+        ],
       }),
-    ).toEqual({ ok: false, errors: ["invalid sets[0].resources: must be an array"] })
-  })
-
-  test("a patch agentTiers error names the offending value whatever its type (S1)", () => {
-    const longAgent = `x-${"y".repeat(80)}` // past the 64-char value-render cap
-    for (const bad of [
-      null,
-      3,
-      { plan: null },
-      { plan: 7 },
-      { plan: undefined },
-      { plan: {} },
-      { [longAgent]: "nope" },
-      { "": "quick" },
-    ]) {
-      const result = applyPatch(defaultSettings(), {
-        agentTiers: bad as unknown as Record<string, "quick">,
-      })
-      expect(result.ok).toBe(false)
-      if (result.ok) continue
-      expect(result.errors.length).toBe(1)
-      expect(result.errors[0]).toMatch(/^invalid agentTiers/)
-    }
-  })
-
-  test("a patch with more agentTiers entries than the cap is rejected (S1)", () => {
-    const tooMany: Record<string, "quick"> = {}
-    for (let index = 0; index < MAX_AGENT_TIERS + 1; index += 1) {
-      tooMany[`agent-${String(index)}`] = "quick"
-    }
-    const result = applyPatch(defaultSettings(), { agentTiers: tooMany })
-    expect(result).toMatchObject({
+    ).toEqual({
       ok: false,
-      errors: [`invalid agentTiers: more than ${String(MAX_AGENT_TIERS)} entries`],
+      errors: ["invalid sets[0].description: must be a string"],
+    })
+    expect(
+      applyPatch(defaultSettings(), {
+        sets: [
+          {
+            id: "coding",
+            label: "Coding",
+            description: "x".repeat(MAX_SET_DESCRIPTION + 1),
+            models: [],
+            agentSelectable: true,
+          },
+        ],
+      }),
+    ).toEqual({
+      ok: false,
+      errors: [`invalid sets[0].description: more than ${String(MAX_SET_DESCRIPTION)} characters`],
     })
   })
 
-  test("invalid fields collect bounded errors in field order", () => {
+  test("sets patch rejects non-array/oversized models, invalid refs, duplicate models, invalid selectable", () => {
+    const base = { id: "coding", label: "Coding", description: "", agentSelectable: true }
+    expect(applyPatch(defaultSettings(), { sets: [{ ...base, models: "nope" }] })).toEqual({
+      ok: false,
+      errors: ["invalid sets[0].models: must be an array"],
+    })
+    const tooMany = Array.from({ length: MAX_SET_MODELS + 1 }, (_, index) =>
+      ref("p", String(index)),
+    )
+    expect(applyPatch(defaultSettings(), { sets: [{ ...base, models: tooMany }] })).toEqual({
+      ok: false,
+      errors: [`invalid sets[0].models: more than ${String(MAX_SET_MODELS)} entries`],
+    })
+    expect(applyPatch(defaultSettings(), { sets: [{ ...base, models: [null] }] })).toEqual({
+      ok: false,
+      errors: ["invalid sets[0].models[0]"],
+    })
+    expect(
+      applyPatch(defaultSettings(), {
+        sets: [{ ...base, models: [ref("p", "a"), ref("p", "a")] }],
+      }),
+    ).toEqual({ ok: false, errors: ["invalid sets[0].models[1]: duplicate model"] })
+    expect(
+      applyPatch(defaultSettings(), {
+        sets: [{ ...base, models: [ref("p", "a"), ref("p", "a", "high")] }],
+        defaultSetId: "coding",
+      }).ok,
+    ).toBe(true)
+    expect(
+      applyPatch(defaultSettings(), {
+        sets: [{ ...base, models: [], agentSelectable: "yes" }],
+      }),
+    ).toEqual({
+      ok: false,
+      errors: ["invalid sets[0].agentSelectable: must be a boolean"],
+    })
+  })
+
+  test("invalid fields collect errors in field order; valid fields still reported", () => {
     const bad = {
       mode: "auto",
-      tiers: "nope",
       sets: "nope",
+      defaultSetId: 7,
       pin: "nope",
-      agentTiers: [],
       inviteDismissed: "yes",
     } as unknown as SettingsPatch
-    const result = applyPatch(defaultSettings(), bad)
-    expect(result).toEqual({
+    expect(applyPatch(defaultSettings(), bad)).toEqual({
       ok: false,
       errors: [
         "invalid mode",
-        "invalid tiers",
         "invalid sets",
+        "invalid defaultSetId: must be a set id or null",
         "invalid pin",
-        "invalid agentTiers",
         "invalid inviteDismissed",
       ],
     })
-  })
-
-  test("valid fields alongside invalid ones yield per-field errors, bounded by field count", () => {
-    const patch = {
+    const partial = {
       mode: "active",
-      tiers: 3,
       sets: 3,
-      pin: "nope",
-      agentTiers: [],
-      inviteDismissed: "yes",
+      pin: 3,
+      inviteDismissed: true,
     } as unknown as SettingsPatch
-    const result = applyPatch(defaultSettings(), patch)
-    expect(result).toEqual({
+    expect(applyPatch(defaultSettings(), partial)).toEqual({
       ok: false,
-      errors: [
-        "invalid tiers",
-        "invalid sets",
-        "invalid pin",
-        "invalid agentTiers",
-        "invalid inviteDismissed",
-      ],
+      errors: ["invalid sets", "invalid pin"],
     })
   })
 
   test("never mutates the current settings", () => {
     const snapshot = structuredClone(STORED)
-    applyPatch(STORED, { mode: "off", pin: ref("q", "n") })
+    applyPatch(STORED, { mode: "off", pin: { kind: "model", model: ref("q", "n") } })
     expect(STORED).toEqual(snapshot)
-  })
-
-  test("an all-invalid agentTiers patch is rejected, not silently wiped", () => {
-    const result = applyPatch(STORED, { agentTiers: { plan: "adanced" } })
-    expect(result).toEqual({
-      ok: false,
-      errors: ['invalid agentTiers entry "plan": "adanced"'],
-    })
-  })
-
-  test("a partially invalid agentTiers patch is rejected naming the first bad entry", () => {
-    const result = applyPatch(STORED, { agentTiers: { build: "advanced", plan: "nope" } })
-    expect(result).toEqual({
-      ok: false,
-      errors: ['invalid agentTiers entry "plan": "nope"'],
-    })
-  })
-
-  test("an agentTiers patch beyond the cap is rejected, not silently truncated", () => {
-    const raw: Record<string, string> = {}
-    for (let i = 0; i <= MAX_AGENT_TIERS; i += 1) raw[String(i)] = "quick"
-    const result = applyPatch(STORED, { agentTiers: raw })
-    expect(result).toEqual({
-      ok: false,
-      errors: ["invalid agentTiers: more than 64 entries"],
-    })
-  })
-
-  test("a partial tiers patch is rejected naming the missing tiers", () => {
-    const current: Settings = {
-      version: 2,
-      mode: "observe",
-      tiers: { quick: [], standard: [ref("p", "a")], advanced: [ref("p", "c")] },
-      sets: [],
-      pin: null,
-      agentTiers: {},
-      inviteDismissed: false,
-    }
-    const result = applyPatch(current, { tiers: { quick: [ref("p", "x")] } })
-    expect(result).toEqual({
-      ok: false,
-      errors: ['invalid tiers: missing "standard", "advanced"'],
-    })
-  })
-
-  test("a non-array tier value in a patch is rejected instead of clearing the tier", () => {
-    const result = applyPatch(STORED, { tiers: { quick: [], standard: "nope", advanced: [] } })
-    expect(result).toEqual({
-      ok: false,
-      errors: ['invalid tiers: "standard" must be an array'],
-    })
   })
 })
 
 describe("SettingsStore", () => {
-  test("loads and migrates the persisted record", async () => {
+  test("loads and migrates a legacy persisted record", async () => {
     const storage = new FakeStorage()
-    // The legacy name proves the on-read rename; the tier list proves the
-    // field-wise validation.
-    storage.seed({ version: 1, mode: "control", tiers: { standard: [ref("p", "m")] } })
+    storage.seed({
+      version: 1,
+      mode: "control",
+      tiers: { standard: [ref("p", "m")] },
+    })
     const store = new SettingsStore(storage)
     const loaded = await store.load()
     expect(loaded.mode).toBe("active")
-    expect(loaded.tiers.standard).toEqual([ref("p", "m")])
-    expect(loaded.sets).toEqual([])
+    expect(loaded.sets.find((entry) => entry.id === "standard")?.models).toEqual([ref("p", "m")])
+    expect(loaded.defaultSetId).toBe("standard")
     expect(store.get()).toBe(loaded)
   })
 
-  test("first install: absent record loads defaults", async () => {
+  test("first install: absent record loads defaults; snapshot defaults before load", async () => {
     const store = new SettingsStore(new FakeStorage())
+    expect(store.get()).toEqual(defaultSettings())
     expect(await store.load()).toEqual(defaultSettings())
   })
 
@@ -823,10 +969,6 @@ describe("SettingsStore", () => {
     expect(await store.load()).toEqual(defaultSettings())
   })
 
-  test("snapshot defaults before load", () => {
-    expect(new SettingsStore(new FakeStorage()).get()).toEqual(defaultSettings())
-  })
-
   test("update validates, persists, then adopts", async () => {
     const storage = new FakeStorage()
     const store = new SettingsStore(storage)
@@ -835,17 +977,17 @@ describe("SettingsStore", () => {
     expect(result.ok).toBe(true)
     expect(store.get().mode).toBe("active")
     expect(storage.writes).toBe(1)
-    const stored = await storage.read()
-    expect(stored).toEqual(store.get())
+    expect(await storage.read()).toEqual(store.get())
   })
 
-  test("update persists manual sets", async () => {
+  test("update persists model sets and default changes", async () => {
     const storage = new FakeStorage()
     const store = new SettingsStore(storage)
     await store.load()
-    const result = await store.update({ sets: [set()] })
+    const result = await store.update({ sets: [set()], defaultSetId: "coding" })
     expect(result.ok).toBe(true)
     expect(store.get().sets).toEqual([set()])
+    expect(store.get().defaultSetId).toBe("coding")
     expect(await storage.read()).toEqual(store.get())
   })
 
@@ -865,10 +1007,10 @@ describe("SettingsStore", () => {
     const store = new SettingsStore(storage)
     await store.load()
     const result = await store.update({
-      sets: [{ id: "auto", label: "Auto", resources: [] }],
+      sets: [set({ id: "auto", label: "Auto", models: [] })],
     })
     expect(result.ok).toBe(false)
-    expect(store.get().sets).toEqual([set()])
+    expect(store.get().sets).toEqual(STORED.sets)
     expect(storage.writes).toBe(0)
   })
 
@@ -879,19 +1021,6 @@ describe("SettingsStore", () => {
     storage.failWrite()
     await expect(store.update({ mode: "active" })).rejects.toThrow("storage write failed")
     expect(store.get().mode).toBe("observe")
-  })
-
-  test("an all-invalid agentTiers patch changes nothing and persists nothing", async () => {
-    const storage = new FakeStorage()
-    storage.seed(STORED)
-    const store = new SettingsStore(storage)
-    await store.load()
-    const result = await store.update({
-      agentTiers: { plan: "adanced" },
-    } as unknown as SettingsPatch)
-    expect(result.ok).toBe(false)
-    expect(store.get().agentTiers).toEqual({ build: "advanced" })
-    expect(storage.writes).toBe(0)
   })
 
   test("concurrent updates serialize so both changes survive (no lost update)", async () => {
@@ -905,7 +1034,6 @@ describe("SettingsStore", () => {
       secondSettled = true
       return result
     })
-    // The second update must wait behind the first's unresolved write.
     await new Promise((resolve) => setImmediate(resolve))
     expect(secondSettled).toBe(false)
     storage.releaseFirstWrite()
@@ -921,61 +1049,26 @@ describe("SettingsStore", () => {
 
 describe("settings properties", () => {
   const jsonArb = fc.jsonValue()
+  const refArb = fc.record({
+    providerID: fc.string({ minLength: 1 }),
+    id: fc.string({ minLength: 1 }),
+    variant: fc.option(fc.string({ minLength: 1 }), { nil: undefined }),
+  })
 
-  test("migrateSettings is total and deterministic over arbitrary input", () => {
+  test("migrateSettings is total, deterministic, and reaches a v3 fixed point", () => {
     fc.assert(
       fc.property(jsonArb, (raw) => {
         const first = migrateSettings(raw)
         const second = migrateSettings(raw)
         expect(first).toEqual(second)
-        expect(first.version).toBe(2)
+        expect(first.version).toBe(3)
         expect(OPERATING_MODES).toContain(first.mode)
-        expect(first.pin === null || typeof first.pin === "object").toBe(true)
+        expect(isPinLike(first.pin)).toBe(true)
+        expect(JSON.stringify(migrateSettings(JSON.parse(JSON.stringify(first))))).toBe(
+          JSON.stringify(first),
+        )
       }),
       { numRuns: 300 },
-    )
-  })
-
-  test("parseTierLists yields duplicate-free lists that are subsequences of input order", () => {
-    const refArb = fc.record({
-      providerID: fc.string({ minLength: 1 }),
-      id: fc.string({ minLength: 1 }),
-      variant: fc.option(fc.string({ minLength: 1 }), { nil: undefined }),
-    })
-    const listArb = fc.array(fc.oneof(refArb, fc.constant(null), fc.integer()))
-    const identity = (r: { providerID: string; id: string; variant?: string | undefined }) =>
-      `${r.providerID}|${r.id}|${r.variant ?? ""}`
-    const rawVariant = (raw: object) => {
-      const v = (raw as Record<string, unknown>)["variant"]
-      return typeof v === "string" && v !== "" ? v : undefined
-    }
-    const rawMatches = (
-      raw: unknown,
-      item: { providerID: string; id: string; variant?: string | undefined },
-    ) =>
-      typeof raw === "object" &&
-      raw !== null &&
-      (raw as Record<string, unknown>)["providerID"] === item.providerID &&
-      (raw as Record<string, unknown>)["id"] === item.id &&
-      rawVariant(raw) === item.variant
-    fc.assert(
-      fc.property(listArb, (list) => {
-        const parsed = parseTierLists({ quick: list })
-        const quick = parsed?.quick ?? []
-        const seen: string[] = []
-        let cursor = 0
-        for (const item of quick) {
-          const id = identity(item)
-          expect(seen).not.toContain(id)
-          seen.push(id)
-          while (cursor < list.length && !rawMatches(list[cursor], item)) cursor += 1
-          // Kept refs appear in the same relative order as the raw list.
-          expect(cursor < list.length).toBe(true)
-          cursor += 1
-        }
-        expect(quick.length).toBeLessThanOrEqual(MAX_TIER_RESOURCES)
-      }),
-      { numRuns: 200 },
     )
   })
 
@@ -986,17 +1079,9 @@ describe("settings properties", () => {
         fc.constantFrom("coding", "review", "quick", "auto", "Bad Id"),
       ),
       label: fc.oneof(fc.string({ maxLength: 80 }), fc.integer(), fc.constant(null)),
-      resources: fc.oneof(
-        fc.array(
-          fc.record({
-            providerID: fc.string({ maxLength: 5 }),
-            id: fc.string({ maxLength: 5 }),
-          }),
-          { maxLength: 40 },
-        ),
-        fc.constant("nope"),
-        fc.constant(null),
-      ),
+      description: fc.oneof(fc.string({ maxLength: 200 }), fc.integer(), fc.constant(null)),
+      models: fc.oneof(fc.array(refArb, { maxLength: 40 }), fc.constant("nope"), fc.constant(null)),
+      agentSelectable: fc.oneof(fc.boolean(), fc.constant("yes")),
     })
     fc.assert(
       fc.property(fc.array(setArb, { maxLength: 20 }), (raw) => {
@@ -1004,12 +1089,17 @@ describe("settings properties", () => {
         expect(parsed.length).toBeLessThanOrEqual(MAX_SETS)
         const ids = parsed.map((entry) => entry.id)
         expect(new Set(ids).size).toBe(ids.length)
+        const labels = parsed.map((entry) => entry.label)
+        expect(new Set(labels).size).toBe(labels.length)
         for (const entry of parsed) {
           expect(isModelSetId(entry.id)).toBe(true)
-          expect([...TIERS, "auto"]).not.toContain(entry.id)
           expect(entry.label.length).toBeGreaterThan(0)
           expect(entry.label.length).toBeLessThanOrEqual(MAX_SET_LABEL)
-          expect(entry.resources.length).toBeLessThanOrEqual(MAX_SET_RESOURCES)
+          expect(entry.description.length).toBeLessThanOrEqual(MAX_SET_DESCRIPTION)
+          expect(entry.models.length).toBeLessThanOrEqual(MAX_SET_MODELS)
+          const modelIds = entry.models.map((r) => `${r.providerID}|${r.id}|${r.variant ?? ""}`)
+          expect(new Set(modelIds).size).toBe(modelIds.length)
+          expect(typeof entry.agentSelectable).toBe("boolean")
         }
         expect(parseSets(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed)
       }),
@@ -1023,14 +1113,18 @@ describe("settings properties", () => {
         const result = applyPatch(defaultSettings(), raw)
         if (result.ok) {
           expect(OPERATING_MODES).toContain(result.settings.mode)
-          expect(Object.keys(result.settings.tiers).sort()).toEqual([...TIERS].sort())
           expect(typeof result.settings.inviteDismissed).toBe("boolean")
           expect(result.settings.sets.length).toBeLessThanOrEqual(MAX_SETS)
           const ids = result.settings.sets.map((entry) => entry.id)
           expect(new Set(ids).size).toBe(ids.length)
           for (const entry of result.settings.sets) {
             expect(isModelSetId(entry.id)).toBe(true)
-            expect([...TIERS, "auto"]).not.toContain(entry.id)
+          }
+          if (result.settings.defaultSetId !== null) {
+            const defaultSet = result.settings.sets.find(
+              (entry) => entry.id === result.settings.defaultSetId,
+            )
+            expect(defaultSet?.agentSelectable).toBe(true)
           }
         } else {
           expect(result.errors.length).toBeGreaterThan(0)
@@ -1040,7 +1134,24 @@ describe("settings properties", () => {
       { numRuns: 300 },
     )
   })
+
+  test("applyPatch never mutates the input settings under arbitrary patches", () => {
+    fc.assert(
+      fc.property(jsonArb, (raw) => {
+        const before = structuredClone(STORED)
+        applyPatch(STORED, raw)
+        expect(STORED).toEqual(before)
+      }),
+      { numRuns: 100 },
+    )
+  })
 })
+
+function isPinLike(pin: unknown): boolean {
+  if (typeof pin !== "object" || pin === null) return false
+  const kind = (pin as Record<string, unknown>)["kind"]
+  return kind === "off" || kind === "model" || kind === "set"
+}
 
 afterEach(() => {
   vi.restoreAllMocks()

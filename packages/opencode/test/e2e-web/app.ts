@@ -28,7 +28,16 @@ const rawClick = async (locator: Locator): Promise<void> => {
   // Wait for the host transition/sidebar animation to settle so the pointer
   // lands on the control's final position rather than its moving frame.
   for (let attempt = 0; attempt < 16; attempt += 1) {
-    await locator.page().waitForTimeout(25)
+    await locator.page().evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve()
+            })
+          })
+        }),
+    )
     const next = await locator.boundingBox()
     if (next === null) continue
     if (
@@ -172,6 +181,10 @@ export async function rpcRaw(
   body: unknown,
 ): Promise<{ ok: boolean; body: unknown }> {
   const basic = Buffer.from(`opencode:${HOST_PASSWORD}`).toString("base64")
+  // The page's own origin: shared-host journeys are on hostUrl(), while
+  // own-host scenarios (restart, migration, parked work) use a private host.
+  const current = page.url()
+  const url = current.startsWith("http") ? new URL(current).origin : hostUrl()
   return page.evaluate(
     async ({ url, method, body, basic }) => {
       const response = await fetch(`${url}/api/rpc/coool.adaptive/${method}`, {
@@ -182,6 +195,6 @@ export async function rpcRaw(
       const parsed: unknown = await response.json()
       return { ok: response.ok, body: parsed }
     },
-    { url: hostUrl(), method, body, basic },
+    { url, method, body, basic },
   )
 }

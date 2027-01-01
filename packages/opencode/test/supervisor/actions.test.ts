@@ -1,4 +1,4 @@
-// covers: ["ADP-024", "ADP-056", "ADP-062"]
+// covers: ["ADP-024", "ADP-056", "ADP-062", "ADP-070"]
 import { expect, it, vi } from "vitest"
 import { ResourceHealthRegistry } from "@coool/adaptive-core/health/index"
 import { HEALTH_KEY, parseHealthPayload } from "@coool/adaptive-core/state/health/index"
@@ -8,7 +8,9 @@ import {
   FakeSupervisorSession,
   KeyFailStorage,
   makeSupervisor,
+  modelSet,
   settingsJSON,
+  settingsV3JSON,
 } from "./helpers.js"
 import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
@@ -70,7 +72,9 @@ it("resets inherited health durably across duplicate instances without reviving 
   await live.handleReport({ kind: "execution-started", sessionID: "s1", at: 1_000 })
   await live.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 1_001 })
   await firstLedger.healthOperation(() => Promise.resolve())
-  expect((await ui.status()).tiers.standard[0]?.health).toBe("healthy")
+  expect((await ui.status()).sets.find((set) => set.id === "standard")?.resources[0]?.health).toBe(
+    "healthy",
+  )
   expect(
     parseHealthPayload(storage.data.get(HEALTH_KEY)).some(
       (record) => record.key.providerID === "prov" && record.health === "quota_exhausted",
@@ -86,7 +90,9 @@ it("does not clear in-memory health when reset persistence fails", async () => {
   blocked(storage)
   const supervisor = makeSupervisor({ storage, session: new FakeSupervisorSession() })
   await expect(supervisor.resetHealth(A)).rejects.toThrow("write failed")
-  expect((await supervisor.status()).tiers.standard[0]?.health).toBe("quota_exhausted")
+  expect(
+    (await supervisor.status()).sets.find((set) => set.id === "standard")?.resources[0]?.health,
+  ).toBe("quota_exhausted")
   expect(parseHealthPayload(storage.data.get(HEALTH_KEY))).toHaveLength(4)
   supervisor.dispose()
 })
@@ -98,7 +104,7 @@ function park(storage: KeyFailStorage, sessionID = "s1"): void {
       {
         id: `${sessionID}#1`,
         sessionID,
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "all-blocked",
         parkedAt: 5,
       },
@@ -201,15 +207,18 @@ it("doctor checks missing, disabled, tool-incompatible and available models", as
   const checks = await supervisor.doctor()
   expect(checks).toContainEqual({
     state: "ok",
-    message: "prov/a (standard): available with tool support",
+    message: "prov/a (Standard): available with tool support",
   })
   expect(checks.filter((check) => check.state === "error").map((check) => check.message)).toEqual([
-    "prov/b (standard): model unavailable",
-    "prov/missing (standard): model unavailable",
+    "prov/b (Standard): model unavailable",
+    "prov/missing (Standard): model unavailable",
   ])
   expect(checks.some((check) => check.message.includes("tool calls unsupported"))).toBe(true)
-  const withSets = settingsJSON("active")
-  withSets["sets"] = [{ id: "solo", label: "Solo sets", resources: [A, { ...A, id: "gone" }] }]
+  const withSets = settingsV3JSON({
+    mode: "active",
+    sets: [modelSet("solo", [A, { ...A, id: "gone" }], { label: "Solo sets" })],
+    defaultSetId: "solo",
+  })
   const setStorage = activeStorage()
   setStorage.data.set(SETTINGS_KEY, withSets)
   const setSupervisor = makeSupervisor({
@@ -225,7 +234,7 @@ it("doctor checks missing, disabled, tool-incompatible and available models", as
   expect(setChecks).toContainEqual({
     state: "error",
     message: "prov/gone (Solo sets): model unavailable",
-    action: "Connect its provider or replace it in /adaptive → Models.",
+    action: "Connect its provider or replace it in /adaptive → Model sets.",
   })
   setSupervisor.dispose()
   vi.spyOn(supervisor, "status").mockRejectedValue(new Error("SECRET"))

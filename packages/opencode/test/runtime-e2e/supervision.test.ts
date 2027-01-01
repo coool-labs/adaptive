@@ -1,6 +1,7 @@
-// covers: ["ADP-001", "ADP-005", "ADP-008", "ADP-009", "ADP-010", "ADP-013", "ADP-019", "ADP-022", "ADP-029", "ADP-041", "ADP-045"]
+// covers: ["ADP-001", "ADP-005", "ADP-008", "ADP-009", "ADP-010", "ADP-013", "ADP-019", "ADP-022", "ADP-029", "ADP-041", "ADP-045", "ADP-066", "ADP-069", "ADP-071", "ADP-073", "ADP-074"]
 import { afterAll, describe, expect, it } from "vitest"
 import { startHost, rpc, type StartedHost } from "./helpers.js"
+import { configureSets, MODEL_A, MODEL_B, setOf } from "./sets.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
@@ -30,9 +31,6 @@ const receipts = async (host: StartedHost): Promise<Receipt[]> => {
   const list = await rpc(host).receipts.list()
   return list as Receipt[]
 }
-
-const tierRefs = (names: string[]): { providerID: string; id: string }[] =>
-  names.map((id) => ({ providerID: "fake", id }))
 
 describe("runtime e2e: supervision on a real opencode host", () => {
   const cases: StartedHost[] = []
@@ -65,7 +63,7 @@ describe("runtime e2e: supervision on a real opencode host", () => {
         expect(admission.decision.would).toEqual({
           kind: "defer",
           reason: "routing-defer",
-          detail: "tier-not-configured",
+          detail: "default-empty",
         })
       }
       expect(host.provider.requestCount()).toBeGreaterThan(0)
@@ -73,15 +71,13 @@ describe("runtime e2e: supervision on a real opencode host", () => {
   )
 
   it(
-    "routes a standard-tier unit in control mode and applies the tier resource",
+    "routes a default-set unit in control mode and applies the set resource",
     { timeout: 120_000 },
     async () => {
       const host = await start()
-      const patch = (await rpc(host).settings.set({
-        mode: "active",
-        tiers: { quick: [], standard: tierRefs(["fake-model"]), advanced: [] },
-      })) as { ok: boolean }
-      expect(patch.ok).toBe(true)
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+        defaultSetId: "standard",
+      })
       const { sessionID } = await host.run({ text: "hi", script: successScript })
       await settle(1000)
       const list = await receipts(host)
@@ -93,17 +89,20 @@ describe("runtime e2e: supervision on a real opencode host", () => {
         expect(first.decision.model).toEqual({ providerID: "fake", id: "fake-model" })
       }
       const status = (await rpc(host).status.get()) as {
-        tiers: { standard: { ref: { id: string } }[] }
+        sets: { id: string; resources: { ref: { id: string } }[] }[]
       }
-      const standard = status.tiers.standard.map((entry) => entry.ref.id)
+      const standard =
+        status.sets.find((set) => set.id === "standard")?.resources.map((entry) => entry.ref.id) ??
+        []
       expect(standard).toContain("fake-model")
     },
   )
 
   it("keeps the identical decision in observe and control mode", { timeout: 120_000 }, async () => {
     const host = await start()
-    await rpc(host).settings.set({
-      tiers: { quick: [], standard: tierRefs(["fake-model"]), advanced: [] },
+    await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+      mode: "observe",
+      defaultSetId: "standard",
     })
     const { sessionID } = await host.run({ text: "hi", script: successScript })
     await settle(500)
@@ -121,7 +120,7 @@ describe("runtime e2e: supervision on a real opencode host", () => {
   })
 
   it(
-    "falls back within the tier through a rate limit and owns recovery",
+    "falls back within the set through a rate limit and owns recovery",
     { timeout: 120_000 },
     async () => {
       const host = await start({
@@ -149,9 +148,8 @@ describe("runtime e2e: supervision on a real opencode host", () => {
           ],
         },
       })
-      await rpc(host).settings.set({
-        mode: "active",
-        tiers: { quick: [], standard: tierRefs(["fake-model", "fake-model-2"]), advanced: [] },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
       await host.run({ text: "hi" })
       await settle(1500)
@@ -178,7 +176,7 @@ describe("runtime e2e: supervision on a real opencode host", () => {
     },
   )
 
-  it("never escalates capability on infrastructure failure", { timeout: 120_000 }, async () => {
+  it("never moves to another set on infrastructure failure", { timeout: 120_000 }, async () => {
     const host = await start({
       models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       script: {
@@ -204,23 +202,32 @@ describe("runtime e2e: supervision on a real opencode host", () => {
         ],
       },
     })
-    await rpc(host).settings.set({
-      mode: "active",
-      tiers: {
-        quick: [],
-        standard: tierRefs(["fake-model"]),
-        advanced: tierRefs(["fake-model-2"]),
-      },
-    })
+    await configureSets(
+      host,
+      [setOf("standard", "Standard", [MODEL_A]), setOf("spare", "Spare", [MODEL_B])],
+      { defaultSetId: "standard" },
+    )
     await host.run({ text: "hi" })
     await settle(1500)
     const list = await receipts(host)
+    // No capability escalation exists, and infrastructure failure never borrows
+    // from another set: the spare set's model is never called.
     const escalations = list.filter(
       (r) =>
         r.decision.kind === "escalate" ||
         (r.decision.kind === "observe-only" && r.decision.would.kind === "escalate"),
     )
     expect(escalations).toEqual([])
+    const touched = host.provider.calls
+      .map((call) => {
+        try {
+          return (JSON.parse(call.body) as { model?: string }).model
+        } catch {
+          return undefined
+        }
+      })
+      .filter((model): model is string => model !== undefined)
+    expect(touched).not.toContain("fake-model-2")
   })
 
   it(
@@ -232,9 +239,8 @@ describe("runtime e2e: supervision on a real opencode host", () => {
           behaviors: [{ status: 503, body: JSON.stringify({ error: { message: "unavailable" } }) }],
         },
       })
-      await rpc(host).settings.set({
-        mode: "active",
-        tiers: { quick: [], standard: tierRefs(["fake-model"]), advanced: [] },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+        defaultSetId: "standard",
       })
       // One fully-awaited run collects countable failures quickly; the host's
       // own retry backoff makes a failing prompt keep retrying in the
@@ -320,9 +326,8 @@ describe("runtime e2e: supervision on a real opencode host", () => {
           ],
         },
       })
-      await rpc(host).settings.set({
-        mode: "active",
-        tiers: { quick: [], standard: tierRefs(["fake-model"]), advanced: [] },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+        defaultSetId: "standard",
       })
       const sessionID = (await host.client.session.create()).id
       await host.client.session.prompt({ sessionID, text: "hi" })
@@ -339,9 +344,8 @@ describe("runtime e2e: supervision on a real opencode host", () => {
 
   it("tracks concurrent sessions independently", { timeout: 120_000 }, async () => {
     const host = await start()
-    await rpc(host).settings.set({
-      mode: "active",
-      tiers: { quick: [], standard: tierRefs(["fake-model"]), advanced: [] },
+    await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+      defaultSetId: "standard",
     })
     const [first, second] = await Promise.all([
       host.run({ text: "one" }),

@@ -9,6 +9,8 @@ import { describe, expect, it } from "vitest"
 
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import type { ResourceStatus, StatusSnapshot } from "@coool/adaptive-core/status"
+import type { Settings } from "@coool/adaptive-core/state/settings/index"
+import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import {
   MODE_FIELD,
   MODE_FORM_KEY,
@@ -23,25 +25,49 @@ import {
 
 const REF = { providerID: "prov", id: "a" }
 
+function settings(overrides: Partial<Settings> = {}): Settings {
+  return {
+    ...defaultSettings(),
+    inviteDismissed: true,
+    sets: [
+      {
+        id: "standard",
+        label: "Standard",
+        description: "Everyday work",
+        models: [REF],
+        agentSelectable: true,
+      },
+    ],
+    defaultSetId: "standard",
+    ...overrides,
+  }
+}
+
 function snapshot(mode: OperatingMode, resources: readonly Partial<ResourceStatus>[] = [{}]) {
   return {
     mode,
-    pin: null,
-    tiers: {
-      quick: [],
-      standard: resources.map((resource) => ({
-        ref: REF,
-        health: "healthy",
-        breaker: "closed",
-        windowed: false,
-        windowUntil: null,
-        usedPercent: null,
-        resetAt: null,
-        ...resource,
-      })),
-      advanced: [],
-    },
-    sets: [],
+    pin: { kind: "off" },
+    defaultSetId: "standard",
+    sets: [
+      {
+        id: "standard",
+        label: "Standard",
+        description: "Everyday work",
+        exists: true,
+        isDefault: true,
+        agentSelectable: true,
+        resources: resources.map((resource) => ({
+          ref: REF,
+          health: "healthy",
+          breaker: "closed",
+          windowed: false,
+          windowUntil: null,
+          usedPercent: null,
+          resetAt: null,
+          ...resource,
+        })),
+      },
+    ],
     parked: 0,
     waiting: [],
     held: [],
@@ -74,12 +100,14 @@ function fakeSession(
 
 function fakeSource(snapshotMode: OperatingMode = "active") {
   const calls: OperatingMode[] = []
+  const currentSettings = settings()
   const source: ModeFormSource & { calls: OperatingMode[] } = {
     calls,
     status: () => Promise.resolve(snapshot(snapshotMode)),
+    settings: () => Promise.resolve(currentSettings),
     setMode: (mode) => {
       calls.push(mode)
-      return Promise.resolve({ ok: true } as const)
+      return Promise.resolve({ ok: true, settings: currentSettings })
     },
   }
   return source
@@ -91,7 +119,7 @@ const reply = (answer: FormReplyEvent["data"]["answer"]): FormReplyEvent => ({
 
 describe("mode form", () => {
   it("offers every mode as a labelled option with the current one selected", () => {
-    const form = modeFormInput("s1", snapshot("observe"))
+    const form = modeFormInput("s1", snapshot("observe"), settings())
     expect(form.title).toBe("Adaptive · observe")
     expect(form.metadata).toEqual({ [MODE_FORM_KEY]: "observe" })
     const [field] = form.fields
@@ -99,7 +127,7 @@ describe("mode form", () => {
       key: MODE_FIELD,
       type: "string",
       title: "Mode",
-      description: "observe — 1 resource",
+      description: "observe — Observing · default set Standard",
       required: true,
       default: "observe",
     })
@@ -109,14 +137,16 @@ describe("mode form", () => {
       "active",
     ])
     expect(field.options.map((option) => option.value)).toEqual(["off", "observe", "active"])
-    expect(field.options[0]?.description).toBe("Adaptive does nothing")
+    expect(field.options[0]?.description).toBe(
+      "Adaptive does nothing; saved pins and defaults resume when turned back on (default for sessions without an override)",
+    )
   })
 
   it("posts the picker and reports it reached the host", async () => {
     const session = fakeSession()
     const forms = modeForms(session, fakeSource(), () => Promise.resolve())
     await expect(forms.open("s1")).resolves.toBe(true)
-    expect(session.created).toEqual([modeFormInput("s1", snapshot("active"))])
+    expect(session.created).toEqual([modeFormInput("s1", snapshot("active"), settings())])
   })
 
   it("falls back to text when the form cannot be posted", async () => {
@@ -151,12 +181,14 @@ describe("mode form", () => {
     })
     await forms.replied(reply({ [MODE_FIELD]: "off" }))
     expect(source.calls).toEqual(["off"])
-    expect(said).toEqual(["Adaptive switched to off — Adaptive does nothing."])
+    expect(said).toEqual([
+      "Adaptive switched to off — Adaptive does nothing; saved pins and defaults resume when turned back on (default for sessions without an override).",
+    ])
   })
 
   it("reports a rejected switch", async () => {
     const source = fakeSource()
-    source.setMode = () => Promise.resolve({ ok: false, errors: ["mode is invalid"] } as const)
+    source.setMode = () => Promise.resolve({ ok: false, errors: ["mode is invalid"] })
     const said: string[] = []
     const forms = modeForms(fakeSession(), source, (_sessionID, text) => {
       said.push(text)

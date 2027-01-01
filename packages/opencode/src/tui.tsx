@@ -18,7 +18,6 @@ import { createStore, reconcile } from "solid-js/store"
 import { PLUGIN_ID } from "./plugin-id.js"
 import { adaptiveRpc } from "./rpc/definition.js"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
 import { parseMode } from "@coool/adaptive-core/state/settings/index"
 import { OPENCODE_COPY } from "./ui/copy.js"
 import { runAdaptive } from "@coool/adaptive-core/flow/controller"
@@ -106,10 +105,9 @@ export default define({
       sessionMode: (sessionID) =>
         client["session-mode.get"]({ sessionID }, at()).then((out) => out.mode),
       setSessionMode: (sessionID, mode) => client["session-mode.set"]({ sessionID, mode }, at()),
-      routeRequest: (sessionID) =>
-        client["route-request.get"]({ sessionID }, at()).then((out) => out.route),
-      setRouteRequest: (sessionID, route) =>
-        client["route-request.set"]({ sessionID, route }, at()),
+      sessionPin: (sessionID) =>
+        client["session-pin.get"]({ sessionID }, at()).then((out) => out.pin),
+      setSessionPin: (sessionID, pin) => client["session-pin.set"]({ sessionID, pin }, at()),
     }
     const view: AdaptiveView = {
       // A placeholder marks a searchable list (the model picker).
@@ -263,7 +261,6 @@ export default define({
               api,
               view,
               models,
-              modelSets: true,
               clock: Date.now,
               actions: {
                 resetHealth: (model) => client["health.reset"](model, at()),
@@ -335,8 +332,7 @@ export default define({
         setChip("waiting", reconcile(sessions))
         setChip(
           "configured",
-          TIERS.some((tier) => snapshot.tiers[tier].length > 0) ||
-            snapshot.sets.some((set) => set.resources.length > 0),
+          snapshot.sets.some((set) => set.exists && set.resources.length > 0),
         )
         setChip("now", Date.now())
       } catch {

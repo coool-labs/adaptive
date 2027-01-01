@@ -400,7 +400,7 @@ describe("goal resume after an owned continuation", () => {
     })
     await flush()
     expect(parseParkedPayload(storedParked(h.storage))).toMatchObject([
-      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, reason: "all-blocked" },
+      { sessionID: "s1", route: { kind: "set", id: "standard" }, reason: "all-blocked" },
     ])
     expect(h.scheduler.pending()).toHaveLength(1)
     expect(h.scheduler.pending()[0]?.delayMs).toBe(QUOTA_WINDOW + WAKE_GRACE_MS)

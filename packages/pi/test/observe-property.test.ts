@@ -4,7 +4,7 @@ import fc from "fast-check"
 import type { Message } from "@earendil-works/pi-ai"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { Decision } from "@coool/adaptive-core/routing/scheduler/types"
+import type { ReceiptDecision } from "@coool/adaptive-core/state/receipts/types"
 import { observeCodexHeaders } from "../src/capacity.js"
 import { observeOutcome, withHealth } from "../src/health.js"
 import { prepareAdmission, virtualModels } from "../src/host/routing.js"
@@ -12,7 +12,7 @@ import { readReceipts } from "../src/receipts.js"
 import { routingFixture } from "./routing-fixture.js"
 
 // A lease ID belongs to dispatch, not the recommendation's semantic identity.
-function recommendation(decision: Decision) {
+function recommendation(decision: ReceiptDecision): ReceiptDecision {
   if (decision.kind !== "apply") return decision
   return { ...decision, evidence: { skipped: decision.evidence.skipped } }
 }
@@ -40,10 +40,21 @@ it("keeps actual observe/prepareAdmission/active decisions identical across host
           id: "a",
           ...(input.variant === undefined ? {} : { variant: input.variant }),
         }
+        const pin =
+          input.pin === "none"
+            ? { kind: "off" as const }
+            : {
+                kind: "model" as const,
+                model: { ...ref, id: input.pin },
+              }
         const f = routingFixture({
           ...defaultSettings(),
-          pin: input.pin === "none" ? null : { ...ref, id: input.pin },
-          tiers: { quick: [], standard: [ref, { providerID: "local", id: "b" }], advanced: [] },
+          pin,
+          sets: defaultSettings().sets.map((set) =>
+            set.id === "standard"
+              ? { ...set, models: [ref, { providerID: "local", id: "b" }] }
+              : set,
+          ),
         })
         vi.mocked(f.sources.capabilities).mockResolvedValue(
           input.toolSupport === undefined
@@ -148,10 +159,7 @@ it("keeps actual observe/prepareAdmission/active decisions identical across host
             `Adaptive unavailable: ${decision.reason}`,
           )
         } else {
-          const fallback = prepared.deferFallback()
-          if (fallback === undefined)
-            await expect(active.route(request, ctx)).rejects.toThrow("not set up")
-          else expect((await active.route(request, ctx)).model.id).toBe(fallback.id)
+          await expect(active.route(request, ctx)).rejects.toThrow("not set up")
         }
       },
     ),

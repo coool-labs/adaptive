@@ -34,6 +34,7 @@
     "e2e:gui": "npm run e2e:gui --workspaces --if-present",
     "e2e:web": "npm run e2e:web --workspaces --if-present",
     "e2e:tui": "npm run e2e:tui --workspaces --if-present",
+    "e2e:desktop": "npm run e2e:desktop --workspaces --if-present",
     "traceability": "npm run traceability --workspaces --if-present",
     "test:tooling": "vitest run --config scripts/vitest.config.ts",
     "coverage:tooling": "vitest run --config scripts/vitest.config.ts --coverage",

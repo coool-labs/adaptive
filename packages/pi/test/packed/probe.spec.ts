@@ -1,5 +1,6 @@
-// covers: ["ADP-019", "ADP-059"]
+// covers: ["ADP-019", "ADP-059", "ADP-064", "ADP-072", "ADP-074"]
 import assert from "node:assert/strict"
+import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   createAgentSession,
@@ -12,6 +13,26 @@ import { fauxProvider } from "@earendil-works/pi-ai"
 
 const cwd = process.cwd()
 const agentDir = process.env["PI_CODING_AGENT_DIR"]
+assert.ok(agentDir)
+writeFileSync(
+  join(agentDir, "adaptive/settings.json"),
+  JSON.stringify({
+    version: 3,
+    mode: "active",
+    inviteDismissed: true,
+    defaultSetId: "quick",
+    pin: { kind: "off" },
+    sets: [
+      {
+        id: "quick",
+        label: "Quick",
+        description: "Probe set",
+        models: [{ providerID: "adaptive-faux", id: "quick" }],
+        agentSelectable: true,
+      },
+    ],
+  }),
+)
 const extension = process.env["PI_MATRIX_EXTENSION"]
 const worker = process.env["PI_MATRIX_WORKER"]
 assert.ok(agentDir && extension && worker)

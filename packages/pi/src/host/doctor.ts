@@ -1,5 +1,4 @@
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
 import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { ToolCapability } from "../capabilities.js"
@@ -28,7 +27,7 @@ export async function doctorChecks(options: DoctorOptions): Promise<DoctorCheck[
   const missing = VIRTUAL_IDS.filter((id) => options.registry.find("adaptive", id) === undefined)
   checks.push(
     missing.length === 0
-      ? { state: "ok", message: "All four Adaptive models registered" }
+      ? { state: "ok", message: "All Adaptive models registered" }
       : {
           state: "error",
           message: `Missing Adaptive models: ${missing.join(", ")}`,
@@ -40,20 +39,20 @@ export async function doctorChecks(options: DoctorOptions): Promise<DoctorCheck[
     const capabilities = await options.capabilities()
     const credentialed: string[] = []
     const undeclared = new Set<string>()
-    for (const tier of TIERS) {
-      for (const ref of settings.tiers[tier]) {
+    for (const set of settings.sets) {
+      for (const ref of set.models) {
         const model = options.registry.find(ref.providerID, ref.id)
         if (model === undefined)
           checks.push({
             state: "error",
-            message: `${resourceLabel(ref)} (${tier}): model missing`,
-            action: "Refresh Pi's model catalog or remove this tier entry.",
+            message: `${resourceLabel(ref)} (${set.id}): model missing`,
+            action: "Refresh Pi's model catalog or remove it from the set.",
           })
         else if (!options.registry.hasConfiguredAuth(model))
           checks.push({
             state: "error",
-            message: `${resourceLabel(ref)} (${tier}): no credentials configured`,
-            action: `Run /login ${ref.providerID}, or remove it from the tier.`,
+            message: `${resourceLabel(ref)} (${set.id}): no credentials configured`,
+            action: `Run /login ${ref.providerID}, or remove it from the set.`,
           })
         else credentialed.push(resourceLabel(ref))
         if (
@@ -67,7 +66,7 @@ export async function doctorChecks(options: DoctorOptions): Promise<DoctorCheck[
     if (credentialed.length > 0)
       checks.push({
         state: "ok",
-        message: `Credentials configured for ${String(credentialed.length)} tier ${credentialed.length === 1 ? "model" : "models"}`,
+        message: `Credentials configured for ${String(credentialed.length)} ${credentialed.length === 1 ? "model" : "models"}`,
       })
     if (undeclared.size > 0)
       checks.push({
@@ -101,7 +100,8 @@ export async function doctorChecks(options: DoctorOptions): Promise<DoctorCheck[
     checks.push({
       state: "warning",
       message: `Other router model: ${model.provider}/${model.id}`,
-      action: "Use one router for a session; do not put another virtual model in Adaptive tiers.",
+      action:
+        "Use one router for a session; do not put another virtual model in Adaptive model sets.",
     })
   for (const provider of new Set(models.map((model) => model.provider))) {
     if (provider === "adaptive") continue

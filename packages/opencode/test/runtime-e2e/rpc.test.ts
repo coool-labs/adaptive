@@ -1,4 +1,4 @@
-// covers: ["ADP-030", "ADP-036", "ADP-041", "ADP-051"]
+// covers: ["ADP-030", "ADP-036", "ADP-041", "ADP-051", "ADP-069", "ADP-074"]
 import { afterAll, describe, expect, it } from "vitest"
 import { rpc, rpcRaw, startHost, type StartedHost } from "./helpers.js"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
@@ -21,6 +21,14 @@ const successScript: FakeProviderScript = {
   ],
 }
 
+const STANDARD_SET = {
+  id: "standard",
+  label: "Standard",
+  description: "Everyday work",
+  models: [{ providerID: "fake", id: "fake-model" }],
+  agentSelectable: true,
+}
+
 describe("runtime e2e: typed rpc surface on a real opencode host", () => {
   const cases: StartedHost[] = []
 
@@ -40,13 +48,35 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
     const host = await start()
     const settings = (await rpc(host).settings.get()) as Record<string, unknown>
     expect(settings).toEqual({
-      version: 2,
+      version: 3,
       mode: "observe",
-      tiers: { quick: [], standard: [], advanced: [] },
-      sets: [],
-      pin: null,
-      agentTiers: {},
+      sets: [
+        {
+          id: "quick",
+          label: "Quick",
+          description: "Routine edits, mechanical steps, and quick lookups.",
+          models: [],
+          agentSelectable: true,
+        },
+        {
+          id: "standard",
+          label: "Standard",
+          description: "The everyday default for implementation, debugging, and reviews.",
+          models: [],
+          agentSelectable: true,
+        },
+        {
+          id: "advanced",
+          label: "Advanced",
+          description: "Multi-step design, broad refactors, and hard debugging.",
+          models: [],
+          agentSelectable: true,
+        },
+      ],
+      defaultSetId: "standard",
+      pin: { kind: "off" },
       inviteDismissed: false,
+      retiredSetIds: [],
     })
   })
 
@@ -54,42 +84,64 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
     const host = await start()
     const patch = (await rpc(host).settings.set({
       mode: "active",
-      tiers: { quick: [], standard: [{ providerID: "fake", id: "fake-model" }], advanced: [] },
-      pin: { providerID: "fake", id: "fake-model" },
+      sets: [STANDARD_SET],
+      defaultSetId: "standard",
+      pin: { kind: "model", model: { providerID: "fake", id: "fake-model" } },
     })) as { ok: boolean; settings: Record<string, unknown> }
     expect(patch.ok).toBe(true)
 
     const settings = (await rpc(host).settings.get()) as {
       mode: string
       pin: unknown
-      tiers: { standard: unknown[] }
+      defaultSetId: string | null
+      sets: unknown[]
     }
     expect(settings.mode).toBe("active")
-    expect(settings.pin).toEqual({ providerID: "fake", id: "fake-model" })
-    expect(settings.tiers.standard).toEqual([{ providerID: "fake", id: "fake-model" }])
+    expect(settings.pin).toEqual({ kind: "model", model: { providerID: "fake", id: "fake-model" } })
+    expect(settings.defaultSetId).toBe("standard")
+    expect(settings.sets).toEqual([STANDARD_SET])
 
     const status = (await rpc(host).status.get()) as {
       mode: string
       pin: unknown
-      tiers: {
-        standard: { ref: { id: string }; health: string; breaker: string; windowed: boolean }[]
-      }
+      defaultSetId: string | null
+      sets: {
+        id: string
+        isDefault: boolean
+        resources: {
+          ref: { id: string }
+          health: string
+          breaker: string
+          windowed: boolean
+          windowUntil: number | null
+          usedPercent: number | null
+          resetAt: number | null
+        }[]
+      }[]
       parked: number
-      receipts: number
     }
     expect(status.mode).toBe("active")
-    expect(status.pin).toEqual({ providerID: "fake", id: "fake-model" })
-    expect(status.tiers.standard).toEqual([
-      {
-        ref: { providerID: "fake", id: "fake-model" },
-        health: "healthy",
-        breaker: "closed",
-        windowed: false,
-        windowUntil: null,
-        usedPercent: null,
-        resetAt: null,
-      },
-    ])
+    expect(status.pin).toEqual({ kind: "model", model: { providerID: "fake", id: "fake-model" } })
+    expect(status.defaultSetId).toBe("standard")
+    expect(status.sets.find((set) => set.id === "standard")).toEqual({
+      id: "standard",
+      label: "Standard",
+      description: "Everyday work",
+      exists: true,
+      isDefault: true,
+      agentSelectable: true,
+      resources: [
+        {
+          ref: { providerID: "fake", id: "fake-model" },
+          health: "healthy",
+          breaker: "closed",
+          windowed: false,
+          windowUntil: null,
+          usedPercent: null,
+          resetAt: null,
+        },
+      ],
+    })
     expect(status.parked).toBe(0)
   })
 
@@ -107,6 +159,29 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
       expect(rejected.errors.length).toBeGreaterThan(0)
       const settings = (await rpc(host).settings.get()) as { mode: string }
       expect(settings.mode).toBe("active")
+
+      // A default naming a pin-only set is a per-field error and persists nothing.
+      const pinOnly = (await rpc(host).settings.set({
+        sets: [
+          STANDARD_SET,
+          {
+            id: "pin-only",
+            label: "Pin only",
+            description: "Manual only",
+            models: [{ providerID: "fake", id: "fake-model" }],
+            agentSelectable: false,
+          },
+        ],
+        defaultSetId: "pin-only",
+      })) as { ok: boolean; errors: string[] }
+      expect(pinOnly.ok).toBe(false)
+      expect(pinOnly.errors.join(" ")).toContain("Pin only")
+      const after = (await rpc(host).settings.get()) as {
+        defaultSetId: string | null
+        sets: unknown[]
+      }
+      expect(after.defaultSetId).toBe("standard")
+      expect(after.sets).toHaveLength(3)
     },
   )
 
@@ -118,7 +193,7 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
     expect(badVoid.ok).toBe(false)
     const goodVoid = await rpcRaw(host, "settings.get", {})
     expect(goodVoid.ok).toBe(true)
-    for (const method of ["session-mode.get", "route-request.get"]) {
+    for (const method of ["session-mode.get", "session-pin.get"]) {
       for (const sessionID of ["", "s".repeat(129)]) {
         const response = await rpcRaw(host, method, { input: { sessionID } })
         // The host rejects gated input with a non-2xx wire error (same shape
@@ -127,6 +202,14 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
         expect(response.ok).toBe(false)
       }
     }
+    const badPin = await rpcRaw(host, "session-pin.set", {
+      input: { sessionID: "ses_1", pin: { kind: "tier", tier: "quick" } },
+    })
+    expect(badPin.ok).toBe(false)
+    const oldRouteMethod = await rpcRaw(host, "route-request.get", {
+      input: { sessionID: "ses_1" },
+    })
+    expect(oldRouteMethod.ok).toBe(false)
   })
 
   it(
@@ -136,7 +219,8 @@ describe("runtime e2e: typed rpc surface on a real opencode host", () => {
       const host = await start({ script: successScript })
       await rpc(host).settings.set({
         mode: "active",
-        tiers: { quick: [], standard: [{ providerID: "fake", id: "fake-model" }], advanced: [] },
+        sets: [STANDARD_SET],
+        defaultSetId: "standard",
       })
       await host.run({ text: "hi" })
       await new Promise((resolve) => setTimeout(resolve, 1000))

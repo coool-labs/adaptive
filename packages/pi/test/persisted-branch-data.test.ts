@@ -13,14 +13,17 @@ const [a] = faux.models
 const settings: Settings = {
   ...defaultSettings(),
   mode: "active",
-  tiers: {
-    quick: [{ providerID: "local", id: "a" }],
-    standard: [
-      { providerID: "local", id: "b" },
-      { providerID: "local", id: "a" },
-    ],
-    advanced: [{ providerID: "local", id: "b" }],
-  },
+  sets: defaultSettings().sets.map((set) => {
+    let models: { providerID: string; id: string }[]
+    if (set.id === "quick") models = [{ providerID: "local", id: "a" }]
+    else if (set.id === "standard") {
+      models = [
+        { providerID: "local", id: "b" },
+        { providerID: "local", id: "a" },
+      ]
+    } else models = [{ providerID: "local", id: "b" }]
+    return { ...set, models }
+  }),
 }
 const QUOTA = "429 You exceeded your current quota, please check your plan and billing details."
 
@@ -70,11 +73,10 @@ function fixture() {
 
 const virtual = { provider: "adaptive", id: "auto" }
 const state = {
-  version: 1,
+  version: 2,
   task: "t",
   unit: "u",
-  tier: "standard",
-  escalations: 0,
+  route: { kind: "set", id: "standard" },
   restarts: 0,
   tried: [],
 }
@@ -123,9 +125,9 @@ it("recovers a quota failure when the branch is well formed", async () => {
 })
 
 it.each([
-  ["corrupt router state", { ...state, version: 2 }],
+  ["corrupt router state", { ...state, version: 3 }],
   ["a negative restart count", { ...state, restarts: -1 }],
-  ["an unknown tier", { ...state, tier: "ultra" }],
+  ["an invalid route", { ...state, route: { kind: "set", id: "bad id" } }],
 ])("never recovers or throws into Pi when the branch holds %s", async (_name, broken) => {
   const logged = vi.spyOn(console, "error").mockImplementation(() => undefined)
   const f = fixture()

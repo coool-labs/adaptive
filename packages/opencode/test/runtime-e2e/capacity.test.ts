@@ -23,19 +23,29 @@ test(
       script: scenarioScript("success"),
     })
     hosts.push(host)
-    await rpc(host).settings.set({
-      version: 1,
+    const patch = (await rpc(host).settings.set({
       mode: "active",
-      tiers: { quick: [], standard: [{ providerID: "openai", id: "probe-codex" }], advanced: [] },
-    })
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Codex subscription model",
+          models: [{ providerID: "openai", id: "probe-codex" }],
+          agentSelectable: true,
+        },
+      ],
+      defaultSetId: "standard",
+    })) as { ok: boolean }
+    expect(patch.ok).toBe(true)
 
     await host.run({ text: "say done" })
 
     const status = (await rpc(host).status.get()) as {
-      tiers: { standard: { usedPercent: number | null; resetAt: number | null }[] }
+      sets: { id: string; resources: { usedPercent: number | null; resetAt: number | null }[] }[]
     }
-    expect(status.tiers.standard).toHaveLength(1)
-    expect(status.tiers.standard[0]?.usedPercent).toBe(72)
-    expect(status.tiers.standard[0]?.resetAt).not.toBeNull()
+    const standard = status.sets.find((set) => set.id === "standard")
+    expect(standard?.resources).toHaveLength(1)
+    expect(standard?.resources[0]?.usedPercent).toBe(72)
+    expect(standard?.resources[0]?.resetAt).not.toBeNull()
   },
 )

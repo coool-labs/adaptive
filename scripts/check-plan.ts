@@ -22,6 +22,7 @@ const RELEASE_STEPS = [
   "e2e:gui",
   "e2e:web",
   "e2e:tui",
+  "e2e:desktop",
   "traceability",
 ]
 

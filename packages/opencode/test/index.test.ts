@@ -4,26 +4,42 @@
  * ~30 domains — the entry touches four, so the fixture passes a structural
  * object through an explicit cast instead of faking the rest.
  */
-// covers: ["ADP-029", "ADP-031"]
+// covers: ["ADP-029", "ADP-031", "ADP-055", "ADP-066", "ADP-067", "ADP-069", "ADP-070", "ADP-071", "ADP-073"]
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import adaptivePlugin, { PLUGIN_ID } from "../src/index.js"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
 import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/index"
-import { makeInfo, fakeEvents, wireRef } from "./adapters/opencode/helpers.js"
+import { coreRef, makeInfo, fakeEvents } from "./adapters/opencode/helpers.js"
 import { SUBAGENT_NOTE } from "../src/adapters/opencode/index.js"
 import type { ModelSource } from "../src/adapters/opencode/index.js"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
+import { Supervisor } from "../src/supervisor/index.js"
 import {
   FakeSupervisorSession,
   flush,
   KeyFailStorage,
   seed,
-  settingsJSON,
   storedReceipts,
   storedSettings,
 } from "./supervisor/helpers.js"
+import { set as modelSet, settings as v3Settings } from "./tui/fixtures.js"
+
+function seedSettings(
+  storage: KeyFailStorage,
+  mode: "off" | "observe" | "active",
+  models: readonly { providerID: string; id: string }[] = [],
+): void {
+  const sets = models.length === 0 ? undefined : [modelSet("standard", "Standard", models)]
+  seed(
+    storage,
+    SETTINGS_KEY,
+    v3Settings(mode, {
+      ...(sets === undefined ? {} : { sets, defaultSetId: "standard" }),
+    }),
+  )
+}
 
 // Every entry instance shares the process-wide ledger; a mark one test's
 // supervisor leaves (a continuation, a claim) must not reach the next test.
@@ -187,7 +203,7 @@ describe("plugin entry", () => {
     await flush()
     expect(storedSettings(storage).mode).toBe("off")
     expect(said.map((message) => message.text)).toEqual([
-      "Adaptive switched to off — Adaptive does nothing.",
+      "Adaptive switched to off — Adaptive does nothing; saved pins and defaults resume when turned back on (default for sessions without an override).",
     ])
     // Neither a failing confirmation nor a stream error may escape the pump.
     vi.spyOn(console, "error").mockImplementation(() => undefined)
@@ -316,7 +332,7 @@ describe("plugin entry", () => {
   it("registers the six session hooks and the event subscription", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = await adaptivePlugin.setup(fakeContext({ storage, session, events }))
     expect([...session.registered.keys()].sort()).toEqual([...HOOK_NAMES].sort())
@@ -339,7 +355,7 @@ describe("plugin entry", () => {
     })
     try {
       const storage = new KeyFailStorage("unused")
-      seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+      seedSettings(storage, "active", [coreRef("prov", "a")])
       const cleanup = await adaptivePlugin.setup(
         fakeContext({ storage, session: new FakeSupervisorSession(), events: fakeEvents() }),
       )
@@ -354,11 +370,17 @@ describe("plugin entry", () => {
     try {
       const session = new FakeSupervisorSession()
       const storage = new KeyFailStorage("unused")
-      seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+      seedSettings(storage, "active", [coreRef("prov", "a")])
       seed(storage, PARKED_KEY, {
-        version: 1,
+        version: 3,
         parked: [
-          { id: "s1#1", sessionID: "s1", tier: "standard", reason: "all-blocked", parkedAt: 5 },
+          {
+            id: "s1#1",
+            sessionID: "s1",
+            route: { kind: "set", id: "standard" },
+            reason: "all-blocked",
+            parkedAt: 5,
+          },
         ],
       })
       const cleanup = (await adaptivePlugin.setup(
@@ -379,11 +401,17 @@ describe("plugin entry", () => {
     try {
       const session = new FakeSupervisorSession()
       const storage = new KeyFailStorage("unused")
-      seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+      seedSettings(storage, "active", [coreRef("prov", "a")])
       seed(storage, PARKED_KEY, {
-        version: 1,
+        version: 3,
         parked: [
-          { id: "s1#1", sessionID: "s1", tier: "standard", reason: "all-blocked", parkedAt: 5 },
+          {
+            id: "s1#1",
+            sessionID: "s1",
+            route: { kind: "set", id: "standard" },
+            reason: "all-blocked",
+            parkedAt: 5,
+          },
         ],
       })
       const context = fakeContext({ storage, session, events: fakeEvents() })
@@ -410,7 +438,7 @@ describe("plugin entry", () => {
   it("pumps execution events into admission (switch + receipt)", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -447,7 +475,7 @@ describe("plugin entry", () => {
   it("is inert end-to-end in OFF mode", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("off", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "off", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -464,7 +492,7 @@ describe("plugin entry", () => {
   it("disposes all hook registrations and the subscription on cleanup", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -491,11 +519,7 @@ describe("plugin entry", () => {
   it("routes hook callbacks into the supervisor (retry veto through the entry)", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", { standard: [wireRef("prov", "a"), wireRef("prov", "b")] }),
-    )
+    seedSettings(storage, "active", [coreRef("prov", "a"), coreRef("prov", "b")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -521,11 +545,7 @@ describe("plugin entry", () => {
   it("tracks a context-hook model request and attributes the next failure to it", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", { standard: [wireRef("prov", "a"), wireRef("prov", "b")] }),
-    )
+    seedSettings(storage, "active", [coreRef("prov", "a"), coreRef("prov", "b")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({
@@ -576,7 +596,7 @@ describe("plugin entry", () => {
   it("tracks a model.request hook with its request kind", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -592,7 +612,7 @@ describe("plugin entry", () => {
   it("processes an http.response hook without an attributable model", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -608,7 +628,7 @@ describe("plugin entry", () => {
   it("feeds an idle hook into the resume path (no parked records: no-op)", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -621,7 +641,7 @@ describe("plugin entry", () => {
   it("logs event-pump stream errors fail-open", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),
@@ -636,53 +656,59 @@ describe("plugin entry", () => {
     cleanup()
   })
 
-  it("registers the typed escalation tool and routes it into the supervisor", async () => {
+  it("registers the model-set catalog and selection tools and routes them into the supervisor", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const addedTools: unknown[] = []
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events, addedTools }),
     )) as () => void
-    const tool = addedTools[0] as { name: string } | undefined
-    expect(tool?.name).toBe("adaptive_escalate")
-    const tierToolInstance = addedTools[1] as
+    const catalogTool = addedTools[0] as
       | {
           name: string
           execute: (input: unknown, context: { sessionID: string }) => Promise<unknown>
         }
       | undefined
-    expect(tierToolInstance?.name).toBe("adaptive_tier")
-    // The tool records against the session's active unit.
-    events.push(startedEvent())
-    await vi.waitFor(() => {
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-    })
-    const execute = (
-      tool as unknown as {
-        execute: (input: unknown, context: { sessionID: string }) => Promise<unknown>
-      }
-    ).execute
-    const result = (await execute({ reason: "ctx", evidence: "413" }, { sessionID: "s1" })) as {
-      content: string
+    expect(catalogTool?.name).toBe("adaptive_model_sets")
+    const selectTool = addedTools[1] as
+      | {
+          name: string
+          execute: (input: unknown, context: { sessionID: string }) => Promise<unknown>
+        }
+      | undefined
+    expect(selectTool?.name).toBe("adaptive_select_set")
+    const catalog = (await catalogTool?.execute({}, { sessionID: "s1" })) as {
+      content: { text: string }[]
     }
-    expect(result.content).toContain("recorded")
-    // The tier tool (ADP-055) routes through the same supervisor.
-    const tierResult = (await tierToolInstance?.execute(
-      { tier: "quick" },
-      {
-        sessionID: "s1",
-      },
+    const parsed = JSON.parse(catalog.content[0]?.text ?? "") as {
+      locked: boolean
+      sets: { id: string; isDefault: boolean }[]
+    }
+    expect(parsed.locked).toBe(false)
+    expect(parsed.sets).toEqual([expect.objectContaining({ id: "standard", isDefault: true })])
+    // The selection tool records a one-shot choice for self or nextChild.
+    const self = (await selectTool?.execute({ setId: "standard" }, { sessionID: "s1" })) as {
+      content: { text: string }[]
+    }
+    expect(self.content[0]?.text).toBe(
+      'Recorded one-shot selection of set "Standard" for your next work unit.',
+    )
+    const child = (await selectTool?.execute(
+      { setId: "standard", target: "nextChild" },
+      { sessionID: "s1" },
     )) as { content: { text: string }[] }
-    expect(tierResult.content[0]?.text).toContain("Tier request recorded: quick")
+    expect(child.content[0]?.text).toBe(
+      'Recorded one-shot selection of set "Standard" for your next child session.',
+    )
     cleanup()
   })
 
   it("registers the web command that reports and switches the mode", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const addedCommands: unknown[] = []
     const said: { sessionID: string; text: string; description: string; resume: boolean }[] = []
@@ -700,18 +726,133 @@ describe("plugin entry", () => {
     // Each line is a message of its own, labelled by a description (the web
     // timeline only shows synthetic messages that have one).
     expect(said.every((message) => message.description === message.text)).toBe(true)
-    expect(said.map((message) => message.text).slice(0, 2)).toEqual([
-      "Adaptive: active — Apply routing and recovery decisions.",
-      "prov/a (standard, healthy)",
+    expect(said.map((message) => message.text).slice(0, 5)).toEqual([
+      "Adaptive: active — Apply routing and recovery decisions at the next safe boundary (default for sessions without an override).",
+      "Summary: Active · default set Standard",
+      "Global pin: Off — agent chooses · default: Standard",
+      "Default set: Standard",
+      "prov/a (Standard, healthy)",
     ])
     const count = said.length
 
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive off" } })
     expect(said.slice(count).map((message) => message.text)).toEqual([
-      "Adaptive switched to off — Adaptive does nothing.",
+      "Adaptive switched to off — Adaptive does nothing; saved pins and defaults resume when turned back on (default for sessions without an override).",
     ])
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive status" } })
-    expect(said[count + 1]?.text).toBe("Adaptive: off — Adaptive does nothing.")
+    expect(said[count + 1]?.text).toBe(
+      "Adaptive: off — Adaptive does nothing; saved pins and defaults resume when turned back on (default for sessions without an override).",
+    )
+    cleanup()
+  })
+
+  it("validates global and session pins through the web command", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      v3Settings("active", {
+        sets: [
+          modelSet("standard", "Standard", [coreRef("prov", "a")]),
+          modelSet("empty", "Empty", []),
+        ],
+        defaultSetId: "standard",
+      }),
+    )
+    const addedCommands: unknown[] = []
+    const said: { sessionID: string; text: string; description: string; resume: boolean }[] = []
+    const cleanup = (await adaptivePlugin.setup(
+      fakeContext({ storage, session, events: fakeEvents(), addedCommands, said }),
+    )) as () => void
+    const command = addedCommands[0] as {
+      execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void>
+    }
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive global pin set standard" },
+    })
+    expect(said.at(-1)?.text).toBe("Adaptive global pin: Model set: Standard.")
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session pin set standard" },
+    })
+    expect(said.at(-1)?.text).toBe("Adaptive session pin: set standard.")
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session pin model prov/a" },
+    })
+    expect(said.at(-1)?.text).toBe("Adaptive session pin: prov/a.")
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session mode active" },
+    })
+    expect(said.at(-1)?.text).toBe(
+      "Adaptive session mode switched to active — Apply routing and recovery decisions at the next safe boundary.",
+    )
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session mode follow" },
+    })
+    expect(said.at(-1)?.text).toBe("Adaptive session mode now follows global.")
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive global pin set missing" },
+    })
+    expect(said.at(-1)?.text).toBe('Adaptive could not update: no model set "missing"')
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session pin set empty" },
+    })
+    expect(said.at(-1)?.text).toBe(
+      'Adaptive could not update: model set "Empty" has no models — add a model first',
+    )
+    await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive global pin off" } })
+    expect(said.at(-1)?.text).toBe("Adaptive global pin: Off — agent chooses · default: Standard.")
+    await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive session pin off" } })
+    expect(said.at(-1)?.text).toBe("Adaptive session pin: off.")
+    cleanup()
+  })
+
+  it("fails open when the control surface's supervisor calls reject", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seedSettings(storage, "active", [coreRef("prov", "a")])
+    const addedCommands: unknown[] = []
+    const said: { sessionID: string; text: string; description: string; resume: boolean }[] = []
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    const cleanup = (await adaptivePlugin.setup(
+      fakeContext({ storage, session, events: fakeEvents(), addedCommands, said }),
+    )) as () => void
+    const command = addedCommands[0] as {
+      execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void>
+    }
+    const settingsSpy = vi
+      .spyOn(Supervisor.prototype, "settings")
+      .mockRejectedValue(new Error("settings down"))
+    await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive global pin off" } })
+    expect(said.at(-1)?.text).toBe("Adaptive could not update: internal error")
+    await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive session pin off" } })
+    expect(said.at(-1)?.text).toBe("Adaptive could not update: internal error")
+    expect(errors.mock.calls.some((call) => String(call[0]).includes("[coool.adaptive] pin"))).toBe(
+      true,
+    )
+    expect(
+      errors.mock.calls.some((call) => String(call[0]).includes("[coool.adaptive] session-pin")),
+    ).toBe(true)
+    settingsSpy.mockRestore()
+    const modeSpy = vi
+      .spyOn(Supervisor.prototype, "setSessionMode")
+      .mockRejectedValue(new Error("mode down"))
+    await command.execute({
+      sessionID: "s1",
+      prompt: { text: "/web-adaptive session mode active" },
+    })
+    expect(said.at(-1)?.text).toBe("Adaptive could not update: internal error")
+    expect(
+      errors.mock.calls.some((call) => String(call[0]).includes("[coool.adaptive] session-mode")),
+    ).toBe(true)
+    modeSpy.mockRestore()
     cleanup()
   })
 
@@ -729,7 +870,7 @@ describe("plugin entry: rpc surface", () => {
   it("registers the adaptive rpc definition with all handlers", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     let record: RpcRecord | undefined
     const context = fakeContext({
       storage,
@@ -744,13 +885,14 @@ describe("plugin entry: rpc surface", () => {
     expect(Object.keys(record?.definition.methods ?? {}).sort()).toEqual([
       "doctor.run",
       "health.reset",
+      "models.list",
       "parked.cancel",
       "parked.resume",
       "receipts.list",
-      "route-request.get",
-      "route-request.set",
       "session-mode.get",
       "session-mode.set",
+      "session-pin.get",
+      "session-pin.set",
       "settings.get",
       "settings.set",
       "status.get",
@@ -769,18 +911,52 @@ describe("plugin entry: rpc surface", () => {
       ok: boolean
     }
     expect(set.ok).toBe(true)
-    const routeGet = (await handlers["route-request.get"]?.({ sessionID: "s1" })) as {
-      route: unknown
+    const pinGet = (await handlers["session-pin.get"]?.({ sessionID: "s1" })) as {
+      pin: unknown
     }
-    expect(routeGet).toEqual({ route: null })
-    const routeSet = (await handlers["route-request.set"]?.({
-      sessionID: "s1",
-      route: { kind: "tier", tier: "quick" },
+    expect(pinGet).toEqual({ pin: { kind: "off" } })
+    const emptyAdded = (await handlers["settings.set"]?.({
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Standard work",
+          models: [{ providerID: "prov", id: "a" }],
+          agentSelectable: true,
+        },
+        {
+          id: "empty",
+          label: "Empty",
+          description: "",
+          models: [],
+          agentSelectable: true,
+        },
+      ],
     })) as { ok: boolean }
-    expect(routeSet.ok).toBe(true)
+    expect(emptyAdded.ok).toBe(true)
     expect(
-      (await handlers["route-request.get"]?.({ sessionID: "s1" })) as { route: unknown },
-    ).toEqual({ route: { kind: "tier", tier: "quick" } })
+      await handlers["session-pin.set"]?.({
+        sessionID: "s1",
+        pin: { kind: "set", setId: "empty" },
+      }),
+    ).toEqual({
+      ok: false,
+      errors: ['pin.setId: model set "Empty" has no models — add a model first'],
+    })
+    expect(
+      await handlers["session-pin.set"]?.({
+        sessionID: "s1",
+        pin: { kind: "set", setId: "missing" },
+      }),
+    ).toEqual({ ok: false, errors: ['pin.setId: no model set "missing"'] })
+    const pinSet = (await handlers["session-pin.set"]?.({
+      sessionID: "s1",
+      pin: { kind: "set", setId: "standard" },
+    })) as { ok: boolean }
+    expect(pinSet.ok).toBe(true)
+    expect((await handlers["session-pin.get"]?.({ sessionID: "s1" })) as { pin: unknown }).toEqual({
+      pin: { kind: "set", setId: "standard" },
+    })
   })
 })
 
@@ -789,7 +965,7 @@ describe("plugin entry: change events (ADP-036/044)", () => {
 
   async function boot() {
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const emitted: unknown[][] = []
     const addedCommands: unknown[] = []
     let handlers: Record<string, Handler> = {}
@@ -814,26 +990,30 @@ describe("plugin entry: change events (ADP-036/044)", () => {
     const { emitted, handlers, command } = await boot()
     await handlers["settings.set"]?.({ mode: "observe" })
     await handlers["session-mode.set"]?.({ sessionID: "s1", mode: "off" })
-    await handlers["route-request.set"]?.({
+    await handlers["session-pin.set"]?.({
       sessionID: "s1",
-      route: { kind: "tier", tier: "quick" },
+      pin: { kind: "set", setId: "standard" },
     })
     expect(emitted).toEqual([
-      ["settings-changed", { version: 2 }],
+      ["settings-changed", { version: 3 }],
       ["session-mode-changed", { sessionID: "s1" }],
-      ["route-request-changed", { sessionID: "s1" }],
+      ["session-pin-changed", { sessionID: "s1" }],
     ])
     // The web command is another writer: open TUI/GUI views must refresh too.
     emitted.length = 0
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive active" } })
-    expect(emitted).toEqual([["settings-changed", { version: 2 }]])
+    expect(emitted).toEqual([["settings-changed", { version: 3 }]])
     // Rejected writes and reads announce nothing.
     emitted.length = 0
     await handlers["settings.set"]?.({ mode: "bogus" })
     await handlers["session-mode.set"]?.({ sessionID: "", mode: "off" })
-    await handlers["route-request.set"]?.({
+    await handlers["session-pin.set"]?.({
       sessionID: "s1",
-      route: { kind: "tier", tier: "bogus" },
+      pin: { kind: "set", setId: "missing" },
+    })
+    await handlers["session-pin.set"]?.({
+      sessionID: "s1",
+      pin: { kind: "set", setId: "Not A Slug" },
     })
     await command.execute({ sessionID: "s1", prompt: { text: "/web-adaptive banana" } })
     await handlers["settings.get"]?.(undefined)
@@ -851,13 +1031,22 @@ describe("plugin entry: change events (ADP-036/044)", () => {
       errors: ["mode must be one of off, observe, active or null"],
     })
     expect(
-      await handlers["route-request.set"]?.({
+      await handlers["session-pin.set"]?.({
         sessionID: "s1",
-        route: { kind: "tier", tier: "bogus" },
+        pin: { kind: "set", setId: "missing" },
       }),
     ).toEqual({
       ok: false,
-      errors: ["route.tier must be one of quick, standard, advanced"],
+      errors: ['pin.setId: no model set "missing"'],
+    })
+    expect(
+      await handlers["session-pin.set"]?.({
+        sessionID: "s1",
+        pin: { kind: "other" },
+      }),
+    ).toEqual({
+      ok: false,
+      errors: ["pin must be off, a model pin, or a set pin"],
     })
   })
 })
@@ -866,7 +1055,7 @@ describe("prompt hook through the entry", () => {
   it("routes the prompt report into admission (switch + receipt at prompt time)", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
-    seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
+    seedSettings(storage, "active", [coreRef("prov", "a")])
     const events = fakeEvents()
     const cleanup = (await adaptivePlugin.setup(
       fakeContext({ storage, session, events }),

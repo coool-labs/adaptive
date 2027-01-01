@@ -9,7 +9,7 @@
  * disk never diverge.
  */
 import { boundDecision, boundText } from "./bound.js"
-import { isRouteRef } from "../../routing/tier-policy/types.js"
+import { isRouteRef } from "../../routing/set-policy/types.js"
 import { parseReceiptsPayload } from "./parse.js"
 import { MAX_RECEIPTS, RECEIPTS_VERSION } from "./types.js"
 import type {
@@ -72,7 +72,7 @@ export class ReceiptStore {
     // persisting one would break the "what is written is what comes back"
     // invariant. Throw instead; the wiring layer fail-open-catches.
     if (input.route !== undefined && !isRouteRef(input.route)) {
-      throw new Error("invalid receipt: route must be a tier or model-set reference")
+      throw new Error("invalid receipt: route must be a model-set reference")
     }
     const id = this.#counter + 1
     const receipt: Receipt = {

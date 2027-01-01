@@ -97,11 +97,7 @@ describe("duplicate plugin instances admit one prompt once", () => {
     const { sessions, supervisors, holder } = instances(2)
     await Promise.all(supervisors.map((supervisor) => supervisor.settings()))
     // A third view publishes an owned continuation before the host prompt.
-    processLedger(holder).noteContinuation(
-      "s1",
-      { route: { kind: "tier", tier: "standard" } },
-      1000,
-    )
+    processLedger(holder).noteContinuation("s1", { route: { kind: "set", id: "standard" } }, 1000)
 
     const prompt = { kind: "prompt", sessionID: "s1", messageID: "msg_3" } as const
     for (const supervisor of supervisors) await supervisor.handleReport(prompt)

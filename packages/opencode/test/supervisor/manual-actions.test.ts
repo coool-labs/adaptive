@@ -2,7 +2,7 @@
  * Manual controls at their edges (ADP-024/028/062): the user's explicit
  * resume, cancel and reset actions on state that moved under them.
  */
-// covers: ["ADP-024", "ADP-028", "ADP-062"]
+// covers: ["ADP-024", "ADP-028", "ADP-062", "ADP-070", "ADP-073"]
 import { describe, expect, it } from "vitest"
 
 import { ResourceHealthRegistry } from "@coool/adaptive-core/health/index"
@@ -16,7 +16,9 @@ import {
   FakeSupervisorSession,
   flush,
   makeSupervisor,
+  modelSet,
   settingsJSON,
+  settingsV3JSON,
   storedParked,
 } from "./helpers.js"
 import { wireRef } from "../adapters/opencode/helpers.js"
@@ -119,8 +121,9 @@ describe("manual health reset", () => {
     expect(parseHealthPayload(storage.data.get(HEALTH_KEY)).map((record) => record.key)).toEqual([
       { providerID: "prov", modelID: B.id },
     ])
-    const tiers = (await supervisor.status()).tiers.standard
-    expect(tiers.map((entry) => [entry.ref.id, entry.health])).toEqual([
+    const resources =
+      (await supervisor.status()).sets.find((set) => set.id === "standard")?.resources ?? []
+    expect(resources.map((entry) => [entry.ref.id, entry.health])).toEqual([
       ["a", "healthy"],
       ["b", "quota_exhausted"],
     ])
@@ -153,10 +156,20 @@ describe("user intent against parked work (ADP-024/028)", () => {
     supervisor.dispose()
   })
 
-  it("work parked under a tier the user later emptied is held, not resumed, dropped or woken", async () => {
+  it("work parked under a set the user later emptied is held, not resumed, dropped or woken", async () => {
     const storage = activeStorage()
     seedParked(storage, parkRecord("s1#1", "s1"))
-    storage.data.set(SETTINGS_KEY, settingsJSON("active", { quick: [wireRef("prov", "a")] }))
+    storage.data.set(
+      SETTINGS_KEY,
+      settingsV3JSON({
+        mode: "active",
+        sets: [
+          modelSet("quick", [wireRef("prov", "a")], { label: "Quick" }),
+          modelSet("standard", [], { label: "Standard" }),
+        ],
+        defaultSetId: "standard",
+      }),
+    )
     const scheduler = new FakeScheduler()
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session, scheduler })
@@ -169,9 +182,12 @@ describe("user intent against parked work (ADP-024/028)", () => {
     const status = await supervisor.status()
     expect(status.parked).toBe(1)
     expect(status.waiting).toEqual([])
-    // Configuring the tier again makes the held work due without losing it.
+    // Configuring the set again makes the held work due without losing it.
     await supervisor.updateSettings({
-      tiers: { quick: [], standard: [A], advanced: [] },
+      sets: [
+        modelSet("quick", [wireRef("prov", "a")], { label: "Quick" }),
+        modelSet("standard", [A], { label: "Standard" }),
+      ],
     })
     expect(scheduler.pending()).toHaveLength(1)
     supervisor.dispose()

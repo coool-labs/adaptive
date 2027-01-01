@@ -1,4 +1,4 @@
-// covers: ["ADP-048", "ADP-057", "ADP-064"]
+// covers: ["ADP-048", "ADP-057", "ADP-064", "ADP-072", "ADP-074"]
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"

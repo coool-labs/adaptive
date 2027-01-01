@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// covers: ["ADP-066", "ADP-067"]
+// covers: ["ADP-066", "ADP-067", "ADP-069", "ADP-071"]
 // The TUI has no host text prompt, so the view renders a custom single-line
 // <input> dialog (src/tui.tsx input()). These tests drive the real dialog
 // render (solid-dom mounts the JSX tree) and submit typed text through the
@@ -10,11 +10,7 @@ import { render } from "solid-js/web"
 
 import tuiPlugin from "../../../src/tui.js"
 import { fakeTuiContext } from "../../tui/fake-context.js"
-import { settingsJSON } from "../../supervisor/helpers.js"
-
-function observedSettings(extra: Record<string, unknown> = {}): unknown {
-  return { ...settingsJSON("active"), inviteDismissed: true, ...extra }
-}
+import { set, setStatus, settings, status } from "../../tui/fixtures.js"
 
 /**
  * The terminal host calls the input element's `onInput` with the typed string
@@ -92,13 +88,13 @@ describe("tui model-set name prompt", () => {
   it("creates a set from text typed into the input dialog", async () => {
     const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings(),
+      settings: settings("active", { sets: [], defaultSetId: null }),
       clientPatches: patches,
     })
     await tuiPlugin.setup(context)
     const run = commandRun(layers)
-    // models -> New model set -> exit Models -> exit the main menu
-    dialogs.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+    // models -> New model set -> exit set editor -> exit Models -> main
+    dialogs.selectQueue.push("models", { kind: "new-set" }, undefined, undefined, undefined)
     run()
     await tick()
 
@@ -117,26 +113,51 @@ describe("tui model-set name prompt", () => {
     show.onClose?.()
     await tick()
 
-    expect(patches).toEqual([{ sets: [{ id: "opus-only", label: "Opus only", resources: [] }] }])
+    // The optional description prompt is backed out of: the set is still created.
+    const description = dialogs.shows.at(-1)
+    if (description === undefined || description === show) {
+      throw new Error("the description prompt did not open")
+    }
+    const descriptionDialog = mountedView({ render: description.render })
+    expect(descriptionDialog.container.textContent).toContain("Set description")
+    description.onClose?.()
+    await tick()
+
+    expect(patches).toEqual([
+      {
+        sets: [
+          {
+            id: "opus-only",
+            label: "Opus only",
+            description: "",
+            models: [],
+            agentSelectable: true,
+          },
+        ],
+      },
+    ])
+    descriptionDialog.dispose()
     dialog.dispose()
   })
 
   it("renames a set with the existing label prefilled and keeps the id stable", async () => {
     const patches: Record<string, unknown>[] = []
-    const set = { id: "opus-only", label: "Opus only", resources: [] as unknown[] }
+    const existing = set("opus-only", "Opus only", [], {
+      description: "Hard",
+      agentSelectable: false,
+    })
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings({ sets: [set] }),
+      settings: settings("active", { sets: [existing], defaultSetId: null }),
       clientPatches: patches,
-      status: {
+      status: status({
         mode: "active",
-        pin: null,
-        tiers: { quick: [], standard: [], advanced: [] },
-        sets: [{ ...set, exists: true }],
-        parked: 0,
-        waiting: [],
-        held: [],
-        receipts: 0,
-      },
+        sets: [
+          setStatus("opus-only", "Opus only", [], {
+            description: "Hard",
+            agentSelectable: false,
+          }),
+        ],
+      }),
     })
     await tuiPlugin.setup(context)
     const run = commandRun(layers)
@@ -164,19 +185,31 @@ describe("tui model-set name prompt", () => {
     dialog.submit()
     await tick()
 
-    expect(patches).toEqual([{ sets: [{ id: "opus-only", label: "Opus Prime", resources: [] }] }])
+    expect(patches).toEqual([
+      {
+        sets: [
+          {
+            id: "opus-only",
+            label: "Opus Prime",
+            description: "Hard",
+            models: [],
+            agentSelectable: false,
+          },
+        ],
+      },
+    ])
     dialog.dispose()
   })
 
   it("treats closing the input dialog as cancelling the step", async () => {
     const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings(),
+      settings: settings("active", { sets: [], defaultSetId: null }),
       clientPatches: patches,
     })
     await tuiPlugin.setup(context)
     const run = commandRun(layers)
-    dialogs.selectQueue.push("models", { kind: "new-set" }, undefined, undefined)
+    dialogs.selectQueue.push("models", { kind: "new-set" }, undefined, undefined, undefined)
     run()
     await tick()
 

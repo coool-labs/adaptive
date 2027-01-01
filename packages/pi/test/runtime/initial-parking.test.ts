@@ -55,11 +55,11 @@ async function withParkedSession(
           ...defaultSettings(),
           mode: "active",
           inviteDismissed: true,
-          tiers: {
-            quick: [],
-            standard: [{ providerID: "initial-park-faux", id: "local" }],
-            advanced: [],
-          },
+          sets: defaultSettings().sets.map((set) =>
+            set.id === "standard"
+              ? { ...set, models: [{ providerID: "initial-park-faux", id: "local" }] }
+              : set,
+          ),
         }),
       capabilities: () =>
         Promise.resolve([{ providerID: "initial-park-faux", id: "local", tools: true }]),
@@ -225,13 +225,13 @@ it("closes and reopens an initial park before its deadline, then wakes once with
           ),
       ).toContainEqual({
         version: 1,
-        text: "standard resumed · retrying parked work",
+        text: "set standard resumed · retrying parked work",
       })
       expect(requests).toHaveLength(1)
-      expect(requests[0]).not.toContain("standard resumed · retrying parked work")
+      expect(requests[0]).not.toContain("set standard resumed · retrying parked work")
       expect(
         JSON.stringify(session.sessionManager.buildSessionProjection().messages),
-      ).not.toContain("standard resumed · retrying parked work")
+      ).not.toContain("set standard resumed · retrying parked work")
       expect(userPrompts(session.sessionManager)).toHaveLength(1)
       expect(
         session.sessionManager
@@ -252,7 +252,7 @@ it("closes and reopens an initial park before its deadline, then wakes once with
       ])
       await session.prompt("FOLLOWUP_AFTER_RESUMED_NOTE")
       expect(requests).toHaveLength(2)
-      expect(requests[1]).not.toContain("standard resumed · retrying parked work")
+      expect(requests[1]).not.toContain("set standard resumed · retrying parked work")
     } finally {
       await h.close(session)
     }

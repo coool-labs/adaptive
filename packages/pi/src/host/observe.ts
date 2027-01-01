@@ -4,7 +4,6 @@ import type { Api, Model } from "@earendil-works/pi-ai"
 import { convertToLlm } from "@earendil-works/pi-coding-agent"
 import { forMode } from "@coool/adaptive-core/routing/scheduler/mode"
 import type { Decision } from "@coool/adaptive-core/routing/scheduler/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import { logFailOpen } from "@coool/adaptive-core/log"
 import { readPreferences } from "../preferences.js"
 import { recordReceipt } from "../receipts.js"
@@ -21,7 +20,7 @@ interface ObserveContext extends RouteContext {
 }
 
 type ObserveFeedback =
-  { readonly kind: "observing"; readonly tier: TierName } | { readonly kind: "degraded" }
+  { readonly kind: "observing"; readonly set: string } | { readonly kind: "degraded" }
 
 /** The last decision a transcript note was written for, across handlers. */
 export interface NoteTracker {
@@ -84,22 +83,24 @@ export function observeInput(
         },
       )
       const chosen = await prepared.choose()
+      const set =
+        prepared.plan.route?.id ?? (prepared.plan.routing.kind === "pin" ? "pinned" : "default")
       if (status.degraded) report({ kind: "degraded" })
-      else report({ kind: "observing", tier: prepared.plan.tier })
+      else report({ kind: "observing", set })
       const decision = forMode(chosen.decision, "observe")
       const session = ctx.sessionManager.getSessionId?.()
       if (session !== undefined) {
         const receipt = await recordReceipt(sources.receipts, {
           at: sources.health.clock(),
           sessionID: session,
-          route: { kind: "tier", tier: prepared.plan.tier },
+          ...(prepared.plan.route === undefined ? {} : { route: prepared.plan.route }),
           decision,
         })
         const { verbosity } = await readPreferences(sources.preferences)
         if (shouldWriteNote(verbosity, decision, tracker.last)) {
           const note: AdaptiveNote = {
             version: 1,
-            text: decisionNote(decision, prepared.plan.tier),
+            text: decisionNote(decision, set),
             receiptID: receipt.id,
           }
           appendNote(pi, note)

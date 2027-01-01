@@ -4,7 +4,7 @@ import type { ModelInfo } from "@opencode/client"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import type { Route } from "@opencode/plugin/tui/context"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 
 export interface DialogRecord {
   selects: {
@@ -57,11 +57,11 @@ export function fakeTuiContext(options: {
   failSessionModeGet?: boolean
   /** Records every session-mode.set call for assertions. */
   sessionModePatches?: { sessionID: string; mode: OperatingMode | null }[]
-  /** The route request the fake rpc serves (null = follows the routing ladder). */
-  routeRequest?: RouteRef | null
-  failRouteRequestGet?: boolean
-  /** Records every route-request.set call for assertions. */
-  routeRequestPatches?: { sessionID: string; route: RouteRef | null }[]
+  /** The session pin the fake rpc serves (off when absent). */
+  sessionPin?: Pin
+  failSessionPinGet?: boolean
+  /** Records every session-pin.set call for assertions. */
+  sessionPinPatches?: { sessionID: string; pin: Pin }[]
   /** Receipts the fake rpc serves for receipts.list (empty when absent). */
   receipts?: unknown[]
   /** The TUI location the context carries (location-less when absent). */
@@ -79,7 +79,7 @@ export function fakeTuiContext(options: {
     eventDisposals: number
     settingsGets: number
     sessionModeGets: number
-    routeRequestGets: number
+    sessionPinGets: number
     statusGets: number
   }
 } {
@@ -104,7 +104,7 @@ export function fakeTuiContext(options: {
     eventDisposals: 0,
     settingsGets: 0,
     sessionModeGets: 0,
-    routeRequestGets: 0,
+    sessionPinGets: 0,
     statusGets: 0,
   }
   const select = (spec: {
@@ -159,7 +159,7 @@ export function fakeTuiContext(options: {
     return Promise.resolve(next as never)
   }
   const sessionModePatches = options.sessionModePatches ?? []
-  const routeRequestPatches = options.routeRequestPatches ?? []
+  const sessionPinPatches = options.sessionPinPatches ?? []
   const rpcCalls = options.rpcCalls ?? []
   // Wraps every rpc method so tests can assert the call options (the TUI
   // location) each request carried; `events` passes through untouched.
@@ -199,8 +199,8 @@ export function fakeTuiContext(options: {
               : Promise.resolve(
                   options.status ?? {
                     mode: "observe",
-                    pin: null,
-                    tiers: { quick: [], standard: [], advanced: [] },
+                    pin: { kind: "off" },
+                    defaultSetId: null,
                     sets: [],
                     parked: 0,
                     waiting: [],
@@ -224,14 +224,17 @@ export function fakeTuiContext(options: {
             sessionModePatches.push(input)
             return Promise.resolve({ ok: true })
           },
-          "route-request.get": (input: { sessionID: string }) => {
-            counts.routeRequestGets += 1
-            return options.failRouteRequestGet
+          "session-pin.get": (input: { sessionID: string }) => {
+            counts.sessionPinGets += 1
+            return options.failSessionPinGet
               ? Promise.reject(new Error("boom"))
-              : Promise.resolve({ route: options.routeRequest ?? null, sessionID: input.sessionID })
+              : Promise.resolve({
+                  pin: options.sessionPin ?? { kind: "off" },
+                  sessionID: input.sessionID,
+                })
           },
-          "route-request.set": (input: { sessionID: string; route: RouteRef | null }) => {
-            routeRequestPatches.push(input)
+          "session-pin.set": (input: { sessionID: string; pin: Pin }) => {
+            sessionPinPatches.push(input)
             return Promise.resolve({ ok: true })
           },
           events: {

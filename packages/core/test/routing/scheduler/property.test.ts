@@ -1,29 +1,16 @@
 /**
- * Scheduler property suite (ADP-038): the scheduling invariants hold over
+ * Scheduler property suite (ADP-038): scheduling invariants hold over
  * arbitrary inputs. Oracles come from ./helpers.js, written independently
- * from the implementation. Manual sets ride the same candidate scan as tiers
- * without inheriting any capability-ladder behavior (ADP-066).
+ * from the implementation.
  */
-// covers: ["ADP-002", "ADP-011", "ADP-013", "ADP-015", "ADP-017", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-029", "ADP-038", "ADP-066"]
+// covers: ["ADP-011", "ADP-013", "ADP-015", "ADP-017", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-029", "ADP-038", "ADP-069", "ADP-073"]
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 import { checkCompatibility } from "../../../src/routing/compatibility/gate.js"
 import type { CandidateModel } from "../../../src/routing/compatibility/types.js"
-import { nextTier, TIERS } from "../../../src/routing/tier-policy/types.js"
-import type { RouteRef, TierName } from "../../../src/routing/tier-policy/types.js"
-import {
-  admit,
-  ESCALATION_EVIDENCE_KINDS,
-  forMode,
-  planEscalation,
-  schedulerHealthKey,
-} from "../../../src/routing/scheduler/index.js"
-import type {
-  AdmissionDecision,
-  Decision,
-  EscalationInput,
-  SchedulerInput,
-} from "../../../src/routing/scheduler/index.js"
+import type { RoutingDecision } from "../../../src/routing/set-policy/types.js"
+import { admit, forMode, schedulerHealthKey } from "../../../src/routing/scheduler/index.js"
+import type { Decision, SchedulerInput } from "../../../src/routing/scheduler/index.js"
 import { sameModelRef, type ModelRef } from "../../../src/routing/work-unit/types.js"
 import type { Assessment } from "../../../src/health/resource-health/types.js"
 import type { CapacitySignals } from "../../../src/health/capacity/types.js"
@@ -33,7 +20,6 @@ import {
   inputOf,
   modelRefArb,
   oracleBucket,
-  oracleEscalationRung,
   oracleRoutedAdmission,
   refIdentity,
   setIdArb,
@@ -76,48 +62,31 @@ function inputFrom(
   })
 }
 
-/** The route the scheduler was required to follow, or undefined for a pin. */
-function requiredRoute(routing: SchedulerInput["routing"]): RouteRef | undefined {
-  if (routing.kind === "tier") return { kind: "tier", tier: routing.tier }
-  if (routing.kind === "set") return { kind: "set", id: routing.id }
-  return undefined
-}
-
 /** Shared invariant checks over any admission decision. */
 function checkInvariants(
   input: SchedulerInput,
   decision: Decision,
   routing: "routed" | "pin",
 ): void {
-  // Availability failures never escalate capability: admission never escalates.
-  expect(decision.kind).not.toBe("escalate")
   if (decision.kind === "apply") {
     const entry = entryFor(input.inventory, decision.model)
     expect(entry).toBeDefined()
     if (entry !== undefined) {
       expect(checkCompatibility(entry, input.demand).compatible).toBe(true)
     }
-    const key = schedulerHealthKey(decision.model)
-    const bucket = oracleBucket(input.health[key], input.capacity[key])
-    expect(["ready", "probe", "draining"]).toContain(bucket.kind)
     if (routing === "routed") {
-      // No silent downward capability shift: the applied model belongs to the
-      // required route's configured list, and the decision names that route.
+      const key = schedulerHealthKey(decision.model)
+      const bucket = oracleBucket(input.health[key], input.capacity[key])
+      expect(["ready", "probe", "draining"]).toContain(bucket.kind)
       expect(input.candidates.some((r) => sameModelRef(r, decision.model))).toBe(true)
-      expect(decision.route).toEqual(requiredRoute(input.routing))
-      // Draining is never chosen while an equivalent healthy resource exists.
-      // "Equivalent" means present in inventory AND gate-compatible — the
-      // oracle must apply the same gate admit does, or an incompatible
-      // candidate without health data would count as a ready alternative.
+      if (input.routing.kind === "set") {
+        expect(decision.route).toEqual({ kind: "set", id: input.routing.id })
+      }
       if (decision.reason === "draining") {
         const anyReady = input.candidates.some((r) => {
           const entry = entryFor(input.inventory, r)
-          if (entry === undefined) {
-            return false
-          }
-          if (!checkCompatibility(entry, input.demand).compatible) {
-            return false
-          }
+          if (entry === undefined) return false
+          if (!checkCompatibility(entry, input.demand).compatible) return false
           return (
             oracleBucket(input.health[schedulerHealthKey(r)], input.capacity[schedulerHealthKey(r)])
               .kind === "ready"
@@ -126,24 +95,23 @@ function checkInvariants(
         expect(anyReady).toBe(false)
       }
     } else {
-      // User pin wins: an applied pin decision is exactly the pin.
       expect(input.routing.kind).toBe("pin")
       if (input.routing.kind === "pin") {
         expect(sameModelRef(decision.model, input.routing.model)).toBe(true)
+        expect(decision.route).toBeUndefined()
       }
     }
   }
-  if (decision.kind === "park" && routing === "routed" && input.candidates.length > 0) {
-    // Parking means nothing usable — every candidate is unverifiable,
-    // incompatible, or hard-skipped.
+  if (
+    decision.kind === "park" &&
+    routing === "routed" &&
+    input.routing.kind === "set" &&
+    input.candidates.length > 0
+  ) {
     for (const r of input.candidates) {
       const entry = entryFor(input.inventory, r)
-      if (entry === undefined) {
-        continue
-      }
-      if (!checkCompatibility(entry, input.demand).compatible) {
-        continue
-      }
+      if (entry === undefined) continue
+      if (!checkCompatibility(entry, input.demand).compatible) continue
       const bucket = oracleBucket(
         input.health[schedulerHealthKey(r)],
         input.capacity[schedulerHealthKey(r)],
@@ -151,9 +119,7 @@ function checkInvariants(
       expect(bucket.kind).toBe("skip")
     }
   }
-  // Determinism.
   expect(admit(input)).toEqual(decision)
-  // Observe and Control produce identical decisions (ADP-038).
   expect(forMode(decision, "active")).toBe(decision)
   const observed = forMode(decision, "observe")
   expect(observed.kind).toBe("observe-only")
@@ -168,94 +134,69 @@ const poolArb = fc.uniqueArray(generatedCandidateArb, {
   selector: (g) => refIdentity(g.ref),
 })
 
-describe("admit properties — tier routing", () => {
-  it("holds every scheduling invariant over arbitrary tier inputs", () => {
-    const prop = fc.property(
-      poolArb,
-      demandArb,
-      fc.constantFrom(...TIERS),
-      fc.boolean(),
-      (pool, demand, tier, withDefer) => {
-        const routing = withDefer
-          ? ({
-              kind: "defer",
-              route: { kind: "tier", tier },
-              reason: "tier-not-configured",
-            } as const)
-          : ({ kind: "tier", tier, source: "default" } as const)
-        const input = inputFrom(pool, { routing, demand })
-        checkInvariants(input, admit(input), "routed")
-      },
-    )
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
-  })
+const routingArb: fc.Arbitrary<RoutingDecision> = fc.oneof(
+  setIdArb.map((id): RoutingDecision => ({ kind: "set", id, source: "default" })),
+  fc.constantFrom<RoutingDecision>(
+    { kind: "defer", reason: "no-default" },
+    { kind: "defer", reason: "default-missing" },
+    { kind: "defer", reason: "default-empty" },
+    { kind: "broken-pin", scope: "global", setId: "gone", reason: "missing" },
+    { kind: "broken-pin", scope: "session", setId: "empty", reason: "empty" },
+  ),
+)
 
-  it("matches the independent candidate-scan oracle for arbitrary tier inputs", () => {
-    const prop = fc.property(
-      poolArb,
-      demandArb,
-      fc.constantFrom(...TIERS),
-      (pool, demand, tier) => {
-        const input = inputFrom(pool, {
-          routing: { kind: "tier", tier, source: "default" },
-          demand,
-        })
-        expect(admit(input)).toEqual(oracleRoutedAdmission(input))
-      },
-    )
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
-  })
-})
-
-describe("admit properties — manual set routing (ADP-066)", () => {
+describe("admit properties — set routing", () => {
   it("holds every scheduling invariant over arbitrary set inputs", () => {
     const prop = fc.property(poolArb, demandArb, setIdArb, (pool, demand, id) => {
       const input = inputFrom(pool, {
-        routing: { kind: "set", id, source: "set-request" },
+        routing: { kind: "set", id, source: "agent-selection" },
         demand,
       })
       const decision = admit(input)
       checkInvariants(input, decision, "routed")
       if (decision.kind === "apply") {
-        // The decision carries the manual set it ran on, never a tier.
         expect(decision.route).toEqual({ kind: "set", id })
       }
     })
     expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
   })
 
-  it("selects through the same candidate scan as a tier (route differs, nothing else)", () => {
+  it("matches the independent candidate-scan oracle for arbitrary set inputs", () => {
+    const prop = fc.property(poolArb, demandArb, setIdArb, (pool, demand, id) => {
+      const input = inputFrom(pool, {
+        routing: { kind: "set", id, source: "global-pin" },
+        demand,
+      })
+      expect(admit(input)).toEqual(oracleRoutedAdmission(input))
+    })
+    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
+  })
+
+  it("handles every defer and broken-pin routing reason", () => {
     const prop = fc.property(
       poolArb,
       demandArb,
-      setIdArb,
-      fc.constantFrom<TierName>("quick", "standard", "advanced"),
-      (pool, demand, id, tier) => {
-        const tierInput = inputFrom(pool, {
-          routing: { kind: "tier", tier, source: "default" },
-          demand,
-        })
-        const setInput = inputFrom(pool, {
-          routing: { kind: "set", id, source: "set-request" },
-          demand,
-        })
-        const tierDecision: AdmissionDecision = admit(tierInput)
-        const setDecision: AdmissionDecision = admit(setInput)
-        expect(setDecision.kind).toBe(tierDecision.kind)
-        if (tierDecision.kind === "apply" && setDecision.kind === "apply") {
-          expect(setDecision.model).toEqual(tierDecision.model)
-          expect(setDecision.reason).toBe(tierDecision.reason)
-          expect(setDecision.evidence).toEqual(tierDecision.evidence)
-          expect(tierDecision.route).toEqual({ kind: "tier", tier })
-          expect(setDecision.route).toEqual({ kind: "set", id })
-        } else {
-          // Park reasons and details are route-independent: the same scan
-          // finds the same blockers for a tier and a set.
-          expect(setDecision).toEqual(tierDecision)
+      routingArb.filter((r) => r.kind !== "set"),
+      (pool, demand, routing) => {
+        const input = inputFrom(pool, { routing, demand })
+        const decision = admit(input)
+        if (routing.kind === "defer") {
+          expect(decision).toEqual({
+            kind: "defer",
+            reason: "routing-defer",
+            detail: routing.reason,
+          })
+        } else if (routing.kind === "broken-pin") {
+          expect(decision).toEqual({
+            kind: "park",
+            reason: "broken-pin",
+            detail: `${routing.scope} pin set "${routing.setId}" is ${routing.reason}`,
+          })
         }
+        checkInvariants(input, decision, "routed")
       },
     )
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
+    expect(fc.check(prop, { numRuns: 200 }).failed).toBe(false)
   })
 })
 
@@ -272,123 +213,21 @@ describe("admit properties — pin routing", () => {
         const input = inputFrom(pool, { routing: { kind: "pin", model: pin }, demand })
         const decision = admit(input)
         if (decision.kind === "apply") {
-          // Pin wins: an applied pin decision is exactly the pin.
           expect(sameModelRef(decision.model, pin)).toBe(true)
+          expect(decision.reason).toBe("pin")
+          expect(decision.evidence).toEqual({ skipped: [] })
         } else {
           const entry = entryFor(input.inventory, pin)
           if (entry === undefined) {
             expect(decision).toEqual({ kind: "defer", reason: "pin-unverifiable" })
-          } else if (!checkCompatibility(entry, input.demand).compatible) {
-            expect(decision.kind).toBe("defer")
-            expect(decision.reason).toBe("pin-incompatible")
           } else {
-            expect(decision.kind).toBe("park")
-            expect(decision.reason).toBe("pin-blocked")
+            expect(checkCompatibility(entry, input.demand).compatible).toBe(false)
+            expect(decision).toMatchObject({ kind: "defer", reason: "pin-incompatible" })
           }
         }
         checkInvariants(input, decision, "pin")
       },
     )
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
-  })
-})
-
-describe("escalation properties — a manual set has no rung (ADP-066)", () => {
-  it("a set route is never an escalation source or target", () => {
-    const prop = fc.property(
-      setIdArb,
-      fc.constantFrom(...TIERS),
-      fc.nat(3),
-      (setId, tier, extra) => {
-        // A manual set is flat: the ladder has no rung behind it.
-        expect(oracleEscalationRung({ kind: "set", id: setId })).toBeUndefined()
-        const target = { providerID: "p", id: `next-${tier}` }
-        const plan = planEscalation({
-          currentModel: { providerID: "p", id: "current" },
-          currentTier: tier,
-          nextTierResources: [target],
-          evidence: [{ kind: "repeated-failure", detail: "structured" }],
-          budget: { used: 0, max: extra + 1 },
-        })
-        if (plan.kind !== "escalate") {
-          // Only the ladder's ceiling refuses with valid budget and evidence.
-          expect(plan).toEqual({ kind: "defer", reason: "escalation-ceiling" })
-          return
-        }
-        // Escalation names the next tier rung and its first configured
-        // resource; the decision carries no route, so it can never select a
-        // manual set.
-        expect(plan.tier).toBe(nextTier(tier))
-        expect(plan.target).toEqual(target)
-        expect(TIERS).toContain(plan.tier)
-        expect(Object.hasOwn(plan, "route")).toBe(false)
-      },
-    )
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
-  })
-})
-
-describe("planEscalation properties", () => {
-  function escalationArb(): fc.Arbitrary<EscalationInput> {
-    return fc
-      .record({
-        tier: fc.constantFrom(...TIERS),
-        budgetMax: fc.nat(6),
-        kind: fc.constantFrom(...ESCALATION_EVIDENCE_KINDS),
-        nextResources: fc.array(modelRefArb, { maxLength: 3 }),
-      })
-      .map(({ tier, budgetMax, kind, nextResources }): EscalationInput => ({
-        currentModel: { providerID: "p", id: "m" },
-        currentTier: tier,
-        nextTierResources: nextResources,
-        evidence: [{ kind, detail: "structured evidence" }],
-        budget: { used: 0, max: budgetMax },
-      }))
-  }
-
-  it("only escalates strictly upward with bounded evidence and budget", () => {
-    const prop = fc.property(escalationArb(), (input) => {
-      const decision = planEscalation(input)
-      if (decision.kind !== "escalate") {
-        expect(decision.kind).toBe("defer")
-        return
-      }
-      expect(decision.evidence.length).toBeLessThanOrEqual(4)
-      expect(decision.budgetRemaining).toBe(input.budget.max - input.budget.used - 1)
-      expect(decision.budgetRemaining).toBeGreaterThanOrEqual(0)
-      // Next tier, first configured resource in user order.
-      expect(decision.tier).toBe(nextTier(input.currentTier))
-      expect(input.currentTier).not.toBe("advanced")
-      const first = input.nextTierResources[0]
-      expect(first).toBeDefined()
-      expect(decision.target).toEqual(first)
-    })
-    expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
-  })
-
-  it("terminates within the budget across chained steps", () => {
-    const prop = fc.property(escalationArb(), (start) => {
-      let used = 0
-      let tier = start.currentTier
-      let steps = 0
-      for (;;) {
-        const decision = planEscalation({
-          currentModel: { providerID: "p", id: "m" },
-          currentTier: tier,
-          nextTierResources: [{ providerID: "next", id: "resource" }],
-          evidence: [{ kind: "repeated-failure", detail: "structured" }],
-          budget: { used, max: start.budget.max },
-        })
-        if (decision.kind !== "escalate") {
-          break
-        }
-        steps += 1
-        used += 1
-        tier = decision.tier
-        expect(used).toBeLessThanOrEqual(start.budget.max)
-      }
-      expect(steps).toBeLessThanOrEqual(start.budget.max)
-    })
     expect(fc.check(prop, { numRuns: 300 }).failed).toBe(false)
   })
 })

@@ -1,15 +1,14 @@
 import { stripVTControlCharacters } from "node:util"
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import { logFailOpen } from "@coool/adaptive-core/log"
 
 export type RoutingStatus =
   | {
-      readonly kind: "routing" | "recovering" | "escalated"
-      readonly tier: TierName
+      readonly kind: "routing" | "recovering"
+      readonly set: string
       readonly model: string
     }
-  | { readonly kind: "observing"; readonly tier: TierName }
+  | { readonly kind: "observing"; readonly set: string }
   | { readonly kind: "degraded" | "setup" }
 
 interface StatusContext {
@@ -22,9 +21,9 @@ export interface RoutingFeedback {
   dispatched(
     model: { readonly id: string },
     info: {
-      readonly tier: TierName
+      readonly set: string
       readonly retry: boolean
-      readonly state: { readonly escalations: number; readonly restarts: number } | undefined
+      readonly state: { readonly restarts: number } | undefined
     },
   ): void
 }
@@ -32,17 +31,15 @@ export interface RoutingFeedback {
 function statusText(state: RoutingStatus): string {
   switch (state.kind) {
     case "routing":
-      return `${state.tier} | ${state.model}`
+      return `${state.set} | ${state.model}`
     case "recovering":
-      return `Recovering ${state.tier} | ${state.model}`
-    case "escalated":
-      return `Escalated ${state.tier} | ${state.model}`
+      return `Recovering ${state.set} | ${state.model}`
     case "observing":
-      return `Observing | would use ${state.tier}`
+      return `Observing | would use ${state.set}`
     case "degraded":
       return "Adaptive degraded | /adaptive doctor"
     case "setup":
-      return "Adaptive: set up tiers | /adaptive"
+      return "Adaptive: set up model sets | /adaptive"
   }
 }
 
@@ -125,9 +122,9 @@ export function createStatusChip() {
         dispatched(
           model: { readonly id: string },
           info: {
-            readonly tier: TierName
+            readonly set: string
             readonly retry: boolean
-            readonly state: { readonly escalations: number; readonly restarts: number } | undefined
+            readonly state: { readonly restarts: number } | undefined
           },
         ): void {
           if (owned !== generation) return
@@ -136,12 +133,10 @@ export function createStatusChip() {
             show({ kind: "degraded" })
             return
           }
-          let kind: "routing" | "recovering" | "escalated" = "routing"
-          if (info.retry || (info.state?.restarts ?? 0) > 0) kind = "recovering"
-          else if ((info.state?.escalations ?? 0) > 0) kind = "escalated"
+          const recovering = info.retry || (info.state?.restarts ?? 0) > 0
           show({
-            kind,
-            tier: info.tier,
+            kind: recovering ? "recovering" : "routing",
+            set: info.set,
             model: model.id,
           })
         },

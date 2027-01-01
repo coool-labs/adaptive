@@ -60,7 +60,7 @@ export function assertWhole(
   from: string,
   label: string,
   /** Menu titles that end in an ellipsis by design ("opens another dialog"). */
-  titles: readonly string[] = ["Edit suggested tiers…"],
+  titles: readonly string[] = ["Edit model sets…"],
 ): void {
   const screen = lines(terminal)
   const start = screen.findIndex((line) => line.startsWith(from))

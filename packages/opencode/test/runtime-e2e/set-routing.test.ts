@@ -1,9 +1,8 @@
-// covers: ["ADP-002", "ADP-066", "ADP-067"]
+// covers: ["ADP-002", "ADP-066", "ADP-067", "ADP-069", "ADP-073", "ADP-074"]
 /**
- * Runtime E2E on a real OpenCode host: an explicit manual set steers one
- * session onto its own ordered resources, while a session with no route
- * request keeps the capability ladder — a set is never auto-selected
- * (ADP-066/067).
+ * Runtime E2E on a real OpenCode host: explicit set and model pins steer one
+ * session while an unpinned session follows the default set; clearing a pin
+ * restores the default; global pins outrank session pins (ADP-066/067/069/073).
  */
 import { afterAll, describe, expect, it } from "vitest"
 
@@ -14,13 +13,14 @@ import {
   MODELS,
   appliedModel,
   configureSets,
+  pinSession,
   poll,
   receipts,
   recovered,
-  routeSession,
+  sessionPinOf,
   setOf,
 } from "./sets.js"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 
 const hosts: StartedHost[] = []
 
@@ -34,87 +34,82 @@ const start = async (): Promise<StartedHost> => {
   return host
 }
 
-const routeRequestOf = async (host: StartedHost, sessionID: string): Promise<RouteRef | null> => {
-  const output = (await rpc(host).routeRequest.get(sessionID)) as {
-    route: RouteRef | null
+const applyFor = async (host: StartedHost, sessionID: string) => {
+  const all = await poll(
+    () => receipts(host),
+    (list) =>
+      list.some((receipt) => receipt.sessionID === sessionID && receipt.decision.kind === "apply"),
+    60_000,
+  )
+  return {
+    all,
+    receipt: all.find(
+      (receipt) => receipt.sessionID === sessionID && receipt.decision.kind === "apply",
+    ),
   }
-  return output.route
 }
 
-describe("runtime e2e: manual model set routing (ADP-066/067)", () => {
+describe("runtime e2e: model-set and pin routing (ADP-066/067/073)", () => {
   it(
-    "routes a session to its manual set and stamps the receipt with that route",
+    "pins one session to a set and stamps the receipt with that route while another follows the default",
     { timeout: 180_000 },
     async () => {
       const host = await start()
-      await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_B])], {
-        tiers: { standard: [MODEL_A], advanced: [MODEL_B] },
-      })
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("opus-only", "Opus only", [MODEL_B])],
+        { defaultSetId: "standard" },
+      )
       host.provider.setModelScripts(recovered("set route applied"))
 
       const session = await host.client.session.create()
-      await routeSession(host, session.id, { kind: "set", id: "opus-only" })
-      expect(await routeRequestOf(host, session.id)).toEqual({ kind: "set", id: "opus-only" })
-      await host.run({ text: "run on the manual set", sessionID: session.id })
+      await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
+      expect(await sessionPinOf(host, session.id)).toEqual({ kind: "set", setId: "opus-only" })
+      await host.run({ text: "run on the pinned set", sessionID: session.id })
 
-      const all = await poll(
-        () => receipts(host),
-        (list) =>
-          list.some(
-            (receipt) =>
-              receipt.sessionID === session.id &&
-              receipt.decision.kind === "apply" &&
-              receipt.route?.kind === "set",
-          ),
-        60_000,
-      )
-      const routed = all.find(
-        (receipt) =>
-          receipt.sessionID === session.id &&
-          receipt.decision.kind === "apply" &&
-          receipt.route?.kind === "set",
-      )
-      expect(routed?.route).toEqual({ kind: "set", id: "opus-only" })
-      expect(routed?.decision).toMatchObject({
+      const { all, receipt } = await applyFor(host, session.id)
+      expect(receipt?.route).toEqual({ kind: "set", id: "opus-only" })
+      expect(receipt?.decision).toMatchObject({
         kind: "apply",
         model: { providerID: "fake", id: "fake-model-2" },
       })
       expect(appliedModel(all, session.id)).toEqual(MODEL_B)
+
+      // Another session with no pin keeps the default set.
+      const other = await host.client.session.create()
+      await host.run({ text: "run on the default", sessionID: other.id })
+      const otherApply = (await applyFor(host, other.id)).receipt
+      expect(otherApply?.route).toEqual({ kind: "set", id: "standard" })
+      expect(otherApply?.decision).toMatchObject({
+        kind: "apply",
+        model: { providerID: "fake", id: "fake-model" },
+      })
     },
   )
 
   it(
-    "clears the set route and returns the session to the capability ladder",
+    "clears the set pin and returns the session to the default set",
     { timeout: 180_000 },
     async () => {
       const host = await start()
-      await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_B])], {
-        tiers: { standard: [MODEL_A], advanced: [MODEL_B] },
-      })
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("opus-only", "Opus only", [MODEL_B])],
+        { defaultSetId: "standard" },
+      )
       host.provider.setModelScripts(recovered("cleared"))
 
       const session = await host.client.session.create()
-      await routeSession(host, session.id, { kind: "set", id: "opus-only" })
+      await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
       await host.run({ text: "on the set", sessionID: session.id })
-      const routed = await poll(
-        () => receipts(host),
-        (list) =>
-          list.some(
-            (receipt) => receipt.sessionID === session.id && receipt.decision.kind === "apply",
-          ),
-        60_000,
-      )
-      expect(
-        routed.find(
-          (receipt) => receipt.sessionID === session.id && receipt.decision.kind === "apply",
-        )?.route,
-      ).toEqual({ kind: "set", id: "opus-only" })
+      const routed = await applyFor(host, session.id)
+      expect(routed.receipt?.route).toEqual({ kind: "set", id: "opus-only" })
 
-      // Clearing with null is the sanctioned way out: the next admission
-      // returns to the ordinary ladder rather than staying on the set.
-      await routeSession(host, session.id, null)
-      expect(await routeRequestOf(host, session.id)).toBeNull()
-      await host.run({ text: "back on the ladder", sessionID: session.id })
+      // Clearing with off is the sanctioned way out: the next admission
+      // returns to the default set rather than staying on the pinned set.
+      await pinSession(host, session.id, { kind: "off" })
+      expect(await sessionPinOf(host, session.id)).toEqual({ kind: "off" })
+      await host.run({ text: "back on the default", sessionID: session.id })
       const after = await poll(
         () => receipts(host),
         (list) =>
@@ -122,52 +117,70 @@ describe("runtime e2e: manual model set routing (ADP-066/067)", () => {
             (receipt) =>
               receipt.sessionID === session.id &&
               receipt.decision.kind === "apply" &&
-              receipt.route?.kind === "tier",
+              receipt.route?.kind === "set" &&
+              receipt.route.id === "standard",
           ),
         60_000,
       )
-      const ladder = after.find(
+      const restored = after.find(
         (receipt) =>
           receipt.sessionID === session.id &&
           receipt.decision.kind === "apply" &&
-          receipt.route?.kind === "tier",
+          receipt.route?.kind === "set" &&
+          receipt.route.id === "standard",
       )
-      expect(ladder?.route).toEqual({ kind: "tier", tier: "standard" })
-      expect(ladder?.decision).toMatchObject({ kind: "apply", model: MODEL_A })
+      expect(restored?.route).toEqual({ kind: "set", id: "standard" })
+      expect(restored?.decision).toMatchObject({ kind: "apply", model: MODEL_A })
     },
   )
 
   it(
-    "keeps the capability ladder for a session with no route request",
+    "applies the global pin ahead of the session pin, and a model pin applies exact without a route",
     { timeout: 180_000 },
     async () => {
       const host = await start()
-      await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_B])], {
-        tiers: { standard: [MODEL_A], advanced: [MODEL_B] },
-      })
-      host.provider.setModelScripts(recovered("ladder applied"))
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("opus-only", "Opus only", [MODEL_B])],
+        { defaultSetId: "standard", pin: { kind: "set", setId: "standard" } },
+      )
+      host.provider.setModelScripts(recovered("pinned"))
 
       const session = await host.client.session.create()
-      expect(await routeRequestOf(host, session.id)).toBeNull()
-      await host.run({ text: "stay on the ladder", sessionID: session.id })
+      await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
+      await host.run({ text: "global set pin wins", sessionID: session.id })
+      const globalSetApply = (await applyFor(host, session.id)).receipt
+      expect(globalSetApply?.route).toEqual({ kind: "set", id: "standard" })
+      expect(globalSetApply?.decision).toMatchObject({ kind: "apply", model: MODEL_A })
 
-      const all = await poll(
+      const globalModel: Pin = { kind: "model", model: MODEL_B }
+      const patch = (await rpc(host).settings.set({ pin: globalModel })) as { ok: boolean }
+      expect(patch.ok).toBe(true)
+      const second = await host.client.session.create()
+      await pinSession(host, second.id, { kind: "set", setId: "standard" })
+      await host.run({ text: "global model pin wins", sessionID: second.id })
+      const modelApply = await poll(
         () => receipts(host),
         (list) =>
           list.some(
-            (receipt) => receipt.sessionID === session.id && receipt.decision.kind === "apply",
+            (receipt) =>
+              receipt.sessionID === second.id &&
+              receipt.decision.kind === "apply" &&
+              receipt.decision.reason === "pin",
           ),
         60_000,
       )
-      const ordinary = all.find(
-        (receipt) => receipt.sessionID === session.id && receipt.decision.kind === "apply",
+      const pinned = modelApply.find(
+        (receipt) =>
+          receipt.sessionID === second.id &&
+          receipt.decision.kind === "apply" &&
+          receipt.decision.reason === "pin",
       )
-      expect(ordinary?.route).toEqual({ kind: "tier", tier: "standard" })
-      expect(ordinary?.decision).toMatchObject({
-        kind: "apply",
-        model: { providerID: "fake", id: "fake-model" },
-      })
-      expect(appliedModel(all, session.id)).toEqual(MODEL_A)
+      expect(pinned).toBeDefined()
+      if (pinned?.decision.kind !== "apply") return
+      expect(pinned.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
+      expect(pinned.decision.route).toBeUndefined()
+      expect(pinned.route).toBeUndefined()
     },
   )
 })

@@ -7,11 +7,10 @@ import { memoryFile } from "./support/memory-file.js"
 import { readPreferences } from "../src/preferences.js"
 
 const ref = { providerID: "p", id: "m" }
-it("changes notes and pinned escalation only after the corresponding choice/confirmation", async () => {
+it("changes transcript notes only after the corresponding choice, with no escalation preference", async () => {
   const file = memoryFile()
   for (const [choices, confirms] of [
     [[0, undefined], []],
-    [[1], [false]],
     [[undefined], []],
   ] satisfies [(number | undefined)[], boolean[]][]) {
     await preferencesAction(fakeView(choices, confirms).view, file)
@@ -19,10 +18,7 @@ it("changes notes and pinned escalation only after the corresponding choice/conf
   }
   await preferencesAction(fakeView([0, 0]).view, file)
   expect((await readPreferences(file)).verbosity).toBe("quiet")
-  await preferencesAction(fakeView([1], [true]).view, file)
-  expect((await readPreferences(file)).escalateFromPinned).toBe(true)
-  await preferencesAction(fakeView([1], [true]).view, file)
-  expect((await readPreferences(file)).escalateFromPinned).toBe(false)
+  expect(await readPreferences(file)).toEqual({ version: 1, verbosity: "quiet" })
   expect(DEFAULT_MODEL_HELP).toContain('"defaultProvider": "adaptive"')
 })
 
@@ -32,7 +28,7 @@ it("declares tool support per configured model only after an explicit choice and
   const empty = fakeView()
   await toolSupportAction(empty.view, file, [], [])
   expect(empty.alerts).toEqual([
-    { title: "Tool support", message: "No models configured yet — open Models to add some." },
+    { title: "Tool support", message: "No models configured yet — open Model sets to add some." },
   ])
   const listed = fakeView()
   await toolSupportAction(

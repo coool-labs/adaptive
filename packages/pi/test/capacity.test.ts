@@ -122,7 +122,12 @@ it("shares provider-wide Codex observations with status and every model of anoth
   expect(file.writes).toBe(1)
   const settings = defaultSettings()
   const status = buildStatus({
-    settings: { ...settings, tiers: { ...settings.tiers, standard: [A, SIBLING, B] } },
+    settings: {
+      ...settings,
+      sets: settings.sets.map((set) =>
+        set.id === "standard" ? { ...set, models: [A, SIBLING, B] } : set,
+      ),
+    },
     health: [],
     capacity: view.readings,
     parked: 0,
@@ -132,7 +137,9 @@ it("shares provider-wide Codex observations with status and every model of anoth
     receipts: 0,
   })
   expect(
-    status.tiers.standard.map(({ usedPercent, resetAt }) => ({ usedPercent, resetAt })),
+    status.sets
+      .find((set) => set.id === "standard")
+      ?.resources.map(({ usedPercent, resetAt }) => ({ usedPercent, resetAt })),
   ).toEqual([
     { usedPercent: 96, resetAt: 121_000 },
     { usedPercent: 96, resetAt: 121_000 },
@@ -167,7 +174,7 @@ it("uses core confidence, exhaustion and freshness rather than estimating absent
 it("feeds the shared scheduler so draining yields only at a new admission and exhaustion parks", async () => {
   const { shared, time } = fixture()
   const base = {
-    routing: { kind: "tier", tier: "standard", source: "default" } as const,
+    routing: { kind: "set", id: "standard", source: "default" } as const,
     inventory: [A, B].map((ref) => ({
       providerID: ref.providerID,
       modelID: ref.id,

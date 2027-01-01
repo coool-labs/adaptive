@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs"
 import { expect, it } from "vitest"
-import { requirementCatalogue, requirementE2ESource } from "../requirements.js"
+import {
+  requirementCatalogue,
+  requirementE2ESource,
+  requirementE2ESurfaces,
+  requirementSurfaceTable,
+} from "../requirements.js"
 
 const doc =
   "- **ADP-001** — shared\n- **ADP-002** — OpenCode\n- **ADP-003** — Pi\n- [both]: ADP-001\n- [opencode]: ADP-002\n- [pi]: ADP-003"
@@ -92,5 +97,73 @@ it("keeps the real requirements document consistent for both hosts", () => {
   for (const id of ["ADP-001", "ADP-013", "ADP-024", "ADP-056"]) {
     expect(pi.applicable).toContain(id)
     expect(opencode.applicable).toContain(id)
+  }
+})
+
+it("maps real E2E paths to host-specific surfaces", () => {
+  expect(requirementE2ESurfaces("opencode", "test/e2e-desktop/a.spec.ts")).toEqual(["desktop"])
+  expect(requirementE2ESurfaces("opencode", "test/e2e-web/a.spec.ts")).toEqual(["web"])
+  expect(requirementE2ESurfaces("opencode", "test/e2e-tui/a.spec.ts")).toEqual(["tui"])
+  expect(requirementE2ESurfaces("opencode", "test/e2e-gui/a.spec.ts")).toEqual(["gui"])
+  expect(requirementE2ESurfaces("opencode", "test/runtime-e2e/a.test.ts")).toEqual(["runtime"])
+  expect(requirementE2ESurfaces("opencode", "test\\plugin-test\\a.ts")).toEqual(["runtime"])
+  expect(requirementE2ESurfaces("opencode", "test/unit.test.ts")).toEqual([])
+  expect(requirementE2ESurfaces("pi", "test/tui/a.spec.ts")).toEqual(["tui"])
+  expect(requirementE2ESurfaces("pi", "test/runtime/a.test.ts")).toEqual(["sdk"])
+  expect(requirementE2ESurfaces("pi", "test/packed/a.spec.ts")).toEqual(["sdk", "packed"])
+  expect(requirementE2ESurfaces("pi", "test/matrix/a.spec.ts")).toEqual(["packed"])
+  expect(requirementE2ESurfaces("pi", "test/unit.test.ts")).toEqual([])
+})
+
+it("parses the required surface table and rejects malformed or unknown rows", () => {
+  const suffix =
+    "\n## Required E2E surfaces\n- `opencode/ADP-001`: desktop, web\n- `pi/ADP-002`: tui\n"
+  const table = requirementSurfaceTable(doc + suffix, { all: ["ADP-001", "ADP-002", "ADP-003"] })
+  expect(table.get("opencode/ADP-001")).toEqual(["desktop", "web"])
+  expect(table.get("pi/ADP-002")).toEqual(["tui"])
+  expect(table.size).toBe(2)
+  expect(requirementSurfaceTable(doc, { all: ["ADP-001"] }).size).toBe(0)
+  expect(() =>
+    requirementSurfaceTable(doc + "\n## Required E2E surfaces\n- `opencode/ADP-003`: desktop\n", {
+      all: ["ADP-001", "ADP-002", "ADP-003"],
+    }),
+  ).not.toThrow()
+  expect(() =>
+    requirementSurfaceTable(doc + "\n## Required E2E surfaces\n- `opencode/ADP-999`: desktop\n", {
+      all: ["ADP-001", "ADP-002", "ADP-003"],
+    }),
+  ).toThrow("surface ID ADP-999 is not defined")
+  expect(() =>
+    requirementSurfaceTable(
+      doc + "\n## Required E2E surfaces\n- `opencode/ADP-001`: desktop\n## Next\n",
+      { all: ["ADP-001"] },
+    ),
+  ).not.toThrow()
+  expect(() =>
+    requirementSurfaceTable(
+      doc +
+        "\n## Required E2E surfaces\n- `opencode/ADP-001`: desktop\n- `opencode/ADP-001`: web\n",
+      {
+        all: ["ADP-001"],
+      },
+    ),
+  ).toThrow("duplicate surface row for opencode/ADP-001")
+  expect(() =>
+    requirementSurfaceTable(doc + "\n## Required E2E surfaces\n- `opencode/ADP-001`: \n", {
+      all: ["ADP-001"],
+    }),
+  ).toThrow("malformed surface row")
+})
+
+it("declares every required surface on a known applicable requirement", () => {
+  const text = readFileSync(new URL("../../docs/REQUIREMENTS.md", import.meta.url), "utf8")
+  const opencode = requirementCatalogue(text, "opencode")
+  const pi = requirementCatalogue(text, "pi")
+  const table = requirementSurfaceTable(text, opencode)
+  for (const key of table.keys()) {
+    const [host, id] = key.split("/")
+    expect(["opencode", "pi"]).toContain(host)
+    expect(id).toBeDefined()
+    expect(host === "opencode" ? opencode.all : pi.all).toContain(id)
   }
 })

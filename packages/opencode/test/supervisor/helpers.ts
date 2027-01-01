@@ -9,6 +9,7 @@ import type { StorageSource } from "../../src/adapters/opencode/storage.js"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type { ModelSource } from "../../src/adapters/opencode/inventory.js"
 import type {
+  AgentInstructions,
   GoalSurface,
   ParentNarration,
   SupervisedSessionInfo,
@@ -21,7 +22,7 @@ import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
 import { RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/types"
 import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
-import type { Settings } from "@coool/adaptive-core/state/settings/types"
+import type { ModelSet, Settings } from "@coool/adaptive-core/state/settings/types"
 import { migrateSettings } from "@coool/adaptive-core/state/settings/parse"
 
 type AnyCallback = (input: never) => unknown
@@ -181,22 +182,80 @@ export class KeyFailStorage {
   }
 }
 
-/** A versioned settings payload seed (wire JSON shape). */
+/** Convert a legacy pin seed (null or a model ref) to the tri-state pin. */
+export function pinSeed(pin: unknown): Record<string, unknown> {
+  if (pin === null || pin === undefined) return { kind: "off" }
+  if (typeof pin === "object") {
+    const record = pin as Record<string, unknown>
+    if (record["kind"] === "off" || record["kind"] === "model" || record["kind"] === "set") {
+      return record
+    }
+    if (typeof record["providerID"] === "string" && typeof record["id"] === "string") {
+      return { kind: "model", model: record }
+    }
+  }
+  return { kind: "off" }
+}
+
+/**
+ * A v3 settings payload seed. `modelsBySet` maps starter set ids to their
+ * ordered models; the default set is Standard unless `defaultSetId` overrides.
+ */
 export function settingsJSON(
   mode: OperatingMode,
-  tiers: Record<string, unknown[]> = {},
+  modelsBySet: Record<string, unknown[]> = {},
   pin: unknown = null,
-  agentTiers: Record<string, string> = {},
 ): Record<string, unknown> {
+  const starter = [
+    { id: "quick", label: "Quick", description: "Routine edits and quick lookups." },
+    { id: "standard", label: "Standard", description: "The everyday default." },
+    { id: "advanced", label: "Advanced", description: "Harder multi-step work." },
+  ]
   return {
-    version: 2,
+    version: 3,
     mode,
-    tiers: { quick: [], standard: [], advanced: [], ...tiers },
-    sets: [],
-    pin,
-    agentTiers,
+    sets: starter.map((set) => ({
+      ...set,
+      models: modelsBySet[set.id] ?? [],
+      agentSelectable: true,
+    })),
+    defaultSetId: "standard",
+    pin: pinSeed(pin),
     inviteDismissed: false,
   }
+}
+
+/** A v3 settings payload with arbitrary sets/default/pin. */
+export function settingsV3JSON(input: {
+  mode: OperatingMode
+  sets?: readonly Record<string, unknown>[]
+  defaultSetId?: string | null
+  pin?: unknown
+  inviteDismissed?: boolean
+}): Record<string, unknown> {
+  return {
+    version: 3,
+    mode: input.mode,
+    sets: input.sets ?? [],
+    defaultSetId: input.defaultSetId === undefined ? "standard" : input.defaultSetId,
+    pin: pinSeed(input.pin),
+    inviteDismissed: input.inviteDismissed ?? false,
+  }
+}
+
+/** One v3 model set payload. */
+export function modelSet(
+  id: string,
+  models: readonly unknown[],
+  options: { label?: string; description?: string; agentSelectable?: boolean } = {},
+): Record<string, unknown> & ModelSet {
+  return {
+    id,
+    label: options.label ?? id,
+    description: options.description ?? "",
+    models,
+    agentSelectable: options.agentSelectable ?? true,
+  } as Record<string, unknown> & ModelSet
 }
 
 export function seed(storage: { data: Map<string, unknown> }, key: string, value: unknown): void {
@@ -276,6 +335,7 @@ export function makeSupervisor(options: {
   ledger?: ProcessLedger
   goal?: GoalSurface
   parent?: ParentNarration
+  instructions?: AgentInstructions
   phones?: PhoneNotifications
 }): Supervisor {
   const infos = options.infos ?? [makeInfo("prov", "a"), makeInfo("prov", "b")]
@@ -299,6 +359,7 @@ export function makeSupervisor(options: {
     ledger: options.ledger ?? processLedger({}),
     ...(options.goal === undefined ? {} : { goal: options.goal }),
     ...(options.parent === undefined ? {} : { parent: options.parent }),
+    ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
     ...(options.phones === undefined ? {} : { phones: options.phones }),
   })
 }

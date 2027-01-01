@@ -6,13 +6,25 @@
  * typed RPC; no routing logic lives here.
  */
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
+
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/index"
-import { WAITING_POLL_MS, waitingLabel, waitingSessions } from "@coool/adaptive-core/flow/waiting"
+import { waitingLabel, waitingSessions } from "@coool/adaptive-core/flow/waiting"
+import type { MainMenuChoice } from "@coool/adaptive-core/flow/controller"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
+import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { adaptiveGuiApi, type GuiApi } from "./api.js"
+import { cacheModels, createGuiCache, type GuiCacheState } from "./cache.js"
 import { createFlowDialog } from "./flow-dialog.js"
-import { openAdaptive, rpcDirectory } from "./flow.js"
+import {
+  fetchModelSummaries,
+  modelSummaries,
+  openAdaptive,
+  ownSession,
+  rpcDirectory,
+  type AdaptiveFlowDeps,
+} from "./flow.js"
 import type {
   HostServices,
   PluginLibraryLike,
@@ -37,13 +49,14 @@ import {
 
 const RECEIPTS_PREVIEW_LIMIT = 5
 const EVENT_PREFIX = "rpc.coool.adaptive."
-const PAGE_DESCRIPTION = "Execution tier routing, operating mode and resource health"
+const PAGE_DESCRIPTION = "Model sets, pins, operating mode and resource health"
 
 export interface SettingsPageState {
   readonly snapshot: StatusSnapshot | undefined
   readonly receipts: readonly Receipt[]
   readonly saved: boolean
   readonly onModeChange: (mode: OperatingMode) => void
+  readonly onOpen: (initial?: MainMenuChoice) => void
 }
 
 function settingsRowNode(
@@ -84,6 +97,32 @@ function settingsRowNode(
   return ui.settingsRow({ key, id, title: row.label, description: row.value })
 }
 
+function settingsActionRow(
+  ui: UiLibraryLike,
+  key: string,
+  title: string,
+  description: string,
+  buttonText: string,
+  onOpen: (initial?: MainMenuChoice) => void,
+): UiChild {
+  const initial = key === "all" ? undefined : key
+  return ui.settingsRow(
+    {
+      key: `adaptive-open-${key}`,
+      id: `adaptive-open-${key}`,
+      title,
+      description,
+    },
+    ui.button({
+      key: `adaptive-open-${key}-button`,
+      text: buttonText,
+      onPress: () => {
+        onOpen(initial as MainMenuChoice | undefined)
+      },
+    }),
+  )
+}
+
 /** Pure view builder for the native settings page (testable without the host). */
 export function renderSettingsPage(ui: UiLibraryLike, state: SettingsPageState): UiNode {
   const rows = statusRows(state.snapshot).map((row) =>
@@ -91,6 +130,26 @@ export function renderSettingsPage(ui: UiLibraryLike, state: SettingsPageState):
   )
   const children: UiChild[] = [
     ui.settingsList({ key: "adaptive-status-list", title: "Status" }, rows),
+    ui.settingsList({ key: "adaptive-controls-list", title: "Settings" }, [
+      settingsActionRow(ui, "pin", "Global pin", "Pin a model or model set", "Edit…", state.onOpen),
+      settingsActionRow(
+        ui,
+        "models",
+        "Model sets",
+        "Models, descriptions, default and pin-only",
+        "Edit…",
+        state.onOpen,
+      ),
+      settingsActionRow(ui, "mode", "Mode", "Off, Observe or Active", "Edit…", state.onOpen),
+      settingsActionRow(
+        ui,
+        "all",
+        "All Adaptive controls",
+        "Pins, diagnostics, parked work and receipts",
+        "Open…",
+        state.onOpen,
+      ),
+    ]),
   ]
   if (state.saved) {
     children.push(
@@ -153,10 +212,18 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
   const editor = context.CreateEditor("")
   const flow = createFlowDialog(host, ui, editor, flowChanged)
   let disposed = false
-  let snapshot: StatusSnapshot | undefined
-  let receipts: readonly Receipt[] = []
   let saved = false
   let pageRead = 0
+  let cacheReady = false
+  const cacheState: GuiCacheState = {
+    settings: defaultSettings(),
+    snapshot: undefined,
+    receipts: [],
+    models: modelSummaries(host),
+    doctor: [],
+    overrides: new Map<string, OperatingMode | null>(),
+    pins: new Map<string, Pin>(),
+  }
 
   const waiting: {
     sessions: Record<string, number | null>
@@ -174,19 +241,36 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
     waiting.sessions = waitingSessions(next)
     waiting.now = host.system.Now()
     waiting.mode = next.mode
-    waiting.configured =
-      TIERS.some((tier) => next.tiers[tier].length > 0) ||
-      next.sets.some((set) => set.resources.length > 0)
+    waiting.configured = next.sets.some((set) => set.exists && set.resources.length > 0)
   }
+
+  const cache = createGuiCache({
+    rpc,
+    directory,
+    state: cacheState,
+    isDisposed: () => disposed,
+    onWriteDone: () => {
+      void refreshPage()
+      cache.refreshDoctor()
+    },
+  })
 
   const refreshPage = async (): Promise<void> => {
     pageRead += 1
     const read = pageRead
     const [nextSnapshot, nextReceipts] = await Promise.all([panel.status(), panel.receipts()])
+    const nextSettings =
+      nextSnapshot === undefined
+        ? undefined
+        : await rpc.call<Settings>("settings.get", undefined, directory()).catch(() => undefined)
     if (disposed || read !== pageRead) return
-    snapshot = nextSnapshot
-    receipts = nextReceipts ?? []
-    applyStatus(nextSnapshot)
+    if (nextSettings !== undefined) {
+      cacheState.settings = nextSettings
+      cacheReady = nextSnapshot !== undefined
+    }
+    cacheState.snapshot = nextSnapshot
+    cacheState.receipts = nextReceipts ?? []
+    applyStatus(cacheState.snapshot)
     changed.Fire()
   }
 
@@ -213,7 +297,6 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
 
   const trackedOverrides = new Set<string>()
   const pendingOverrides = new Set<string>()
-  const overrides = new Map<string, OperatingMode | null>()
   const refreshOverride = (sessionID: string): void => {
     if (pendingOverrides.has(sessionID)) return
     pendingOverrides.add(sessionID)
@@ -222,7 +305,7 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
       .then((result) => {
         pendingOverrides.delete(sessionID)
         if (disposed) return
-        overrides.set(sessionID, parseSessionMode(result.mode))
+        cacheState.overrides.set(sessionID, parseSessionMode(result.mode))
         changed.Fire()
       })
       .catch(() => {
@@ -231,7 +314,26 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
   }
   const ensureOverride = (sessionID: string): void => {
     trackedOverrides.add(sessionID)
-    if (!overrides.has(sessionID)) refreshOverride(sessionID)
+    if (!cacheState.overrides.has(sessionID)) refreshOverride(sessionID)
+    if (!cacheState.pins.has(sessionID)) cache.refreshSessionPin(sessionID)
+  }
+
+  const hostModels = modelSummaries(host)
+  const flowDeps: AdaptiveFlowDeps = {
+    api: cache.api,
+    actions: cache.actions,
+    models: () => cacheModels(cacheState, hostModels),
+    ready: () => cacheReady,
+  }
+
+  const openFlow = (initial?: MainMenuChoice): Promise<void> => {
+    const sessionID = ownSession(host)?.id
+    if (sessionID !== undefined) {
+      trackedOverrides.add(sessionID)
+      if (!cacheState.overrides.has(sessionID)) refreshOverride(sessionID)
+      if (!cacheState.pins.has(sessionID)) cache.refreshSessionPin(sessionID)
+    }
+    return openAdaptive(host, flow, initial, flowDeps)
   }
 
   context.AddSettingsPage({
@@ -245,11 +347,14 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
     render: (view: ViewLike) =>
       view.Memo("adaptive-page", changed.Version(), () =>
         renderSettingsPage(ui, {
-          snapshot,
-          receipts,
+          snapshot: cacheState.snapshot,
+          receipts: cacheState.receipts,
           saved,
           onModeChange: (mode) => {
             void updateMode(mode)
+          },
+          onOpen: (initial) => {
+            void openFlow(initial)
           },
         }),
       ),
@@ -262,7 +367,7 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
     group: "Adaptive",
     suggested: true,
     slash: { name: "adaptive" },
-    run: () => openAdaptive(host, flow),
+    run: () => openFlow(),
   })
 
   context.AddDialog({
@@ -302,7 +407,7 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
       const sessionID = props.sessionId
       if (sessionID !== undefined) ensureOverride(sessionID)
       return view.Memo("adaptive-footer", changed.Version(), () => {
-        const override = sessionID === undefined ? undefined : overrides.get(sessionID)
+        const override = sessionID === undefined ? undefined : cacheState.overrides.get(sessionID)
         const resumeAt = sessionID === undefined ? undefined : waiting.sessions[sessionID]
         return renderFooterChip(
           ui,
@@ -314,7 +419,7 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
             now: waiting.now,
           }),
           () => {
-            void openAdaptive(host, flow)
+            void openFlow()
           },
         )
       })
@@ -324,7 +429,14 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
   const refreshAll = (): void => {
     void refreshPage()
     void refreshWaiting()
-    for (const sessionID of trackedOverrides) refreshOverride(sessionID)
+    cache.refreshDoctor()
+    void fetchModelSummaries(host).then((models) => {
+      cacheState.models = [...models]
+    })
+    for (const sessionID of trackedOverrides) {
+      refreshOverride(sessionID)
+      cache.refreshSessionPin(sessionID)
+    }
   }
   host.server.OnEvent(EVENT_PREFIX).Connect(refreshAll)
   host.server.Connected.Connect(refreshAll)
@@ -332,10 +444,15 @@ function registerWindow(context: WindowContextLike, ui: UiLibraryLike): void {
   refreshAll()
   const poll = setInterval(() => {
     void refreshWaiting()
-  }, WAITING_POLL_MS)
+    void refreshPage()
+  }, 1000)
+  const heartbeat = setInterval(() => {
+    changed.Fire()
+  }, 300)
   context.Disposing.Connect(() => {
     disposed = true
     clearInterval(poll)
+    clearInterval(heartbeat)
     flow.finish()
   })
 }

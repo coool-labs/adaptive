@@ -1,24 +1,24 @@
- Pi can explain its own features and look up its docs. Ask it how to use or     
  extend Pi.                                                                     
 
 [Extensions]                                                                    
-  @coool/pi-adaptive@0.0.0:dist, faux-extension.ts                              
+  @coool/pi-adaptive@1.8.1:dist, faux-extension.ts                              
 
 
  Warning: fd not found. Offline mode enabled, skipping download.                
 
- Tiers saved                                                                    
+ Settings saved                                                                 
 
                                                                                 
  First routed turn                                                              
                                                                                 
 
-Adaptive · standard → adaptive-faux/quick
+Adaptive · set standard → adaptive-faux/standard
 
- MATRIX_OK quick                                                                
+ MATRIX_OK standard                                                             
 
 ────────────────────────────────────────────────────────────────────────────────
                                                                                 
 ────────────────────────────────────────────────────────────────────────────────
 ~ (main)
-↓4 W436 CH0.0% 0.3%/128k                           (adaptive) auto → quick • off
+↓5 W634 CH0.0% 0.5%/128k                        (adaptive) auto → standard • off
+standard | standard

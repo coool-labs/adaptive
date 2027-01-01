@@ -7,7 +7,7 @@
  * it — and parked, never misrouted, when none can (ADP-005, ADP-016,
  * ADP-019, ADP-021, ADP-022, ADP-038).
  */
-// covers: ["ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-038", "ADP-066"]
+// covers: ["ADP-005", "ADP-016", "ADP-019", "ADP-021", "ADP-022", "ADP-028", "ADP-038", "ADP-066", "ADP-073"]
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
@@ -347,7 +347,7 @@ describe("subscription ladder — which resource runs while limits shift", () =>
       })
     })
 
-    it("a pinned resource out of credits parks the goal instead of borrowing a rung", () => {
+    it("a pinned resource out of credits still runs the exact pin (never parks or borrows)", () => {
       const decision = admit(
         inputOf({
           routing: { kind: "pin", model: PAID },
@@ -363,9 +363,10 @@ describe("subscription ladder — which resource runs while limits shift", () =>
         }),
       )
       expect(decision).toEqual({
-        kind: "park",
-        reason: "pin-blocked",
-        detail: "quota-exhausted",
+        kind: "apply",
+        model: PAID,
+        reason: "pin",
+        evidence: { skipped: [] },
       })
     })
 
@@ -382,11 +383,11 @@ describe("subscription ladder — which resource runs while limits shift", () =>
     })
   })
 
-  describe("manual sets — an explicitly selected list is not a rung (ADP-066)", () => {
+  describe("model sets — a set's order is the routing policy (ADP-069)", () => {
     it("runs the set's own order instead of the subscription ladder", () => {
       const decision = admit(
         inputOf({
-          routing: { kind: "set", id: "review-depth", source: "set-request" },
+          routing: { kind: "set", id: "review-depth", source: "agent-selection" },
           inventory: LADDER.map((model) => candidateOf(model)),
           candidates: [PAID, SUB1],
         }),

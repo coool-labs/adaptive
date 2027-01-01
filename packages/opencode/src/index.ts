@@ -2,18 +2,19 @@ import { Plugin } from "@opencode/plugin"
 import { isCodexHeaderName } from "@coool/adaptive-core/sensors/codex-capacity/index"
 import {
   adaptiveCommand,
-  escalationTool,
   goalSurface,
   formSurface,
   modeForms,
+  modelSetCatalogTool,
+  modelSetInstructions,
   parentNarration,
   phoneNotifications,
   pushDomain,
   processLedger,
   registerSessionHooks,
+  selectModelSetTool,
   subscribeEvents,
   subscribeSessions,
-  tierTool,
   unrefTimeout,
 } from "./adapters/opencode/index.js"
 import type {
@@ -21,6 +22,12 @@ import type {
   ModeFormSource,
   SessionSubscription,
 } from "./adapters/opencode/index.js"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
+import type { Settings } from "@coool/adaptive-core/state/settings/index"
+import type { PatchResult } from "@coool/adaptive-core/state/settings/types"
+import type { SessionPinSetResult } from "@coool/adaptive-core/state/session-pins/types"
+import type { SessionModeSetResult } from "@coool/adaptive-core/state/session-modes/types"
+import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import { PLUGIN_ID } from "./plugin-id.js"
 import { adaptiveRpc } from "./rpc/definition.js"
 import { adaptiveRpcHandlers, patchSettings } from "./rpc/handlers.js"
@@ -53,6 +60,7 @@ export default Plugin.define({
       ledger: processLedger(),
       goal: goalSurface(context.rpc, context.session),
       parent: parentNarration(context.session),
+      instructions: modelSetInstructions(context.session),
       ...(phones !== undefined ? { phones } : {}),
     })
     // Every disposal settles independently: a failing dispose is logged, never
@@ -122,10 +130,7 @@ export default Plugin.define({
         subscription.dispose()
       },
     })
-    // The typed escalation tool (T-18, ADP-015): the agent's self-report
-    // surface for stronger capability, applied at the next safe boundary.
-    // The tier tool (ADP-055): the agent declares the task's tier for the next
-    // admission; the declaration is one-shot and never pins the session.
+    // Agent-facing model-set catalog and one-shot selection (ADP-069).
     // Typed RPC (ADP-034/036): the only channel to the control surfaces.
     // The settings-changed emitter resolves the registration lazily: handlers
     // only run after `register` resolves, so the holder is always populated.
@@ -136,12 +141,12 @@ export default Plugin.define({
       rpcHolder.registration?.events.emit(...args)
     try {
       const toolRegistration = await context.tool.transform((editor) => {
+        editor.add(modelSetCatalogTool((sessionID) => supervisor.agentCatalog(sessionID)))
         editor.add(
-          escalationTool((sessionID, reason, evidence) =>
-            supervisor.noteEscalationRequest(sessionID, reason, evidence),
+          selectModelSetTool((sessionID, setId, target) =>
+            supervisor.noteAgentSelection(sessionID, setId, target),
           ),
         )
-        editor.add(tierTool((sessionID, tier) => supervisor.noteTierRequest(sessionID, tier)))
       })
       disposals.push({ name: "tools", dispose: () => toolRegistration.dispose() })
       const rpcRegistration = await context.rpc.register(
@@ -158,8 +163,64 @@ export default Plugin.define({
         // The timeline shows a synthetic message as a notice only when it has
         // a description, and labels it with that description.
         context.session.synthetic({ sessionID, text, description: text, resume: false })
+      const checkPin = (
+        pin: Pin,
+        settings: Settings,
+      ): { ok: true; pin: Pin } | { ok: false; errors: readonly string[] } => {
+        if (pin.kind === "set") {
+          const set = settings.sets.find((candidate) => candidate.id === pin.setId)
+          if (set === undefined) {
+            return { ok: false, errors: [`no model set ${JSON.stringify(pin.setId)}`] }
+          }
+          if (set.models.length === 0) {
+            return {
+              ok: false,
+              errors: [`model set ${JSON.stringify(set.label)} has no models — add a model first`],
+            }
+          }
+        }
+        return { ok: true, pin }
+      }
+      const setGlobalPin = async (pin: Pin): Promise<PatchResult> => {
+        try {
+          const checked = checkPin(pin, await supervisor.settings())
+          if (!checked.ok) return { ok: false, errors: checked.errors }
+          return await patchSettings(supervisor, emit, { pin: checked.pin })
+        } catch (error: unknown) {
+          logFailOpen("pin", error)
+          return { ok: false, errors: ["internal error"] }
+        }
+      }
+      const setSessionMode = async (
+        sessionID: string,
+        mode: OperatingMode | null,
+      ): Promise<SessionModeSetResult> => {
+        try {
+          await supervisor.setSessionMode(sessionID, mode)
+          // The session-mode event is the RPC path's announcement; command
+          // replies are immediate, so emit it here for the same live refresh.
+          void emit("session-mode-changed", { sessionID })
+          return { ok: true }
+        } catch (error: unknown) {
+          logFailOpen("session-mode", error)
+          return { ok: false, errors: ["internal error"] }
+        }
+      }
+      const setSessionPin = async (sessionID: string, pin: Pin): Promise<SessionPinSetResult> => {
+        try {
+          const checked = checkPin(pin, await supervisor.settings())
+          if (!checked.ok) return { ok: false, errors: checked.errors }
+          await supervisor.setSessionPin(sessionID, checked.pin)
+          void emit("session-pin-changed", { sessionID })
+          return { ok: true }
+        } catch (error: unknown) {
+          logFailOpen("session-pin", error)
+          return { ok: false, errors: ["internal error"] }
+        }
+      }
       const modeSurface: ModeFormSource = {
         status: () => supervisor.status(),
+        settings: () => supervisor.settings(),
         setMode: (mode) => patchSettings(supervisor, emit, { mode }),
       }
       const formApi = formSurface(context.session)
@@ -194,6 +255,9 @@ export default Plugin.define({
           adaptiveCommand(
             {
               ...modeSurface,
+              setGlobalPin,
+              setSessionMode,
+              setSessionPin,
               ...(forms !== undefined
                 ? { form: (sessionID: string) => forms.open(sessionID) }
                 : {}),

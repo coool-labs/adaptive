@@ -1,6 +1,7 @@
 // covers: ["ADP-029", "ADP-041", "ADP-045", "ADP-054"]
 import { afterAll, describe, expect, it } from "vitest"
 import { rpc, startHost, type StartedHost } from "./helpers.js"
+import { configureSets, MODEL_A, setOf } from "./sets.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
@@ -51,13 +52,12 @@ describe("runtime e2e: per-session mode overrides (ADP-054)", () => {
     { timeout: 180_000 },
     async () => {
       const host = await start()
-      // Global control is OBSERVE with a configured standard tier; the
+      // Global control is OBSERVE with a configured standard model set; the
       // override flips one session to active.
-      const patch = (await rpc(host).settings.set({
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
         mode: "observe",
-        tiers: { quick: [], standard: [{ providerID: "fake", id: "fake-model" }], advanced: [] },
-      })) as { ok: boolean }
-      expect(patch.ok).toBe(true)
+        defaultSetId: "standard",
+      })
 
       const { sessionID: overridden } = await host.run({ text: "hi", script: successScript })
       const override = (await rpc(host).sessionMode.set(overridden, "active")) as { ok: boolean }

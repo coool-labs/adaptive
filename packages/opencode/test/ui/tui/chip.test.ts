@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// covers: ["ADP-033", "ADP-054"]
+// covers: ["ADP-033", "ADP-054", "ADP-070"]
 // The chip's slot render callback is a JSX closure: it runs on the host's
 // terminal renderer, which cannot start headless. The renderable shapes are
 // mounted here through solid-dom (the same pattern gui.test.ts uses); the
@@ -12,22 +12,9 @@ import { render } from "solid-js/web"
 
 import tuiPlugin from "../../../src/tui.js"
 import { fakeTuiContext } from "../../tui/fake-context.js"
-import { settingsJSON } from "../../supervisor/helpers.js"
+import { configuredStatus, resource, set, setStatus, settings, status } from "../../tui/fixtures.js"
 
 type ChipMount = HTMLElement & { dispose: () => void }
-
-/** One configured model: keeps the mode chip (the setup hint needs empty tiers). */
-function configuredStatus(): unknown {
-  return {
-    mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [{ ref: { providerID: "prov", id: "a" } }], advanced: [] },
-    parked: 0,
-    waiting: [],
-    held: [],
-    receipts: 0,
-  }
-}
 
 function mountSlot(slot: { render: (input?: unknown) => unknown }, input?: unknown): ChipMount {
   const container = document.createElement("div")
@@ -39,7 +26,7 @@ function mountSlot(slot: { render: (input?: unknown) => unknown }, input?: unkno
 describe("the footer status chip render", () => {
   it("renders the observe chip without an accent color", async () => {
     const { context, slots } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       status: configuredStatus(),
     })
@@ -56,7 +43,7 @@ describe("the footer status chip render", () => {
 
   it("keeps the chip hidden when the settings payload carries an unknown mode", async () => {
     const { context, slots } = fakeTuiContext({
-      settings: { ...settingsJSON("observe"), mode: "bogus" },
+      settings: { ...settings("observe"), mode: "bogus" },
       clientPatches: [],
       status: configuredStatus(),
     })
@@ -75,7 +62,7 @@ describe("the footer status chip render", () => {
     vi.useFakeTimers()
     try {
       const { context, slots, counts } = fakeTuiContext({
-        settings: settingsJSON("observe"),
+        settings: settings("observe"),
         clientPatches: [],
         failSettingsGet: true,
       })
@@ -117,7 +104,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
 
   it("fetches the session's override on the first render and caches it", async () => {
     const { context, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       sessionMode: "observe",
       status: configuredStatus(),
@@ -136,7 +123,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
 
   it("falls back to the global mode when the override fetch fails", async () => {
     const { context, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       failSessionModeGet: true,
       status: configuredStatus(),
@@ -155,7 +142,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
 
   it("shows the global mode for a session without an override", async () => {
     const { context, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       sessionMode: null,
       status: configuredStatus(),
@@ -172,7 +159,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
     vi.useFakeTimers()
     try {
       const { context, slots } = fakeTuiContext({
-        settings: settingsJSON("observe"),
+        settings: settings("observe"),
         clientPatches: [],
         failSettingsGet: true,
         sessionMode: "observe",
@@ -198,42 +185,23 @@ describe("the prompt chip's session mode (ADP-054)", () => {
   })
 
   it("renders the status table dialog as one text node per line", async () => {
-    const status = {
-      mode: "observe",
-      pin: null,
-      tiers: {
-        quick: [],
-        standard: [
-          {
-            ref: { providerID: "prov", id: "m1" },
-            health: "healthy",
-            breaker: "closed",
-            windowed: false,
-            windowUntil: null,
-            usedPercent: null,
-            resetAt: null,
-          },
-        ],
-        advanced: [],
-      },
-      sets: [],
-      parked: 0,
-      receipts: 0,
-    }
+    const model = { providerID: "prov", id: "m1" }
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: {
-        ...settingsJSON("observe"),
-        tiers: { quick: [], standard: [{ providerID: "prov", id: "m1" }], advanced: [] },
-      },
+      settings: settings("observe", {
+        sets: [set("standard", "Standard", [model])],
+        defaultSetId: "standard",
+      }),
       clientPatches: [],
-      status,
+      status: status({
+        defaultSetId: "standard",
+        sets: [setStatus("standard", "Standard", [resource(model)], { isDefault: true })],
+      }),
     })
     await tuiPlugin.setup(context)
     await new Promise((resolve) => setTimeout(resolve, 0))
     // Drive the status flow far enough to open the custom table dialog:
-    // the invitation's follow-up select takes the first queued pick (true =
-    // "Open the menu now"), then the main menu opens the status view.
-    dialogs.selectQueue.push(true, "status")
+    // the main menu opens the status view.
+    dialogs.selectQueue.push("status")
     ;(layers[0] as { commands: { run: () => void }[] }).commands[0]?.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     const shown = dialogs.shows.at(-1)
@@ -249,6 +217,8 @@ describe("the prompt chip's session mode (ADP-054)", () => {
     const text = container.textContent
     expect(text).toContain("Status")
     expect(text).toContain("MODEL")
+    expect(text).toContain("prov/m1")
+    expect(text).toContain("Standard")
     // The esc hint sits in the title row's right corner.
     expect(text).toContain("esc")
     // Closing the dialog (Escape on the host side) resolves the view's
@@ -268,7 +238,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
       decision: { kind: "defer", reason: "routing-defer" },
     }))
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       receipts,
     })
@@ -277,7 +247,7 @@ describe("the prompt chip's session mode (ADP-054)", () => {
     // Open the receipts browser: invitation follow-up (true = open the menu)
     // then the receipts entry. The paged select stays pending like the real
     // host's; the test flips pages through the recorded footer actions.
-    dialogs.selectQueue.push(true, "receipts")
+    dialogs.selectQueue.push("receipts")
     ;(layers[0] as { commands: { run: () => void }[] }).commands[0]?.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     const paged = dialogs.selects.at(-1)

@@ -2,19 +2,25 @@ export {
   defaultSettings,
   applyPatch,
   migrateSettings,
-  parseAgentTiers,
   parseMode,
   parsePin,
   parseSets,
-  parseTierLists,
+  parseModelRef,
 } from "./parse.js"
 export { SettingsStore } from "./store.js"
 export {
-  MAX_AGENT_TIERS,
+  DEFAULT_SET_ID,
+  STARTER_SETS,
+  defaultAfterDelete,
+  findDefaultSet,
+  isSetUsable,
+  replacementDefault,
+} from "./sets.js"
+export {
+  MAX_SET_DESCRIPTION,
   MAX_SET_LABEL,
-  MAX_SET_RESOURCES,
+  MAX_SET_MODELS,
   MAX_SETS,
-  MAX_TIER_RESOURCES,
   SETTINGS_KEY,
   SETTINGS_VERSION,
 } from "./types.js"

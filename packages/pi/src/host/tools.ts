@@ -1,13 +1,22 @@
 // covers: ["ADP-015", "ADP-055"]
-import {
-  ESCALATION_TOOL_NAME,
-  MAX_ESCALATIONS_PER_TASK,
-  parseEscalationRequest,
-} from "@coool/adaptive-core/execution/escalation/index"
-import { isTierName, nextTier } from "@coool/adaptive-core/routing/tier-policy/types"
+import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
+import { isModelSetId, type Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import type { Settings } from "@coool/adaptive-core/state/settings/types"
-import { VIRTUAL_IDS, type VirtualID } from "../router.js"
-import { branchState, TIER_TOOL, type BranchEntry } from "../task.js"
+import { effectiveSessionPin, selectedVirtualId, sessionModeOverride } from "../session.js"
+import { SELECT_SET_TOOL, type BranchEntry } from "../task.js"
+import type { VirtualID } from "../router.js"
+
+export const ADAPTIVE_SETS_TOOL = "adaptive_model_sets"
+export { SELECT_SET_TOOL }
+
+/** Prompt instructions for Adaptive-routed sessions. */
+export const AGENT_PROMPT = [
+  "Adaptive model sets:",
+  `- Use ${ADAPTIVE_SETS_TOOL} to read the available model sets (label, description, models, default and lock state).`,
+  `- Unless the user pinned a model or set, you may select any available model set with ${SELECT_SET_TOOL} for your next prompt. A selection applies once, is not sticky, and can be replaced by a later valid call.`,
+  "- Recovery after quota, rate-limit, timeout, or outage failures stays within the same model set and parks/resumes automatically; never assume the task can be moved to another model set automatically.",
+  "- If the work is beyond the selected model or the results are bad, surface the problem to the user or explicitly choose another available model set.",
+].join("\n")
 
 /** The structural subset of Pi's `ExtensionToolContext` the tools read. */
 export interface ToolContext {
@@ -37,91 +46,138 @@ function field(value: unknown, key: string): unknown {
 
 /** The Adaptive virtual entry the user selected, if any. */
 export function selectedVirtual(model: ToolContext["model"]): VirtualID | undefined {
-  return model?.provider === "adaptive" ? VIRTUAL_IDS.find((id) => id === model.id) : undefined
+  return selectedVirtualId(model)
 }
 
-/**
- * Resolve routing eligibility and the selected task together. Physical model
- * pins always win; tier pins require the user's explicit escalation opt-in.
- */
-function routing(
+function pinText(pin: Exclude<Pin, { readonly kind: "off" }>, settings: Settings): string {
+  switch (pin.kind) {
+    case "model":
+      return `model ${resourceLabel(pin.model)}`
+    case "set": {
+      const set = settings.sets.find((entry) => entry.id === pin.setId)
+      return `model set ${set?.label ?? pin.setId}`
+    }
+  }
+}
+
+function activePin(
   settings: Settings,
+  branch: readonly BranchEntry[],
   model: ToolContext["model"],
-  escalateFromPinned: boolean,
-): { readonly id: VirtualID } | { readonly ignored: string } {
-  const id = selectedVirtual(model)
-  if (id === undefined)
-    return { ignored: "Adaptive is not routing this session: the user picked a model." }
-  if (settings.pin !== null)
-    return { ignored: `The user pinned ${settings.pin.providerID}/${settings.pin.id}.` }
-  if (id !== "auto" && !escalateFromPinned) return { ignored: `The user pinned Adaptive ${id}.` }
-  return { id }
+): Pin {
+  return settings.pin.kind !== "off" ? settings.pin : effectiveSessionPin(branch, model)
 }
 
-export function tierTool(settings: () => Promise<Settings>) {
+export interface SetCatalog {
+  readonly mode: Settings["mode"]
+  readonly locked: boolean
+  readonly pin: Pin
+  readonly defaultSetId: string | null
+  readonly sets: readonly {
+    readonly id: string
+    readonly label: string
+    readonly description: string
+    readonly models: readonly string[]
+    readonly default: boolean
+    readonly pinned: boolean
+  }[]
+}
+
+export function setCatalog(
+  settings: Settings,
+  branch: readonly BranchEntry[],
+  model: ToolContext["model"],
+): SetCatalog {
+  const mode = sessionModeOverride(branch) ?? settings.mode
+  const pin = activePin(settings, branch, model)
+  const sets = settings.sets
+    .filter((set) => set.agentSelectable && set.models.length > 0)
+    .map((set) => ({
+      id: set.id,
+      label: set.label,
+      description: set.description,
+      models: set.models.map(resourceLabel),
+      default: settings.defaultSetId === set.id,
+      pinned: pin.kind === "set" && pin.setId === set.id,
+    }))
   return {
-    name: TIER_TOOL,
-    label: "Adaptive tier",
+    mode,
+    locked: pin.kind !== "off",
+    pin,
+    defaultSetId: settings.defaultSetId,
+    sets,
+  }
+}
+
+function catalogText(catalog: SetCatalog, settings: Settings): string {
+  const lines = [
+    `Mode: ${catalog.mode}`,
+    `Lock: ${
+      catalog.pin.kind === "off" ? "unlocked" : `pinned to ${pinText(catalog.pin, settings)}`
+    }`,
+  ]
+  if (catalog.sets.length === 0) {
+    lines.push("No agent-selectable model sets with configured models are available.")
+    return lines.join("\n")
+  }
+  lines.push("Agent-selectable model sets:")
+  for (const set of catalog.sets) {
+    const badges = [...(set.default ? ["default"] : []), ...(set.pinned ? ["pinned"] : [])]
+    lines.push(
+      `- ${set.label}${badges.length === 0 ? "" : ` (${badges.join(", ")})`}: ${set.description || "No description"}`,
+      `  Models: ${set.models.join(", ")}`,
+    )
+  }
+  return lines.join("\n")
+}
+
+/** Read-only catalog of agent-selectable usable model sets. */
+export function setsTool(settings: () => Promise<Settings>) {
+  return {
+    name: ADAPTIVE_SETS_TOOL,
+    label: "Adaptive model sets",
     description:
-      "Declare the capability tier of the task you are starting: quick (routine edits, mechanical steps), standard (the default), or advanced (multi-step design, broad refactors, hard debugging). The declaration applies to the next user prompt, once; it does not pin the session. Only declare when the task's tier differs from the default; never use this to work around unavailability.",
+      "List the agent-selectable model sets you may choose, with label, description, models, default set and whether a user pin locks set selection.",
     parameters: {
       type: "object",
-      properties: {
-        tier: {
-          type: "string",
-          enum: ["quick", "standard", "advanced"],
-          description: "The tier the task needs.",
-        },
-      },
-      required: ["tier"],
+      properties: {},
       additionalProperties: false,
     },
     async execute(
       _toolCallId: string,
-      params: unknown,
+      _params: unknown,
       _signal: unknown,
       _onUpdate: unknown,
       ctx: ToolContext,
     ): Promise<ToolResult> {
-      const requested = field(params, "tier")
-      if (typeof requested !== "string" || !isTierName(requested))
-        return rejected("adaptive_tier rejected: tier must be quick, standard, or advanced.")
       const current = await settings()
-      const route = routing(current, ctx.model, false)
-      if ("ignored" in route) return reply(`${route.ignored} The tier request was not recorded.`)
-      // A selected virtual model is active regardless of the global default.
-      return reply(
-        `Tier request recorded: ${requested}. It applies to the next user prompt; it does not pin the session.`,
-        { tier: requested },
-      )
+      const catalog = setCatalog(current, ctx.sessionManager.getBranch(), ctx.model)
+      return reply(catalogText(catalog, current), { ...catalog })
     },
   }
 }
 
-export function escalationTool(
-  settings: () => Promise<Settings>,
-  escalateFromPinned: () => Promise<boolean>,
-) {
+/** One-shot selection of an agent-selectable set for the next prompt. */
+export function selectSetTool(settings: () => Promise<Settings>) {
   return {
-    name: ESCALATION_TOOL_NAME,
-    label: "Adaptive escalate",
+    name: SELECT_SET_TOOL,
+    label: "Adaptive select set",
     description:
-      "Request stronger model capability for the current task. Provide a short reason and the concrete evidence (what failed or was blocked). Adaptive records the request and weighs it only if this run then fails on a capability gap (for example context overflow or a content-policy rejection), within a finite budget; recording alone does not switch models. This is not a planning or task-management tool.",
+      "Select an agent-selectable model set for your next prompt. Applies once to the next prompt, is not sticky, and never overrides a user pin. Requires active mode.",
     parameters: {
       type: "object",
       properties: {
-        reason: {
+        setId: {
           type: "string",
-          minLength: 1,
-          description: "Short reason why the current task needs stronger capability.",
+          description: "The id of an agent-selectable model set from adaptive_model_sets.",
         },
-        evidence: {
+        target: {
           type: "string",
-          minLength: 1,
-          description: "Concrete evidence of the capability gap: what failed or was blocked.",
+          enum: ["self"],
+          description: "Use self. Pi has no next child session.",
         },
       },
-      required: ["reason", "evidence"],
+      required: ["setId"],
       additionalProperties: false,
     },
     async execute(
@@ -131,35 +187,37 @@ export function escalationTool(
       _onUpdate: unknown,
       ctx: ToolContext,
     ): Promise<ToolResult> {
-      const request = parseEscalationRequest(params)
-      if (request === undefined)
+      const setId = field(params, "setId")
+      if (typeof setId !== "string" || !isModelSetId(setId))
+        return rejected(`${SELECT_SET_TOOL} rejected: setId must be a valid model set id.`)
+      const target = field(params, "target")
+      if (target !== undefined && target !== "self")
         return rejected(
-          "adaptive_escalate rejected: reason and evidence are required non-empty strings.",
+          `${SELECT_SET_TOOL} rejected: target must be "self" (Pi has no next child session).`,
         )
       const current = await settings()
-      const route = routing(current, ctx.model, await escalateFromPinned())
-      if ("ignored" in route)
+      const branch = ctx.sessionManager.getBranch()
+      if (selectedVirtual(ctx.model) === undefined)
         return reply(
-          `${route.ignored} Adaptive will not escalate; tell the user if you need a stronger model.`,
+          "Adaptive is not routing this session: the user picked a model. No set was selected.",
         )
-      const state = branchState(ctx.sessionManager.getBranch(), route.id)
-      const tier = state?.tier ?? (route.id === "auto" ? "standard" : route.id)
-      const used = state?.escalations ?? 0
-      const next = nextTier(tier)
-      const details = { reason: request.reason, evidence: request.evidence }
-      if (next === undefined)
-        return reply(
-          `Recorded, but ${tier} is already the strongest tier; tell the user if you need a stronger model.`,
-          details,
+      const mode = sessionModeOverride(branch) ?? current.mode
+      if (mode !== "active") return reply(`Adaptive is ${mode}; no set was selected.`)
+      const pin = activePin(current, branch, ctx.model)
+      if (pin.kind !== "off")
+        return reply(`The user pinned ${pinText(pin, current)}. No set was selected.`)
+      const set = current.sets.find((entry) => entry.id === setId)
+      if (set === undefined)
+        return rejected(`${SELECT_SET_TOOL} rejected: no model set named "${setId}".`)
+      if (!set.agentSelectable)
+        return rejected(
+          `${SELECT_SET_TOOL} rejected: "${set.label}" is Pin only; the agent cannot choose it.`,
         )
-      if (used >= MAX_ESCALATIONS_PER_TASK)
-        return reply(
-          `Recorded, but this task already used its ${String(MAX_ESCALATIONS_PER_TASK)} escalations.`,
-          details,
-        )
+      if (set.models.length === 0)
+        return rejected(`${SELECT_SET_TOOL} rejected: "${set.label}" has no models yet.`)
       return reply(
-        `Recorded. If this run fails on a capability gap, the task continues on ${next} (${String(used)} of ${String(MAX_ESCALATIONS_PER_TASK)} escalations used).`,
-        details,
+        `Model set "${set.label}" selected for the next prompt. It applies once and is not sticky.`,
+        { setId: set.id },
       )
     },
   }

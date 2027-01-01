@@ -1,4 +1,4 @@
-// covers: ["ADP-033", "ADP-066", "ADP-067"]
+// covers: ["ADP-029", "ADP-033", "ADP-066", "ADP-067", "ADP-069", "ADP-074"]
 /**
  * Runtime E2E on a real OpenCode host: OBSERVE records the identical manual-set
  * admission it would apply, but never switches the model — the session keeps
@@ -16,7 +16,7 @@ import {
   poll,
   receipts,
   recovered,
-  routeSession,
+  pinSession,
   setOf,
 } from "./sets.js"
 
@@ -43,14 +43,15 @@ describe("runtime e2e: manual model set in observe mode (ADP-033/066)", () => {
     async () => {
       const host = await startHost({ models: MODELS })
       hosts.push(host)
-      await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_B])], {
-        mode: "observe",
-        tiers: { standard: [MODEL_A] },
-      })
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("opus-only", "Opus only", [MODEL_B])],
+        { mode: "observe", defaultSetId: "standard" },
+      )
       host.provider.setModelScripts(recovered("observed work"))
 
       const session = await host.client.session.create()
-      await routeSession(host, session.id, { kind: "set", id: "opus-only" })
+      await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
       await host.run({ text: "observe the manual set", sessionID: session.id })
 
       const all = await poll(

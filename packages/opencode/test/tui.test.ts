@@ -1,79 +1,72 @@
-// covers: ["ADP-024", "ADP-032", "ADP-033", "ADP-054", "ADP-055"]
+// covers: ["ADP-024", "ADP-032", "ADP-033", "ADP-054", "ADP-055", "ADP-066", "ADP-067", "ADP-069", "ADP-070", "ADP-073"]
 import { describe, expect, it, vi } from "vitest"
 
 import tuiPlugin, { chipFor, sessionChip, setupChip, waitingChip } from "../src/tui.js"
-import { settingsJSON } from "./supervisor/helpers.js"
 import { byTitle, fakeTuiContext, modelInfo } from "./tui/fake-context.js"
+import {
+  REF,
+  configuredStatus,
+  resource,
+  set,
+  setStatus,
+  settings,
+  status,
+} from "./tui/fixtures.js"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { StatusSnapshot } from "@coool/adaptive-core/status"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import { WAITING_POLL_MS } from "@coool/adaptive-core/flow/waiting"
 
-function observedSettings(
-  mode: Parameters<typeof settingsJSON>[0],
-  tiers?: Parameters<typeof settingsJSON>[1],
-): unknown {
-  return { ...settingsJSON(mode, tiers), inviteDismissed: true }
-}
-
-/** One configured model: keeps the mode chip (the setup hint needs empty tiers). */
-function configuredStatus(): unknown {
-  return {
-    mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [{ ref: { providerID: "prov", id: "a" } }], advanced: [] },
-    sets: [],
-    parked: 0,
-    waiting: [],
-    held: [],
-    receipts: 0,
-  }
+function starterStatus(overrides: Parameters<typeof status>[0] = {}): ReturnType<typeof status> {
+  const base = settings("observe")
+  return status({
+    defaultSetId: base.defaultSetId,
+    sets: base.sets.map((entry) =>
+      setStatus(entry.id, entry.label, [], {
+        description: entry.description,
+        isDefault: base.defaultSetId === entry.id,
+        agentSelectable: entry.agentSelectable,
+      }),
+    ),
+    ...overrides,
+  })
 }
 
 describe("tui entry", () => {
   it("runs the menu's action rows through location-scoped RPC", async () => {
     const rpcCalls: { method: string; options: unknown }[] = []
     const location = { directory: "/project" }
-    const ref = { providerID: "prov", id: "a" }
+    const ref = REF
     const { context, layers, dialogs } = fakeTuiContext({
-      settings: observedSettings("active"),
+      settings: settings("active", {
+        sets: [set("standard", "Standard", [ref])],
+        defaultSetId: "standard",
+      }),
       clientPatches: [],
       rpcCalls,
       location,
       route: { type: "session", sessionID: "s1" },
-      status: {
+      status: status({
         mode: "active",
-        pin: null,
+        defaultSetId: "standard",
         parked: 1,
-        waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null }],
-        held: [],
-        receipts: 0,
-        tiers: {
-          quick: [],
-          advanced: [],
-          standard: [
-            {
-              ref,
-              health: "healthy",
-              breaker: "closed",
-              windowed: false,
-              windowUntil: null,
-              usedPercent: null,
-              resetAt: null,
-            },
-          ],
-        },
-        sets: [],
-      },
+        waiting: [{ sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: null }],
+        sets: [setStatus("standard", "Standard", [resource(ref)], { isDefault: true })],
+      }),
     })
     const dispose = await tuiPlugin.setup(context)
     const command = (layers[0] as { commands: { run: () => void }[] }).commands[0]
     if (command === undefined) throw new Error("command missing")
-    dialogs.selectQueue.push(byTitle("Health"), ref)
+    dialogs.selectQueue.push(byTitle("Diagnostics"), byTitle("Health"), ref)
     dialogs.confirmQueue.push(true)
-    dialogs.selectQueue.push(byTitle("Parked work"), byTitle("This session"), byTitle("Cancel"))
-    dialogs.selectQueue.push(byTitle("Doctor"))
+    dialogs.selectQueue.push(byTitle("Parked work (1)"), byTitle("This session"), byTitle("Cancel"))
+    dialogs.selectQueue.push(byTitle("Diagnostics"), byTitle("Doctor"))
     // Resuming continues the session's run, so it closes the menu.
-    dialogs.selectQueue.push(byTitle("Parked work"), byTitle("This session"), byTitle("Resume now"))
+    dialogs.selectQueue.push(
+      byTitle("Parked work (1)"),
+      byTitle("This session"),
+      byTitle("Resume now"),
+    )
     command.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     // The doctor report stays open until Escape closes it.
@@ -93,7 +86,7 @@ describe("tui entry", () => {
 
   it("registers the /adaptive slash command", async () => {
     const { context, layers } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
     })
     await tuiPlugin.setup(context)
@@ -125,14 +118,7 @@ describe("tui entry", () => {
   it("runs the invite flow through the host dialogs", async () => {
     const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: {
-        version: 1,
-        mode: "observe",
-        tiers: { quick: [], standard: [], advanced: [] },
-        pin: null,
-        agentTiers: {},
-        inviteDismissed: false,
-      },
+      settings: settings("observe", { inviteDismissed: false }),
       clientPatches: patches,
       modelList: [modelInfo("prov", "a", "Alpha", [])],
     })
@@ -148,7 +134,7 @@ describe("tui entry", () => {
 
   it("toasts when the settings call fails", async () => {
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       failSettingsGet: true,
     })
@@ -162,17 +148,47 @@ describe("tui entry", () => {
   it("adapts host model info into picker summaries", async () => {
     const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings("active", { standard: [] }),
+      settings: settings("active", {
+        sets: [set("standard", "Standard", [])],
+        defaultSetId: "standard",
+      }),
       clientPatches: patches,
       modelList: [modelInfo("prov", "a", "Alpha", ["high"])],
+      status: status({
+        mode: "active",
+        defaultSetId: "standard",
+        sets: [setStatus("standard", "Standard", [], { isDefault: true })],
+      }),
     })
     await tuiPlugin.setup(context)
     const layer = layers[0] as { commands: { run: () => void }[] }
-    // status → tier editor → add → pick the model → pick the variant → exit menu
-    dialogs.selectQueue.push(undefined)
+    // status → model sets → standard → models → add → model → variant → unwind
+    dialogs.selectQueue.push(
+      "models",
+      { kind: "set", id: "standard" },
+      { kind: "models" },
+      { kind: "add" },
+      { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high"] },
+      { variant: "high" },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    )
     layer.commands[0]?.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(dialogs.alerts.length).toBe(0)
+    expect(dialogs.alerts).toEqual([])
+    expect(patches.at(-1)).toEqual({
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Standard work",
+          models: [{ providerID: "prov", id: "a", variant: "high" }],
+          agentSelectable: true,
+        },
+      ],
+    })
   })
 })
 
@@ -184,7 +200,7 @@ describe("tui entry: full flows", () => {
   it("drives status, receipts, and a mode change through the entry api", async () => {
     const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = setup({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: patches,
       modelList: [modelInfo("prov", "a", "Alpha", [])],
     })
@@ -192,8 +208,8 @@ describe("tui entry: full flows", () => {
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
     const selects = dialogs.selectQueue
-    // menu: status -> receipts -> mode -> global target -> change -> exit
-    selects.push("status", "receipts", "mode", "global", "active", undefined)
+    // menu: status -> receipts -> mode -> active -> exit
+    selects.push("status", "receipts", "mode", "active", undefined)
     run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(dialogs.alerts.some((a) => a.message.includes("No models configured yet"))).toBe(true)
@@ -203,7 +219,7 @@ describe("tui entry: full flows", () => {
 
   it("toasts with the error variant when a dialog throws", async () => {
     const { context, dialogs, layers } = setup({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       failSettingsGet: true,
     })
@@ -217,7 +233,7 @@ describe("tui entry: full flows", () => {
 
   it("toasts the error variant when a dialog rejects with an Error", async () => {
     const { context, dialogs, layers } = setup({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       failSelect: new Error("dialog broke"),
     })
@@ -231,7 +247,7 @@ describe("tui entry: full flows", () => {
 
   it("toasts the error variant when a dialog rejects with a non-error", async () => {
     const { context, dialogs, layers } = setup({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       failSelect: "raw",
     })
@@ -248,7 +264,7 @@ describe("tui entry: full flows", () => {
     async (failure) => {
       const patches: Record<string, unknown>[] = []
       const { context, dialogs, layers } = setup({
-        settings: observedSettings("observe"),
+        settings: settings("observe"),
         clientPatches: patches,
         failPagedSelect: failure,
         receipts: [
@@ -279,18 +295,22 @@ describe("tui entry: full flows", () => {
 
   it("maps an absent model list to an empty picker", async () => {
     const { context, dialogs, layers } = setup({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       modelList: undefined,
+      status: starterStatus(),
     })
     await tuiPlugin.setup(context)
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
-    // tiers -> quick -> add -> cancel picker -> exit tier menu -> exit main
+    // model sets -> quick -> models -> add -> cancel picker -> unwind
     dialogs.selectQueue.push(
       "models",
-      { kind: "tier", tier: "quick" },
+      { kind: "set", id: "quick" },
+      { kind: "models" },
       { kind: "add" },
+      undefined,
+      undefined,
       undefined,
       undefined,
       undefined,
@@ -302,20 +322,31 @@ describe("tui entry: full flows", () => {
   })
 
   it("maps host model info into picker summaries with variants", async () => {
+    const patches: Record<string, unknown>[] = []
     const { context, dialogs, layers } = setup({
-      settings: observedSettings("observe"),
-      clientPatches: [],
+      settings: settings("observe", {
+        sets: [set("standard", "Standard", [])],
+        defaultSetId: "standard",
+      }),
+      clientPatches: patches,
       modelList: [modelInfo("prov", "a", "Alpha", ["high", "low"])],
+      status: status({
+        defaultSetId: "standard",
+        sets: [setStatus("standard", "Standard", [], { isDefault: true })],
+      }),
     })
     await tuiPlugin.setup(context)
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
     dialogs.selectQueue.push(
       "models",
-      { kind: "tier", tier: "standard" },
+      { kind: "set", id: "standard" },
+      { kind: "models" },
       { kind: "add" },
       { providerID: "prov", modelID: "a", name: "Alpha", variants: ["high", "low"] },
       { variant: "high" },
+      undefined,
+      undefined,
       undefined,
       undefined,
     )
@@ -331,13 +362,24 @@ describe("tui entry: full flows", () => {
       { variant: "high" },
       { variant: "low" },
     ])
+    expect(patches.at(-1)).toEqual({
+      sets: [
+        {
+          id: "standard",
+          label: "Standard",
+          description: "Standard work",
+          models: [{ providerID: "prov", id: "a", variant: "high" }],
+          agentSelectable: true,
+        },
+      ],
+    })
   })
 })
 
 describe("tui entry: footer chip", () => {
   it("registers both footer status slots", async () => {
     const { context, slots } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
     })
     await tuiPlugin.setup(context)
@@ -348,7 +390,7 @@ describe("tui entry: footer chip", () => {
 
   it("returns a dispose that unregisters the slots and the event watch", async () => {
     const { context, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
     })
     const dispose = await tuiPlugin.setup(context)
@@ -361,7 +403,7 @@ describe("tui entry: footer chip", () => {
 
   it("fetches settings at boot and refetches on settings-changed", async () => {
     const { context, events, counts } = fakeTuiContext({
-      settings: settingsJSON("active"),
+      settings: settings("active"),
       clientPatches: [],
     })
     await tuiPlugin.setup(context)
@@ -377,7 +419,7 @@ describe("tui entry: footer chip", () => {
 
   it("refetches a session's override on the session-mode-changed event", async () => {
     const { context, events, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       route: { type: "session", sessionID: "ses_1" },
       sessionMode: "active",
@@ -399,7 +441,7 @@ describe("tui entry: footer chip", () => {
 
   it("refetches cached overrides when the global settings change", async () => {
     const { context, events, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       sessionMode: "active",
       status: configuredStatus(),
@@ -427,7 +469,7 @@ describe("tui entry: waiting chip (ADP-024)", () => {
     vi.useFakeTimers()
     try {
       const { context, counts } = fakeTuiContext({
-        settings: settingsJSON("active"),
+        settings: settings("active"),
         clientPatches: [],
       })
       const dispose = await tuiPlugin.setup(context)
@@ -447,7 +489,7 @@ describe("tui entry: waiting chip (ADP-024)", () => {
 
   it("re-reads parked sessions when a mode changes", async () => {
     const { context, events, counts } = fakeTuiContext({
-      settings: settingsJSON("active"),
+      settings: settings("active"),
       clientPatches: [],
     })
     await tuiPlugin.setup(context)
@@ -462,22 +504,15 @@ describe("tui entry: waiting chip (ADP-024)", () => {
     // Regression: a slow poll answering after an event-driven read restored
     // the older snapshot's wait.
     const replies: ((snapshot: unknown) => void)[] = []
-    const snapshot = (waiting: unknown[]) => ({
-      mode: "active",
-      pin: null,
-      tiers: {
-        quick: [],
-        standard: [{ ref: { providerID: "prov", id: "a" } }],
-        advanced: [],
-      },
-      sets: [],
-      parked: waiting.length,
-      waiting,
-      receipts: 0,
-    })
+    const snapshot = (waiting: StatusSnapshot["waiting"]) =>
+      status({
+        mode: "active",
+        waiting,
+        sets: [setStatus("standard", "Standard", [resource()])],
+      })
     const { context, slots, events } = fakeTuiContext({
       // OBSERVE: its chip is uncolored, which jsdom can render.
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       sessionMode: null,
       statusGet: () =>
@@ -492,7 +527,7 @@ describe("tui entry: waiting chip (ADP-024)", () => {
     const [boot, ...later] = replies
     for (const reply of later) reply(snapshot([]))
     boot?.(
-      snapshot([{ sessionID: "ses_1", route: { kind: "tier", tier: "standard" }, resumeAt: null }]),
+      snapshot([{ sessionID: "ses_1", route: { kind: "set", id: "standard" }, resumeAt: null }]),
     )
     await new Promise((resolve) => setTimeout(resolve, 0))
     const node = slots[1]?.render({ sessionID: "ses_1", mode: "normal", showDetails: false })
@@ -502,7 +537,7 @@ describe("tui entry: waiting chip (ADP-024)", () => {
 
   it("keeps the chip on the mode when the status read fails", async () => {
     const { context, slots, counts } = fakeTuiContext({
-      settings: settingsJSON("observe"),
+      settings: settings("observe"),
       clientPatches: [],
       sessionMode: null,
       failStatusGet: true,
@@ -542,7 +577,7 @@ describe("sessionChip", () => {
     expect(sessionChip({ ...base, mode: null, override: undefined })).toBeNull()
   })
 
-  it("asks for setup while no tier is configured, but the wait still wins", () => {
+  it("asks for setup while no model set has models, but the wait still wins", () => {
     expect(setupChip()).toEqual({ text: "Adaptive · run /adaptive to set up", fg: "#e5c07b" })
     expect(
       sessionChip({
@@ -564,7 +599,7 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
     const patches: Record<string, unknown>[] = []
     const sessionPatches: { sessionID: string; mode: OperatingMode | null }[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: patches,
       route: { type: "session", sessionID: "ses_1" },
       sessionMode: "active",
@@ -587,42 +622,43 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
     const patches: Record<string, unknown>[] = []
     const sessionPatches: { sessionID: string; mode: OperatingMode | null }[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings("observe"),
+      settings: settings("observe"),
       clientPatches: patches,
       sessionModePatches: sessionPatches,
     })
     await tuiPlugin.setup(context)
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
-    dialogs.selectQueue.push("mode", "global", "active", undefined)
+    dialogs.selectQueue.push("mode", "active", undefined)
     run()
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(patches.map((patch) => patch["mode"])).toEqual(["active"])
     expect(sessionPatches).toEqual([])
   })
 
-  it("passes the open session into the route flow and pins its request (ADP-055/067)", async () => {
+  it("passes the open session into the pin flow and pins the session", async () => {
     const patches: Record<string, unknown>[] = []
-    const routePatches: { sessionID: string; route: RouteRef | null }[] = []
+    const pinPatches: { sessionID: string; pin: Pin }[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings("observe"),
+      settings: settings("observe", {
+        sets: [set("standard", "Standard", [REF])],
+        defaultSetId: "standard",
+      }),
       clientPatches: patches,
       route: { type: "session", sessionID: "ses_1" },
-      routeRequestPatches: routePatches,
+      sessionPinPatches: pinPatches,
     })
     await tuiPlugin.setup(context)
     const run = (layers[0] as { commands: { run: () => void }[] }).commands[0]?.run
     if (run === undefined) throw new Error("slash command was not registered")
-    // The session menu steers the session's request, not the global settings.
-    dialogs.selectQueue.push(
-      "session",
-      { kind: "route", route: { kind: "tier", tier: "quick" } },
-      undefined,
-    )
+    // root Pin -> session scope -> set pin action -> pick the standard set
+    dialogs.selectQueue.push("pin", "session", "set", { kind: "set", id: "standard" }, undefined)
     run()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(routePatches).toEqual([{ sessionID: "ses_1", route: { kind: "tier", tier: "quick" } }])
+    expect(pinPatches).toEqual([{ sessionID: "ses_1", pin: { kind: "set", setId: "standard" } }])
     expect(patches).toEqual([])
+    expect(dialogs.selects.map((entry) => entry.title)).toContain("This session's pin")
+    expect(dialogs.selects.map((entry) => entry.title)).toContain("Pin a model set")
   })
 
   it("carries the TUI location on every rpc call (project-local installs)", async () => {
@@ -631,7 +667,10 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
     const location = { directory: "/work/project" }
     const rpcCalls: { method: string; options: unknown }[] = []
     const { context, dialogs, layers } = fakeTuiContext({
-      settings: observedSettings("observe"),
+      settings: settings("observe", {
+        sets: [set("standard", "Standard", [REF])],
+        defaultSetId: "standard",
+      }),
       clientPatches: [],
       route: { type: "session", sessionID: "ses_1" },
       location,
@@ -646,8 +685,10 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
       "mode",
       "session",
       { kind: "mode", mode: "active" },
+      "pin",
       "session",
-      { kind: "route", route: { kind: "tier", tier: "quick" } },
+      "set",
+      { kind: "set", id: "standard" },
       "mode",
       "global",
       "active",
@@ -663,8 +704,8 @@ describe("tui entry: session-scoped flows (ADP-054)", () => {
         "receipts.list",
         "session-mode.get",
         "session-mode.set",
-        "route-request.get",
-        "route-request.set",
+        "session-pin.get",
+        "session-pin.set",
       ]),
     )
     expect(

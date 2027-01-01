@@ -5,11 +5,16 @@
  */
 import type { AdaptiveActions } from "../../src/flow/actions.js"
 import type { AdaptiveApi, AdaptiveEnv, AdaptiveView } from "../../src/flow/controller.js"
-import type { RouteRef } from "../../src/routing/tier-policy/types.js"
+import type { Pin } from "../../src/routing/set-policy/types.js"
 import type { Receipt } from "../../src/state/receipts/index.js"
-import type { PatchResult, Settings, SettingsPatch } from "../../src/state/settings/index.js"
-import { SETTINGS_VERSION } from "../../src/state/settings/index.js"
-import type { ResourceStatus, StatusSnapshot } from "../../src/status.js"
+import type {
+  ModelSet,
+  PatchResult,
+  Settings,
+  SettingsPatch,
+} from "../../src/state/settings/index.js"
+import { SETTINGS_VERSION, STARTER_SETS } from "../../src/state/settings/index.js"
+import type { ResourceStatus, SetStatus, StatusSnapshot } from "../../src/status.js"
 import { OPENCODE_COPY } from "../host-copy.js"
 
 export interface Scripted {
@@ -22,17 +27,17 @@ export interface Scripted {
   readonly tables: { title: string; lines: string[] }[]
   readonly toasts: { message: string; variant: string }[]
   readonly patches: SettingsPatch[]
-  readonly routeWrites: (RouteRef | null)[]
+  readonly sessionPinWrites: (Pin | undefined)[]
 }
 
 export function settings(overrides: Partial<Settings> = {}): Settings {
   return {
     version: SETTINGS_VERSION,
     mode: "observe",
-    tiers: { quick: [], standard: [], advanced: [] },
-    sets: [],
-    pin: null,
-    agentTiers: {},
+    sets: STARTER_SETS,
+    retiredSetIds: [],
+    defaultSetId: "standard",
+    pin: { kind: "off" },
     inviteDismissed: true,
     ...overrides,
   }
@@ -41,8 +46,8 @@ export function settings(overrides: Partial<Settings> = {}): Settings {
 export function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return {
     mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [], advanced: [] },
+    pin: { kind: "off" },
+    defaultSetId: "standard",
     sets: [],
     parked: 0,
     waiting: [],
@@ -65,18 +70,42 @@ export function resource(overrides: Partial<ResourceStatus> = {}): ResourceStatu
   }
 }
 
+export function setStatus(overrides: Partial<SetStatus> = {}): SetStatus {
+  return {
+    id: "coding",
+    label: "Coding",
+    description: "",
+    exists: true,
+    isDefault: false,
+    agentSelectable: true,
+    resources: [],
+    ...overrides,
+  }
+}
+
+export function modelSet(overrides: Partial<ModelSet> = {}): ModelSet {
+  return {
+    id: "coding",
+    label: "Coding",
+    description: "",
+    models: [],
+    agentSelectable: true,
+    ...overrides,
+  }
+}
+
 export function scripted(
   options: {
+    settings?: Settings
     status?: StatusSnapshot
     receipts?: Receipt[]
     patch?: PatchResult
     actions?: AdaptiveActions
     sessionID?: string
-    /** The session's current route request (`null` = automatic ladder). */
-    route?: RouteRef | null
-    /** False models a tier-only host: Models and session-route menus omit sets. */
-    modelSets?: boolean
-    /** False leaves the host clock unset (views fall back to the wall clock). */
+    sessionPin?: Pin
+    sessionMode?: "off" | "observe" | "active" | null
+    sessionPinResult?: { ok: true } | { ok: false; errors: string[] }
+    sessionModeResult?: { ok: true } | { ok: false; errors: string[] }
     clock?: boolean
   } = {},
 ): Scripted {
@@ -89,7 +118,7 @@ export function scripted(
     tables: [] as { title: string; lines: string[] }[],
     toasts: [] as { message: string; variant: string }[],
     patches: [] as SettingsPatch[],
-    routeWrites: [] as (RouteRef | null)[],
+    sessionPinWrites: [] as (Pin | undefined)[],
   }
   const view: AdaptiveView = {
     select: (spec) => {
@@ -117,20 +146,21 @@ export function scripted(
       state.toasts.push({ message, variant })
     },
   }
+  const currentSettings = options.settings ?? settings()
   const api: AdaptiveApi = {
-    settings: () => Promise.resolve(settings()),
+    settings: () => Promise.resolve(currentSettings),
     setSettings: (patch) => {
       state.patches.push(patch)
-      return Promise.resolve(options.patch ?? { ok: true, settings: settings() })
+      return Promise.resolve(options.patch ?? { ok: true, settings: currentSettings })
     },
     status: () => Promise.resolve(options.status ?? snapshot()),
     receipts: () => Promise.resolve(options.receipts ?? []),
-    sessionMode: () => Promise.resolve(null),
-    setSessionMode: () => Promise.resolve({ ok: true }),
-    routeRequest: () => Promise.resolve(options.route ?? null),
-    setRouteRequest: (_sessionID, route) => {
-      state.routeWrites.push(route)
-      return Promise.resolve({ ok: true })
+    sessionMode: () => Promise.resolve(options.sessionMode ?? null),
+    setSessionMode: () => Promise.resolve(options.sessionModeResult ?? { ok: true }),
+    sessionPin: () => Promise.resolve(options.sessionPin ?? { kind: "off" }),
+    setSessionPin: (_sessionID, pin) => {
+      state.sessionPinWrites.push(pin)
+      return Promise.resolve(options.sessionPinResult ?? { ok: true })
     },
   }
   const env: AdaptiveEnv = {
@@ -138,7 +168,6 @@ export function scripted(
     api,
     view,
     models: () => [],
-    modelSets: options.modelSets ?? true,
     ...(options.clock === false ? {} : { clock: () => 0 }),
     ...(options.actions === undefined ? {} : { actions: options.actions }),
     ...(options.sessionID === undefined ? {} : { sessionID: options.sessionID }),

@@ -3,7 +3,7 @@
  * privacy of everything persisted (ADP-030/051), user cancellation never
  * failing over (ADP-010), and settings durability (ADP-036).
  */
-// covers: ["ADP-010", "ADP-030", "ADP-036", "ADP-051"]
+// covers: ["ADP-010", "ADP-030", "ADP-036", "ADP-051", "ADP-070", "ADP-072"]
 import { describe, expect, it, vi } from "vitest"
 
 import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
@@ -85,8 +85,8 @@ describe("privacy: nothing the host reports as error text is persisted (ADP-051)
       },
     })
     await flush()
-    // Even the escalation tool's free text is bounded evidence, not a receipt field.
-    supervisor.noteEscalationRequest("s1", `reason ${SECRET}`, `evidence ${SECRET}`)
+    // An agent set selection never persists its rejected message text either.
+    await supervisor.noteAgentSelection("s1", `secret ${SECRET}`)
 
     const everything = JSON.stringify([...storage.data.entries()])
     expect(everything).not.toContain(SECRET)
@@ -191,12 +191,12 @@ describe("settings durability (ADP-036)", () => {
     const before = JSON.stringify(storage.data.get(SETTINGS_KEY))
     const result = await supervisor.updateSettings({
       mode: "bogus" as never,
-      pin: { providerID: "", id: "m" },
-      tiers: { quick: [] } as never,
+      pin: { kind: "set", setId: "Bad ID" },
+      sets: [{ id: "Bad ID", label: "Solo", description: "", models: [], agentSelectable: true }],
     })
     expect(result).toEqual({
       ok: false,
-      errors: ["invalid mode", 'invalid tiers: missing "standard", "advanced"', "invalid pin"],
+      errors: ["invalid mode", 'invalid sets[0].id: "Bad ID"', "invalid pin"],
     })
     expect(JSON.stringify(storage.data.get(SETTINGS_KEY))).toBe(before)
   })

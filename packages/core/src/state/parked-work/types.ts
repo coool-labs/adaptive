@@ -5,14 +5,13 @@
  * is a clean continuation that re-runs routing fresh; it is never the
  * resurrection of a failed network call.
  *
- * v2 replaced the bare tier with a route so a manually selected model set
- * parks, wakes and resumes through the same machinery (ADP-066).
+ * v3 routes only to model sets; v1/v2 tier routes migrate to their set ids.
  */
 import type { ParkReason } from "../../routing/scheduler/types.js"
-import type { RouteRef } from "../../routing/tier-policy/types.js"
+import type { RouteRef } from "../../routing/set-policy/types.js"
 
 export const PARKED_KEY = "coool.adaptive/parked"
-export const PARKED_VERSION = 2
+export const PARKED_VERSION = 3
 /** Product bound — not a user knob. Eviction drops the oldest parkedAt. */
 export const MAX_PARKED = 64
 /** Free-text detail is bounded like every other persisted string. */

@@ -4,7 +4,7 @@
  * ends — without a user prompt, without a second instance doubling the
  * continuation, and without looping when resumes keep failing.
  */
-// covers: ["ADP-022", "ADP-024", "ADP-056"]
+// covers: ["ADP-022", "ADP-024", "ADP-056", "ADP-073"]
 import { describe, expect, it, vi } from "vitest"
 
 import { processLedger, type ProcessLedger } from "../../src/adapters/opencode/process-ledger.js"
@@ -57,7 +57,7 @@ function parkedSeed(attempts?: number): Record<string, unknown> {
       {
         id: "s1#1",
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "all-blocked",
         parkedAt: 5,
         ...(attempts === undefined ? {} : { attempts }),
@@ -169,7 +169,7 @@ describe("parked-work wake", () => {
       // When the wake lands, not just when the quota resets.
       {
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS,
       },
     ])
@@ -208,7 +208,7 @@ describe("parked-work wake", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -277,7 +277,7 @@ describe("parked-work wake", () => {
     expect((await restarted.status()).waiting).toEqual([
       {
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         resumeAt: 1_000 + QUOTA_WINDOW + WAKE_GRACE_MS,
       },
     ])
@@ -339,7 +339,7 @@ describe("parked-work wake", () => {
     await h.supervisor.updateSettings({ mode: "active" })
     expect(h.scheduler.pending().map((timer) => timer.delayMs)).toEqual([UNKNOWN_WAKE_MS])
     expect((await h.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
+      { sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: null },
     ])
     h.clock.now += UNKNOWN_WAKE_MS
     await h.scheduler.fire()
@@ -540,7 +540,7 @@ describe("parked-work wake", () => {
     expect((await h.supervisor.status()).waiting).toEqual([
       {
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         resumeAt: 1_000 + window + WAKE_GRACE_MS,
       },
     ])
@@ -557,7 +557,7 @@ describe("parked-work wake", () => {
     })
     await h.supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 1_000 })
     // The user pins prov/b mid-unit: the pin owns routing, not the quota ladder.
-    await h.supervisor.updateSettings({ pin: wireRef("prov", "b") })
+    await h.supervisor.updateSettings({ pin: { kind: "model", model: ref("prov", "b") } })
     const receipts = parseReceiptsPayload(storedReceipts(h.storage)).length
     await h.supervisor.handleReport(quotaFailure(1_000))
     await flush()
@@ -811,7 +811,7 @@ describe("parked-work wake", () => {
     const h = harness({ ledger: processLedger(holder) })
     await exhaustBoth(h)
     await h.supervisor.setSessionMode("s1", "off")
-    other.noteContinuation("s1", { route: { kind: "tier", tier: "standard" } }, h.clock.now)
+    other.noteContinuation("s1", { route: { kind: "set", id: "standard" } }, h.clock.now)
     await h.supervisor.handleReport(PROMPT)
     expect(parseParkedPayload(storedParked(h.storage))).toHaveLength(1)
     // The next prompt is the user's own.
@@ -957,7 +957,7 @@ describe("parked-work wake", () => {
     const storage = activeStorage()
     const record = {
       sessionID: "s1",
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
       reason: "all-blocked",
     }
     seed(storage, PARKED_KEY, {
@@ -999,7 +999,7 @@ describe("parked-work wake", () => {
     const quiet = await seededHarness({ ledger: processLedger(holder) })
     quiet.clock.now = pump.clock.now
     expect((await quiet.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: due },
+      { sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: due },
     ])
 
     // A live instance with nothing armed: the resources' own time stands.
@@ -1012,7 +1012,7 @@ describe("parked-work wake", () => {
       requestKind: "primary",
     })
     expect((await quiet.supervisor.status()).waiting).toEqual([
-      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: quiet.clock.now },
+      { sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: quiet.clock.now },
     ])
   })
 

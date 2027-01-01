@@ -1,4 +1,4 @@
-// covers: ["ADP-002", "ADP-005", "ADP-010", "ADP-013", "ADP-015", "ADP-016", "ADP-021", "ADP-023", "ADP-024", "ADP-025", "ADP-028", "ADP-056"]
+// covers: ["ADP-002", "ADP-005", "ADP-010", "ADP-013", "ADP-015", "ADP-016", "ADP-021", "ADP-023", "ADP-024", "ADP-025", "ADP-028", "ADP-056", "ADP-073"]
 import { afterEach, describe, expect, it } from "vitest"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
 import { WAKE_GRACE_MS } from "@coool/adaptive-core/execution/parking/wake"
@@ -39,7 +39,6 @@ function harness(
   options: {
     mode?: "active" | "observe" | "off"
     tiers?: Record<string, ModelRef[]>
-    agentTiers?: Record<string, string>
     session?: FakeSupervisorSession
     storage?: KeyFailStorage
     clock?: { now: number }
@@ -51,16 +50,15 @@ function harness(
   const session = options.session ?? new FakeSupervisorSession()
   const storage = options.storage ?? new KeyFailStorage("unused")
   if (options.storage === undefined) {
-    seed(
-      storage,
-      "coool.adaptive/settings",
-      settingsJSON(
-        options.mode ?? "active",
-        options.tiers ?? { quick: [A, B], standard: [C], advanced: [C] },
-        null,
-        options.agentTiers ?? { explore: "quick" },
-      ),
+    // Subagent scenarios run on the Quick set as the default set.
+    const payload = settingsJSON(
+      options.mode ?? "active",
+      options.tiers ?? { quick: [A, B], standard: [C], advanced: [C] },
     )
+    payload["defaultSetId"] = "quick"
+    seed(storage, "coool.adaptive/settings", payload)
+  } else {
+    // A custom storage may still be pinned to a set; routing follows its settings.
   }
   const scheduler = new FakeScheduler()
   const supervisor = makeSupervisor({
@@ -122,7 +120,7 @@ async function park(h: Harness, id = "child") {
   await terminal(h, id)
   expect(parseParkedPayload(storedParked(h.storage))).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ sessionID: id, route: { kind: "tier", tier: "quick" } }),
+      expect.objectContaining({ sessionID: id, route: { kind: "set", id: "quick" } }),
     ]),
   )
 }
@@ -161,24 +159,24 @@ async function succeed(h: Harness, id: string) {
 
 describe("subagent routing without a prompt hook", () => {
   it.each(["child", "parallel-child-2", "nested-grandchild"])(
-    "admits %s on its role tier rather than the parent's tier",
+    "admits %s on the default model set",
     async (id) => {
       const h = harness()
-      await start(h, "parent", C, "general")
+      await start(h, "parent", A, "general")
       await start(h, id)
       expect(h.session.log).toEqual([
-        "switch:parent:fallback/model-c",
+        "switch:parent:subscription-a/model-a",
         `switch:${id}:subscription-a/model-a`,
       ])
       expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
         sessionID: id,
-        route: { kind: "tier", tier: "quick" },
-        decision: { kind: "apply", route: { kind: "tier", tier: "quick" }, model: A },
+        route: { kind: "set", id: "quick" },
+        decision: { kind: "apply", route: { kind: "set", id: "quick" }, model: A },
       })
     },
   )
 
-  it("records the agent selected at child creation before its first unit starts", async () => {
+  it("records the parent link from child creation before its first unit starts", async () => {
     const h = harness()
     // Real host order: the durable agent selection lands first; the child
     // fires no prompt hook and no model-request precedes its first
@@ -187,6 +185,7 @@ describe("subagent routing without a prompt hook", () => {
       kind: "agent-selected",
       sessionID: "child",
       agent: "explore",
+      parentID: "parent",
     })
     await h.supervisor.handleReport({
       kind: "execution-started",
@@ -196,26 +195,28 @@ describe("subagent routing without a prompt hook", () => {
     expect(h.session.log).toEqual(["switch:child:subscription-a/model-a"])
     expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
       sessionID: "child",
-      route: { kind: "tier", tier: "quick" },
-      decision: { kind: "apply", route: { kind: "tier", tier: "quick" }, model: A },
+      route: { kind: "set", id: "quick" },
+      decision: { kind: "apply", route: { kind: "set", id: "quick" }, model: A },
     })
   })
 
-  it("keeps explicit tier requests local to the child", async () => {
+  it("keeps a session pin local to the child", async () => {
     const h = harness()
-    expect(h.supervisor.noteTierRequest("child", "advanced")).toBe(true)
+    await h.supervisor.setSessionPin("child", { kind: "set", setId: "advanced" })
     await start(h)
     await start(h, "sibling")
     expect(h.session.log).toEqual([
       "switch:child:fallback/model-c",
       "switch:sibling:subscription-a/model-a",
     ])
-    expect(await h.supervisor.getRouteRequest("sibling")).toBeNull()
+    expect(await h.supervisor.getSessionPin("sibling")).toEqual({ kind: "off" })
   })
 
-  it("honors a user pin over the child's role tier", async () => {
+  it("honors a global model pin over the child's default set", async () => {
     const h = harness()
-    expect(await h.supervisor.updateSettings({ pin: C })).toMatchObject({ ok: true })
+    expect(await h.supervisor.updateSettings({ pin: { kind: "model", model: C } })).toMatchObject({
+      ok: true,
+    })
     await start(h)
     expect(h.session.log).toEqual(["switch:child:fallback/model-c"])
   })
@@ -292,7 +293,7 @@ describe("subagent horizontal recovery", () => {
     ])
     const receipts = parseReceiptsPayload(storedReceipts(h.storage))
     expect(receipts.some((entry) => entry.decision.kind === "escalate")).toBe(false)
-    expect(receipts.at(-1)).toMatchObject({ route: { kind: "tier", tier: "quick" } })
+    expect(receipts.at(-1)).toMatchObject({ route: { kind: "set", id: "quick" } })
   })
 
   it("skips same-provider siblings on shared subscription exhaustion", async () => {
@@ -421,10 +422,9 @@ describe("subagent concurrency and parent isolation", () => {
     expect(h.session.log.at(-1)).toBe("switch:next:subscription-a/model-a")
   })
 
-  it("capability escalation is local to the child and does not change its sibling's tier", async () => {
+  it("bad work in one child never escalates or changes its sibling's set", async () => {
     const h = harness({ tiers: { quick: [A], standard: [B], advanced: [C] } })
     await start(h)
-    expect(h.supervisor.noteEscalationRequest("child", "larger context", "413 at 200k")).toBe(true)
     await h.supervisor.handleReport({
       kind: "execution-failed",
       sessionID: "child",
@@ -432,14 +432,13 @@ describe("subagent concurrency and parent isolation", () => {
       error: { type: "UnknownError", message: "context length exceeded", status: 413 },
     })
     await flush()
-    const escalation = parseReceiptsPayload(storedReceipts(h.storage)).find(
-      (receipt) => receipt.decision.kind === "escalate",
-    )
-    expect(escalation).toMatchObject({
-      sessionID: "child",
-      decision: { kind: "escalate", tier: "standard", target: B },
+    expect(h.session.log).toEqual(["switch:child:subscription-a/model-a"])
+    const receipts = parseReceiptsPayload(storedReceipts(h.storage))
+    expect(receipts.some((receipt) => receipt.decision.kind === "escalate")).toBe(false)
+    expect(receipts.at(-1)?.outcome).toMatchObject({
+      status: "failed",
+      category: "context_overflow",
     })
-    expect(h.session.log).toContain(CONTINUE("child"))
     await start(h, "sibling")
     expect(h.session.log.at(-1)).toBe("switch:sibling:subscription-a/model-a")
   })
@@ -458,7 +457,7 @@ describe("subagent concurrency and parent isolation", () => {
       expect(h.session.log).toContain(`switch:${id}:subscription-b/model-b`)
     }
     expect(h.session.log.filter((entry) => entry.includes(":parent"))).toEqual([
-      "switch:parent:fallback/model-c",
+      "switch:parent:subscription-a/model-a",
     ])
   })
 
@@ -550,7 +549,7 @@ describe("subagent durable park and resume", () => {
     expect((await h.supervisor.status()).waiting).toEqual([
       {
         sessionID: "child",
-        route: { kind: "tier", tier: "quick" },
+        route: { kind: "set", id: "quick" },
         resumeAt: h.clock.now + QUOTA_WINDOW + WAKE_GRACE_MS,
       },
     ])
@@ -566,7 +565,7 @@ describe("subagent durable park and resume", () => {
     expect(h.scheduler.pending()).toEqual([])
     expect(parseReceiptsPayload(storedReceipts(h.storage)).at(-1)).toMatchObject({
       sessionID: "child",
-      route: { kind: "tier", tier: "quick" },
+      route: { kind: "set", id: "quick" },
       outcome: { status: "succeeded" },
     })
   })

@@ -10,6 +10,8 @@ import { logFailOpen } from "@coool/adaptive-core/log"
 import { OPERATING_MODES } from "@coool/adaptive-core/routing/scheduler/types"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
+import type { Settings } from "@coool/adaptive-core/state/settings/index"
+import type { PatchResult } from "@coool/adaptive-core/state/settings/types"
 import { modeLine } from "./command.js"
 
 /**
@@ -56,9 +58,8 @@ export interface FormSession {
 
 export interface ModeFormSource {
   status(): Promise<StatusSnapshot>
-  setMode(
-    mode: OperatingMode,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] }>
+  settings(): Promise<Settings>
+  setMode(mode: OperatingMode): Promise<PatchResult>
 }
 
 /** Structural `form.replied` payload the host delivers. */
@@ -71,7 +72,11 @@ export interface FormReplyEvent {
 }
 
 /** The picker for one status snapshot: mode as a default-selected option list. */
-export function modeFormInput(sessionID: string, snapshot: StatusSnapshot): ModeFormInput {
+export function modeFormInput(
+  sessionID: string,
+  snapshot: StatusSnapshot,
+  settings: Settings,
+): ModeFormInput {
   return {
     sessionID,
     title: `Adaptive · ${snapshot.mode}`,
@@ -83,14 +88,14 @@ export function modeFormInput(sessionID: string, snapshot: StatusSnapshot): Mode
         title: "Mode",
         // Hosts render this as the request's header, so it carries the status
         // the text command used to post (the form title is not shown).
-        description: `${snapshot.mode} — ${statusSummary(snapshot)}`,
+        description: `${snapshot.mode} — ${statusSummary(snapshot, settings, settings.pin)}`,
         required: true,
         default: snapshot.mode,
         // Mirrors the TUI's mode menu: the current mode is marked in place.
         options: OPERATING_MODES.map((mode) => ({
           value: mode,
           label: mode === snapshot.mode ? `${mode} (current)` : mode,
-          description: modeDescription(mode),
+          description: modeDescription(mode, "global"),
         })),
       },
     ],
@@ -120,7 +125,9 @@ export function modeForms(
   return {
     async open(sessionID: string): Promise<boolean> {
       try {
-        await session.form.create(modeFormInput(sessionID, await source.status()))
+        await session.form.create(
+          modeFormInput(sessionID, await source.status(), await source.settings()),
+        )
         return true
       } catch (error) {
         logFailOpen("form", error)

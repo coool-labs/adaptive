@@ -3,7 +3,6 @@
  * from the status snapshot, rendered problems-first so the first screen
  * answers "is anything wrong, and what do I do".
  */
-import { TIERS } from "../routing/tier-policy/types.js"
 import type { StatusSnapshot } from "../status.js"
 import { healthEntries } from "./status.js"
 import { resourceLabel } from "./tiers.js"
@@ -19,58 +18,89 @@ function plural(count: number, noun: string): string {
   return `${String(count)} ${noun}${count === 1 ? "" : "s"}`
 }
 
-/** Empty tiers/sets, deleted sets, limited models and parked work, from one status snapshot. */
+/** Empty sets, missing defaults, deleted sets, limited models and parked work, from one status snapshot. */
 export function statusChecks(snapshot: StatusSnapshot): DoctorCheck[] {
-  const empty: DoctorCheck[] = TIERS.filter((tier) => snapshot.tiers[tier].length === 0).map(
-    (tier) => ({
+  const existing = snapshot.sets.filter((set) => set.exists)
+  const checks: DoctorCheck[] = []
+
+  if (existing.length === 0) {
+    checks.push({
       state: "warning",
-      message: `${tier}: no configured models`,
-      action: "Add a model in /adaptive → Models.",
-    }),
-  )
-  // A set that lost its models is a valid editing state, but selecting it can
-  // only defer — say so before the user relies on it for a session.
-  const emptySets: DoctorCheck[] = snapshot.sets
-    .filter((set) => set.exists && set.resources.length === 0)
+      message: "No model sets: Adaptive defers to OpenCode",
+      action: "Create a set in /adaptive → Model sets.",
+    })
+  }
+
+  const defaultSet = snapshot.sets.find((set) => set.isDefault)
+  if (defaultSet === undefined) {
+    if (existing.some((set) => set.agentSelectable && set.resources.length > 0)) {
+      checks.push({
+        state: "warning",
+        message: "No default set: the agent may choose one, or set a default",
+        action: "Make a model set the default in /adaptive → Model sets.",
+      })
+    }
+  } else if (defaultSet.resources.length === 0) {
+    checks.push({
+      state: "warning",
+      message: `default set "${defaultSet.label}": no configured models`,
+      action: "Add a model in /adaptive → Model sets.",
+    })
+  }
+
+  const emptySets = existing
+    .filter((set) => set.resources.length === 0 && set.id !== defaultSet?.id && set.agentSelectable)
     .map((set) => ({
-      state: "warning",
+      state: "warning" as const,
       message: `set "${set.label}": no configured models`,
-      action: "Add a model in /adaptive → Models.",
+      action: "Add a model in /adaptive → Model sets.",
     }))
-  // A waiting record whose set was deleted is held, never rerouted. It stays
-  // parked until the set returns or the user cancels it.
+  checks.push(...emptySets)
+
+  const usableSelectable = existing.some((set) => set.agentSelectable && set.resources.length > 0)
+  const usablePinOnly = existing.some((set) => !set.agentSelectable && set.resources.length > 0)
+  if (!usableSelectable && usablePinOnly) {
+    checks.push({
+      state: "warning",
+      message: "No set the agent can choose: pin a set to use Adaptive",
+      action: "Pin a set or let the agent choose after adding a selectable set.",
+    })
+  }
+
+  // A waiting record or pin whose set was deleted is broken, never rerouted.
+  // It stays visible until the set returns or the user repins/cancels.
   const missingSets: DoctorCheck[] = snapshot.sets
     .filter((set) => !set.exists)
     .map((set) => ({
       state: "error",
-      message: `set "${set.id}": deleted but still referenced by parked work or a session route`,
-      action: "Recreate the set, clear the session route, or cancel the parked work.",
+      message: `set "${set.id}": deleted but still referenced by a pin or parked work`,
+      action: "Choose another pin, clear the pin, or cancel the parked work.",
     }))
-  // A model listed in two tiers is one resource with one health state.
+  checks.push(...missingSets)
+
+  // A model listed in two sets is one resource with one health state.
   const limited = new Set(
     healthEntries(snapshot)
       .filter(({ status }) => status.health !== "healthy")
       .map(({ status }) => resourceLabel(status.ref)),
   ).size
-  return [
-    ...empty,
-    ...emptySets,
-    ...missingSets,
+  checks.push(
     limited === 0
       ? { state: "ok", message: "Health: no models limited" }
       : {
           state: "ok",
           message: `Health: ${plural(limited, "model")} limited`,
-          action: "Check /adaptive → Health; reset only after checking the provider.",
+          action: "Check /adaptive → Diagnostics → Health; reset only after checking the provider.",
         },
     snapshot.parked === 0
       ? { state: "ok", message: "No parked work" }
       : {
           state: "ok",
           message: plural(snapshot.parked, "parked task"),
-          action: "Use /adaptive → Parked work in the waiting session.",
+          action: "Use /adaptive → Diagnostics → Parked work in the waiting session.",
         },
-  ]
+  )
+  return checks
 }
 
 const LABELS: Record<DoctorCheck["state"], string> = { ok: "OK", warning: "CHECK", error: "FIX" }

@@ -6,7 +6,7 @@ describe("check planning", () => {
   const scripts = {
     core: [],
     testkit: [],
-    opencode: ["typecheck", "coverage", "build", "e2e:runtime"],
+    opencode: ["typecheck", "coverage", "build", "e2e:runtime", "e2e:desktop"],
     pi: ["typecheck", "coverage"],
   }
 
@@ -73,6 +73,7 @@ describe("check planning", () => {
       "coverage",
       "build",
       "e2e:runtime",
+      "e2e:desktop",
     ])
   })
 

@@ -59,19 +59,29 @@ export function clearParked(ctx: RouteContext): void {
   ctx.ui?.setWorkingMessage()
 }
 
-export function showParked(ctx: RouteContext, record: Parked): void {
+export function showParked(
+  ctx: RouteContext,
+  record: Parked,
+  held = record.reason === "broken-pin",
+): void {
   if (!ctx.hasUI) return
   const when = new Date(record.due).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
   const exhausted = record.wakes >= MAX_WAKES
-  ctx.ui?.setStatus(
-    "adaptive",
-    `${record.tier} parked · ${exhausted ? "needs your input" : `resumes ${when}`}`,
-  )
-  ctx.ui?.setWidget("adaptive", [
-    `Parked: no available ${record.tier} model`,
-    exhausted
-      ? "Automatic retries used up · /adaptive resume tries now"
-      : `Resumes ${when} · /adaptive resume tries now`,
-    "Send a message or pick a model to cancel.",
-  ])
+  const setId = record.route.id
+  const broken = record.reason === "broken-pin"
+  let status: string
+  if (held) status = broken ? `${setId} held · broken pin` : `${setId} held · set unavailable`
+  else status = `${setId} parked · ${exhausted ? "needs your input" : `resumes ${when}`}`
+  ctx.ui?.setStatus("adaptive", status)
+  let headline: string
+  if (held) {
+    headline = broken
+      ? `Held: broken pin — set ${setId} is missing or has no models`
+      : `Held: set ${setId} is unavailable or has no models`
+  } else headline = `Parked: no available model in set ${setId}`
+  let hint: string
+  if (held) hint = "Fix the set or change the pin in /adaptive · /adaptive cancel drops the wait"
+  else if (exhausted) hint = "Automatic retries used up · /adaptive resume tries now"
+  else hint = `Resumes ${when} · /adaptive resume tries now`
+  ctx.ui?.setWidget("adaptive", [headline, hint, "Send a message or pick a model to cancel."])
 }

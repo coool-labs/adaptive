@@ -8,7 +8,7 @@
  * limit changes inside one goal never strand it (ADP-005, ADP-015, ADP-016,
  * ADP-021, ADP-022, ADP-024, ADP-028, ADP-038, ADP-056).
  */
-// covers: ["ADP-005", "ADP-013", "ADP-015", "ADP-016", "ADP-021", "ADP-022", "ADP-024", "ADP-028", "ADP-038", "ADP-056"]
+// covers: ["ADP-005", "ADP-013", "ADP-015", "ADP-016", "ADP-021", "ADP-022", "ADP-024", "ADP-028", "ADP-038", "ADP-056", "ADP-073"]
 import { describe, expect, it } from "vitest"
 
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
@@ -52,10 +52,9 @@ function ladderStorage(
       wireRef("openrouter", "glm-flash"),
     ],
   },
-  agentTiers: Record<string, string> = {},
 ): KeyFailStorage {
   const storage = new KeyFailStorage("unused")
-  seed(storage, "coool.adaptive/settings", settingsJSON("active", tiers, null, agentTiers))
+  seed(storage, "coool.adaptive/settings", settingsJSON("active", tiers, null))
   return storage
 }
 
@@ -242,7 +241,7 @@ describe("goal continuity — the paid fallback's credits deplete", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -274,7 +273,7 @@ describe("goal continuity — the paid fallback's credits deplete", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -405,7 +404,7 @@ describe("goal continuity — several limit changes inside one goal", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         detail: "availability exhausted",
       }),
     ])
@@ -425,7 +424,7 @@ describe("goal continuity — several limit changes inside one goal", () => {
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
       expect.objectContaining({
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         attempts: 1,
       }),
     ])
@@ -473,7 +472,7 @@ describe("goal continuity — every resource exhausted at once", () => {
     expect(status.waiting).toEqual([
       {
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         resumeAt: h.clock.now + 60_000 + WAKE_GRACE_MS,
       },
     ])
@@ -531,45 +530,40 @@ describe("goal continuity — every resource exhausted at once", () => {
 
 describe("goal continuity — subagents on their own tier", () => {
   function subagentStorage(): KeyFailStorage {
-    return ladderStorage(
-      {
-        standard: [
-          wireRef("anthropic", "claude-sonnet-4"),
-          wireRef("openai", "codex-gpt-5"),
-          wireRef("openrouter", "glm-flash"),
-        ],
-        quick: [wireRef("openrouter", "glm-flash")],
-      },
-      { explore: "quick" },
-    )
+    return ladderStorage({
+      standard: [
+        wireRef("anthropic", "claude-sonnet-4"),
+        wireRef("openai", "codex-gpt-5"),
+        wireRef("openrouter", "glm-flash"),
+      ],
+      quick: [wireRef("openrouter", "glm-flash")],
+    })
   }
 
   function sharedTierStorage(): KeyFailStorage {
-    return ladderStorage(
-      {
-        standard: [
-          wireRef("anthropic", "claude-sonnet-4"),
-          wireRef("openai", "codex-gpt-5"),
-          wireRef("openrouter", "glm-flash"),
-        ],
-        quick: [wireRef("anthropic", "claude-sonnet-4"), wireRef("openai", "codex-gpt-5")],
-      },
-      { explore: "quick" },
-    )
+    return ladderStorage({
+      standard: [
+        wireRef("anthropic", "claude-sonnet-4"),
+        wireRef("openai", "codex-gpt-5"),
+        wireRef("openrouter", "glm-flash"),
+      ],
+      quick: [wireRef("anthropic", "claude-sonnet-4"), wireRef("openai", "codex-gpt-5")],
+    })
   }
 
-  async function startSubagent(h: Harness, agent = "explore"): Promise<void> {
+  async function startSubagent(h: Harness, set = "quick"): Promise<void> {
+    await h.supervisor.noteAgentSelection("s-sub", set)
     await h.supervisor.handleReport({
       kind: "model-request",
       sessionID: "s-sub",
-      agent,
+      agent: "explore",
       model: GLM,
       requestKind: "primary",
     })
     await h.supervisor.handleReport({ kind: "prompt", sessionID: "s-sub" })
   }
 
-  it("a subagent runs its own tier while the main session runs the ladder", async () => {
+  it("a subagent runs its selected set while the main session runs the default ladder", async () => {
     const h = harness({ storage: subagentStorage() })
     await h.supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
     expect(h.session.log).toEqual(["switch:s1:anthropic/claude-sonnet-4"])
@@ -611,7 +605,7 @@ describe("goal continuity — subagents on their own tier", () => {
     })
     await flush()
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
-      expect.objectContaining({ sessionID: "s-sub", route: { kind: "tier", tier: "quick" } }),
+      expect.objectContaining({ sessionID: "s-sub", route: { kind: "set", id: "quick" } }),
     ])
     // The parked subagent wakes on its own and continues when credits return.
     h.clock.now += QUOTA_WINDOW + WAKE_GRACE_MS
@@ -652,15 +646,12 @@ describe("goal continuity — subagents on their own tier", () => {
     ])
   })
 
-  it("the main goal parks while the subagent's tier still has room", async () => {
+  it("the main goal parks while the subagent's set still has room", async () => {
     const h = harness({
-      storage: ladderStorage(
-        {
-          standard: [wireRef("anthropic", "claude-sonnet-4")],
-          quick: [wireRef("openrouter", "glm-flash")],
-        },
-        { explore: "quick" },
-      ),
+      storage: ladderStorage({
+        standard: [wireRef("anthropic", "claude-sonnet-4")],
+        quick: [wireRef("openrouter", "glm-flash")],
+      }),
     })
     await runOutOfQuota(h, "s1", CLAUDE)
     expect(parseParkedPayload(storedParked(h.storage)).map((record) => record.sessionID)).toEqual([
@@ -678,19 +669,21 @@ describe("goal continuity — subagents on their own tier", () => {
     ])
   })
 
-  it("no cross-tier borrowing: an empty subagent tier defers and the main goal continues", async () => {
+  it("no cross-set borrowing: an explicitly pinned empty set parks broken-pin while the main goal continues", async () => {
     const h = harness({
-      storage: ladderStorage(
-        {
-          standard: [wireRef("anthropic", "claude-sonnet-4")],
-          advanced: [],
-        },
-        { explore: "advanced" },
-      ),
+      storage: ladderStorage({
+        standard: [wireRef("anthropic", "claude-sonnet-4")],
+        advanced: [],
+      }),
     })
-    await startSubagent(h)
+    await h.supervisor.setSessionPin("s-sub", { kind: "set", setId: "advanced" })
+    await h.supervisor.handleReport({ kind: "prompt", sessionID: "s-sub" })
     const receipts = parseReceiptsPayload(storedReceipts(h.storage))
-    expect(receipts[0]?.decision).toMatchObject({ kind: "defer", reason: "routing-defer" })
+    expect(receipts[0]?.decision).toMatchObject({
+      kind: "park",
+      reason: "broken-pin",
+      detail: 'session pin set "advanced" is empty',
+    })
     expect(h.session.log).toEqual([])
     await h.supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
     expect(h.session.log).toEqual(["switch:s1:anthropic/claude-sonnet-4"])
@@ -826,7 +819,7 @@ describe("goal continuity — a subagent auto-switches off a usage limit mid-run
     })
     await flush()
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([
-      expect.objectContaining({ sessionID: "s-sub", route: { kind: "tier", tier: "standard" } }),
+      expect.objectContaining({ sessionID: "s-sub", route: { kind: "set", id: "standard" } }),
     ])
   })
 })
@@ -948,7 +941,7 @@ describe("goal continuity — the goal finishes without interaction", () => {
     expect(receipts.every((receipt) => receipt.decision.kind === "observe-only")).toBe(true)
   })
 
-  it("a manual pin on the paid fallback: its depletion neither borrows nor strands others", async () => {
+  it("a manual model pin on the paid fallback never fails over or parks", async () => {
     const storage = new KeyFailStorage("unused")
     seed(
       storage,
@@ -969,15 +962,17 @@ describe("goal continuity — the goal finishes without interaction", () => {
     await h.supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
     expect(h.session.log).toEqual(["switch:s1:openrouter/glm-flash"])
     await failUnit(h, "s1", GLM)
-    // Manual intent wins: no silent borrow, and no parked record either.
+    // Manual intent wins: no failover, no park, and no prompt continuation.
     expect(parseParkedPayload(storedParked(h.storage))).toEqual([])
     expect(h.session.log).toEqual(["switch:s1:openrouter/glm-flash"])
-    // The pin is global, and it is blocked: a second session parked on the
-    // same pin gets the pin-blocked park receipt, never a borrowed rung.
+    // The pin still applies even though that model is health-blocked.
     await h.supervisor.handleReport({ kind: "prompt", sessionID: "s2" })
     const receipts = parseReceiptsPayload(storedReceipts(h.storage))
-    expect(receipts.at(-1)?.decision).toMatchObject({ kind: "park", reason: "pin-blocked" })
-    expect(h.session.log).toEqual(["switch:s1:openrouter/glm-flash"])
+    expect(receipts.at(-1)?.decision).toMatchObject({ kind: "apply", reason: "pin" })
+    expect(h.session.log).toEqual([
+      "switch:s1:openrouter/glm-flash",
+      "switch:s2:openrouter/glm-flash",
+    ])
   })
 
   it("codex capacity exhaustion (usage headers) routes around the middle rung", async () => {
@@ -1017,7 +1012,7 @@ describe("goal continuity — parked goal survives idle wake cycles", () => {
       h.clock.now += WAKE_GRACE_MS
       await h.scheduler.fire()
       const [record] = parseParkedPayload(storedParked(h.storage))
-      expect(record).toMatchObject({ sessionID: "s1", route: { kind: "tier", tier: "standard" } })
+      expect(record).toMatchObject({ sessionID: "s1", route: { kind: "set", id: "standard" } })
       expect(record?.attempts).toBeUndefined()
     }
     expect(h.session.log.filter((entry) => entry === CONTINUE("s1"))).toHaveLength(

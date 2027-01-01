@@ -188,7 +188,7 @@ describe("process ledger", () => {
   it("ignores a departed instance's marks", () => {
     const [one, two] = pair()
     one.noteSwitch("s1", A, 1_000)
-    one.noteContinuation("s1", { route: { kind: "tier", tier: "standard" } }, 1_000)
+    one.noteContinuation("s1", { route: { kind: "set", id: "standard" } }, 1_000)
     one.leave()
     // A disposed instance must not steer a survivor with marks it left behind
     // (a released test supervisor would otherwise own the next real prompt).
@@ -224,18 +224,18 @@ describe("process ledger", () => {
     const [one, two] = pair()
     one.noteSwitch("s1", A, 0)
     expect(two.takeSwitch("s1", A, MARK_TTL_MS + 1)).toBe(false)
-    one.noteContinuation("s1", { route: { kind: "tier", tier: "standard" } }, 0)
+    one.noteContinuation("s1", { route: { kind: "set", id: "standard" } }, 0)
     expect(two.takeContinuation("s1", MARK_TTL_MS)).toEqual({
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
     })
   })
 
   it("hands another instance's continuation over once", () => {
     const [one, two] = pair()
-    one.noteContinuation("s1", { route: { kind: "tier", tier: "advanced" }, cycles: 2 }, 10)
+    one.noteContinuation("s1", { route: { kind: "set", id: "advanced" }, cycles: 2 }, 10)
     expect(one.takeContinuation("s1", 10)).toBeUndefined()
     expect(two.takeContinuation("s1", 11)).toEqual({
-      route: { kind: "tier", tier: "advanced" },
+      route: { kind: "set", id: "advanced" },
       cycles: 2,
     })
     expect(two.takeContinuation("s1", 12)).toBeUndefined()
@@ -259,19 +259,19 @@ describe("process ledger", () => {
   it("hands another instance's prompt admission over once, carrying its route and continuation", () => {
     const holder = {}
     const [one, two, three] = [processLedger(holder), processLedger(holder), processLedger(holder)]
-    one.notePromptAdmission("s1", { route: { kind: "tier", tier: "standard" } }, 10)
+    one.notePromptAdmission("s1", { route: { kind: "set", id: "standard" } }, 10)
     expect(one.takePromptAdmission("s1", 10)).toBeUndefined()
-    expect(two.takePromptAdmission("s1", 11)).toEqual({ route: { kind: "tier", tier: "standard" } })
+    expect(two.takePromptAdmission("s1", 11)).toEqual({ route: { kind: "set", id: "standard" } })
     expect(two.takePromptAdmission("s1", 12)).toBeUndefined()
     // Every other instance sees the same admission once.
     expect(three.takePromptAdmission("s1", 12)).toEqual({
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
     })
 
     one.notePromptAdmission("s2", { continuation: true }, 20)
     expect(two.takePromptAdmission("s2", 21)).toEqual({ continuation: true })
     // Stale admissions expire like switches and continuations.
-    one.notePromptAdmission("s3", { route: { kind: "tier", tier: "quick" } }, 0)
+    one.notePromptAdmission("s3", { route: { kind: "set", id: "quick" } }, 0)
     expect(two.takePromptAdmission("s3", MARK_TTL_MS + 1)).toBeUndefined()
   })
 
@@ -305,11 +305,11 @@ describe("process ledger", () => {
   it("withdraws only this instance's own marks", () => {
     const [one, two] = pair()
     one.noteSwitch("s1", A, 0)
-    one.noteContinuation("s1", { route: { kind: "tier", tier: "quick" } }, 0)
+    one.noteContinuation("s1", { route: { kind: "set", id: "quick" } }, 0)
     two.withdrawSwitch("s1")
     two.withdrawContinuation("s1")
     expect(two.takeSwitch("s1", A, 1)).toBe(true)
-    expect(two.takeContinuation("s1", 1)).toEqual({ route: { kind: "tier", tier: "quick" } })
+    expect(two.takeContinuation("s1", 1)).toEqual({ route: { kind: "set", id: "quick" } })
 
     one.noteSwitch("s2", A, 0)
     one.noteContinuation("s2", {}, 0)

@@ -1,4 +1,4 @@
-// covers: ["ADP-010", "ADP-018", "ADP-023", "ADP-024", "ADP-058", "ADP-060"]
+// covers: ["ADP-010", "ADP-018", "ADP-023", "ADP-024", "ADP-058", "ADP-060", "ADP-054", "ADP-057", "ADP-064", "ADP-067", "ADP-070", "ADP-073", "ADP-074"]
 import assert from "node:assert/strict"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -63,7 +63,7 @@ async function initialPark(
   try {
     await terminal.waitForText("(adaptive) auto", { timeout: 20_000 })
     await submit(terminal, prompt)
-    await terminal.waitForText("Parked: no available standard model", { timeout: 10_000 })
+    await terminal.waitForText("Parked: no available model in set standard", { timeout: 10_000 })
     assert.deepEqual(dispatchedModels(trace), [])
     assert.equal(rows(index(options)).length, 1)
     assert.ok(!readFileSync(index(options), "utf8").includes(prompt))
@@ -89,7 +89,7 @@ async function durablePark(
   try {
     await terminal.waitForText("(adaptive) auto", { timeout: 20_000 })
     await submit(terminal, prompt)
-    await terminal.waitForText("Parked: no available standard model", { timeout: 10_000 })
+    await terminal.waitForText("Parked: no available model in set standard", { timeout: 10_000 })
     assert.deepEqual(dispatchedModels(trace), ["standard", "standard"])
     assert.equal(rows(index(options)).length, 1)
     assert.ok(
@@ -170,7 +170,7 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
     const initialFile = await initialPark(saved, trace, initialPrompt)
     terminal = await launchPi({ ...saved, session: initialFile })
     try {
-      await terminal.waitForText("Parked: no available standard model", { timeout: 20_000 })
+      await terminal.waitForText("Parked: no available model in set standard", { timeout: 20_000 })
       assert.deepEqual(dispatchedModels(trace), [], "future initial park dispatched on reopen")
     } finally {
       await terminal.close()
@@ -184,7 +184,7 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
         (events) => events.filter((event) => event["kind"] === "settled").length > initialSettles,
       )
       assert.deepEqual(dispatchedModels(trace), ["standard"])
-      await terminal.waitForText("Adaptive · standard resumed · retrying parked work", {
+      await terminal.waitForText("Adaptive · set standard resumed · retrying parked work", {
         timeout: 10_000,
       })
       assert.equal(userCopies(initialFile, initialPrompt), 1)
@@ -236,7 +236,7 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
     const parked = await durablePark(saved, trace, prompt)
     terminal = await launchPi({ ...saved, tools: "matrix_probe", session: parked.file })
     try {
-      await terminal.waitForText("Parked: no available standard model", { timeout: 20_000 })
+      await terminal.waitForText("Parked: no available model in set standard", { timeout: 20_000 })
       await terminal.waitForText("Send a message or pick a model to cancel.", { timeout: 10_000 })
       assert.equal(
         dispatchedModels(trace).length,
@@ -282,10 +282,10 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
     try {
       await terminal.waitForText("(adaptive) auto", { timeout: 20_000 })
       await submit(terminal, "MATRIX_DROPPED_INPUT")
-      await terminal.waitForText("Parked: no available standard model", { timeout: 10_000 })
+      await terminal.waitForText("Parked: no available model in set standard", { timeout: 10_000 })
       // The card is drawn mid-run; input typed before the run ends is steering input,
       // which parking deliberately leaves to the host.
-      await terminal.waitForText("standard waiting", { timeout: 10_000 })
+      await terminal.waitForText("set standard waiting", { timeout: 10_000 })
       await terminal.waitForQuiet({ quietMs: 100, timeout: 10_000 })
       const token = rows(index(options))[0]?.["token"]
       const parkedFile = sessionFile(trace)
@@ -331,7 +331,7 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
     try {
       await terminal.waitForText("(adaptive) auto", { timeout: 20_000 })
       await submit(terminal, "MATRIX_DURABLE_TOOL_ONCE")
-      await terminal.waitForText("Parked: no available standard model", { timeout: 10_000 })
+      await terminal.waitForText("Parked: no available model in set standard", { timeout: 10_000 })
       assert.deepEqual(dispatchedModels(trace), ["standard", "standard"])
       assert.equal(traceEvents(trace).filter((event) => event["kind"] === "probe").length, 1)
       durableFile = sessionFile(trace)
@@ -351,7 +351,7 @@ export async function exerciseParking(options: PiTerminalOptions): Promise<void>
         (events) => events.filter((event) => event["kind"] === "settled").length > previousSettles,
       )
       assert.deepEqual(dispatchedModels(trace), ["standard", "standard", "standard"])
-      await terminal.waitForText("Adaptive · standard resumed · retrying parked work", {
+      await terminal.waitForText("Adaptive · set standard resumed · retrying parked work", {
         timeout: 10_000,
       })
       assert.equal(

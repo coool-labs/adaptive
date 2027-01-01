@@ -8,14 +8,17 @@ import { routingFixture } from "./routing-fixture.js"
 it("keeps tool-result images in both observed and registered-route compatibility demand", async () => {
   const f = routingFixture({
     ...defaultSettings(),
-    tiers: {
-      quick: [],
-      standard: [
-        { providerID: "local", id: "a" },
-        { providerID: "local", id: "b" },
-      ],
-      advanced: [],
-    },
+    sets: defaultSettings().sets.map((set) =>
+      set.id === "standard"
+        ? {
+            ...set,
+            models: [
+              { providerID: "local", id: "a" },
+              { providerID: "local", id: "b" },
+            ],
+          }
+        : set,
+    ),
   })
   const history: Message[] = [
     {

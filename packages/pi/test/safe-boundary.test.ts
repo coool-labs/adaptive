@@ -13,14 +13,17 @@ if (b === undefined) throw new Error("faux fixture models missing")
 const settings = {
   ...defaultSettings(),
   mode: "active" as const,
-  tiers: {
-    quick: [{ providerID: "local", id: "a" }],
-    standard: [
-      { providerID: "local", id: "a" },
-      { providerID: "local", id: "b" },
-    ],
-    advanced: [{ providerID: "local", id: "b" }],
-  },
+  sets: defaultSettings().sets.map((set) => {
+    let models: { providerID: string; id: string }[]
+    if (set.id === "quick") models = [{ providerID: "local", id: "a" }]
+    else if (set.id === "standard") {
+      models = [
+        { providerID: "local", id: "a" },
+        { providerID: "local", id: "b" },
+      ]
+    } else models = [{ providerID: "local", id: "b" }]
+    return { ...set, models }
+  }),
 }
 const ctx = {
   modelRegistry: { getAvailable: () => faux.models },
@@ -44,7 +47,7 @@ function fixture() {
     receipts: memoryFile(),
     preferences: memoryFile(),
   }
-  const definition = virtualModels(sources, () => []).find((entry) => entry.id === "auto")
+  const [definition] = virtualModels(sources, () => [])
   if (definition === undefined) throw new Error("missing auto model")
   const request = {
     model: a,

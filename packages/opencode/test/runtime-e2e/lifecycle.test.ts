@@ -1,9 +1,10 @@
 /**
  * Runtime E2E: supervision lifecycle on a real OpenCode host (ADP-041).
- * Covers: tier escalation on capability evidence, quota exhaustion
- * classification, circuit breaker half-open probe + preferred recovery,
- * parked-work persistence across restart, durable tool side effects through
- * owned recovery, and native /goal supervision.
+ * Covers: no-escalation capability failure, quota exhaustion classification
+ * and same-set failover, circuit breaker half-open probe + preferred
+ * recovery, parked-work persistence across restart, durable tool side effects
+ * through owned recovery, native /goal supervision, and subagent recovery and
+ * nextChild targeting.
  *
  * Script sequencing: the fake provider repeats its last behavior once the
  * script is exhausted, and fresh sessions consume one benign title behavior
@@ -11,13 +12,14 @@
  * immune to that reset and are used whenever a phase must not leak success
  * behaviors into a later phase.
  */
-// covers: ["ADP-008", "ADP-009", "ADP-013", "ADP-014", "ADP-015", "ADP-016", "ADP-018", "ADP-019", "ADP-022", "ADP-023", "ADP-024", "ADP-025", "ADP-026", "ADP-041"]
+// covers: ["ADP-008", "ADP-009", "ADP-013", "ADP-014", "ADP-015", "ADP-016", "ADP-018", "ADP-019", "ADP-022", "ADP-023", "ADP-024", "ADP-025", "ADP-026", "ADP-041", "ADP-066", "ADP-069", "ADP-072", "ADP-074"]
 import { execFileSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { rpc, scenarioScript, startHost, type StartedHost } from "./helpers.js"
+import { configureSets, MODEL_A, MODEL_B, setOf } from "./sets.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type {
   FakeProviderBehavior,
@@ -64,11 +66,15 @@ const stop = async (host: StartedHost, sessionID: string): Promise<void> => {
 
 const status = async (
   host: StartedHost,
-): Promise<{ mode: string; parked: number; tiers: Record<string, { breaker: string }[]> }> =>
+): Promise<{
+  mode: string
+  parked: number
+  sets: { id: string; resources: { breaker: string }[] }[]
+}> =>
   (await rpc(host).status.get()) as {
     mode: string
     parked: number
-    tiers: Record<string, { breaker: string }[]>
+    sets: { id: string; resources: { breaker: string }[] }[]
   }
 
 const overflow413: FakeProviderScript = {
@@ -95,9 +101,9 @@ const reply = (text: string): FakeProviderScript => ({
   ],
 })
 
-const toolCall = (name: string, args: string): FakeProviderBehavior => ({
+const toolCall = (name: string, args: string, id = "call_t"): FakeProviderBehavior => ({
   body: JSON.stringify({
-    id: "chatcmpl-tool",
+    id: `chatcmpl-${id}`,
     object: "chat.completion",
     created: 1_700_000_000,
     model: "fake-model",
@@ -107,7 +113,7 @@ const toolCall = (name: string, args: string): FakeProviderBehavior => ({
         message: {
           role: "assistant",
           content: null,
-          tool_calls: [{ id: "call_t", type: "function", function: { name, arguments: args } }],
+          tool_calls: [{ id, type: "function", function: { name, arguments: args } }],
         },
         finish_reason: "tool_calls",
       },
@@ -149,32 +155,32 @@ const subagentQuota: FakeProviderBehavior = {
 
 const breakerStatus = async (host: StartedHost): Promise<string> => {
   const snap = await status(host)
-  return snap.tiers["standard"]?.[0]?.breaker ?? "closed"
+  return snap.sets.find((set) => set.id === "standard")?.resources[0]?.breaker ?? "closed"
+}
+
+const callModelOf = (call: { body: string }): string | undefined => {
+  try {
+    const parsed = JSON.parse(call.body) as { model?: unknown }
+    return typeof parsed.model === "string" ? parsed.model : undefined
+  } catch {
+    return undefined
+  }
 }
 
 describe("runtime e2e: supervision lifecycle", () => {
   it(
-    "escalates the tier on context overflow and continues on the escalated resource",
+    "records a context-overflow capability failure on its set without escalation and keeps serving",
     { timeout: 180_000 },
     async () => {
       const host = await startHost({
-        script: overflow413,
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [{ providerID: "fake", id: "fake-model" }],
-          advanced: [{ providerID: "fake", id: "fake-model-2" }],
-        },
-      })
-
-      // Per-model queues: the preferred standard resource answers the fresh
-      // session's title call, then fails every real call with a definitive
-      // 413 (context overflow); the advanced resource always succeeds.
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("spare", "Spare", [MODEL_B])],
+        { defaultSetId: "standard" },
+      )
       host.provider.setModelScripts({
         "fake-model": {
           behaviors: [scenarioScript("success").behaviors[0], overflow413.behaviors[0]],
@@ -182,168 +188,50 @@ describe("runtime e2e: supervision lifecycle", () => {
         "fake-model-2": { behaviors: [scenarioScript("success").behaviors[0]] },
       })
 
-      const run = await host.run({ script: overflow413, text: "summarize a huge corpus" })
-
+      const run = await host.run({ text: "summarize a huge corpus" })
       const list = await pollReceipts(
-        host,
-        (all) => all.some((r) => r.decision.kind === "escalate"),
-        60_000,
-      )
-      const escalate = list.find((r) => r.decision.kind === "escalate")
-      expect(escalate).toBeDefined()
-      if (escalate?.decision.kind !== "escalate") return
-      expect(escalate.decision.step).toBe("tier")
-      expect(escalate.decision.tier).toBe("advanced")
-      expect(escalate.decision.target).toEqual({ providerID: "fake", id: "fake-model-2" })
-      expect(escalate.sessionID).toBe(run.sessionID)
-
-      // The owned continuation opens a fresh unit on the escalated resource;
-      // its provider call succeeds (per-model queue for fake-model-2). The
-      // escalation receipt is recorded unit-less and adopted by the
-      // continuation unit, so the outcome lands on the escalate receipt.
-      const continued = await pollReceipts(
         host,
         (all) =>
           all.some(
             (r) =>
               r.sessionID === run.sessionID &&
-              r.decision.kind === "escalate" &&
-              r.outcome?.status === "succeeded",
+              r.decision.kind === "apply" &&
+              r.outcome?.status === "failed",
           ),
         60_000,
       )
-      expect(
-        continued.some(
-          (r) =>
-            r.sessionID === run.sessionID &&
-            r.decision.kind === "escalate" &&
-            r.outcome?.status === "succeeded",
-        ),
-      ).toBe(true)
-      await stop(host, run.sessionID)
-    },
-  )
-
-  it(
-    "records an agent escalation request through the adaptive_escalate tool and escalates on the unit's failure",
-    { timeout: 180_000 },
-    async () => {
-      const host = await startHost({
-        models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
-      })
-      hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [{ providerID: "fake", id: "fake-model" }],
-          advanced: [{ providerID: "fake", id: "fake-model-2" }],
-        },
-      })
-
-      // The agent asks for stronger capability through the plugin's
-      // adaptive_escalate tool mid-unit, the post-tool model call fails with
-      // a definitive 413, and the recorded agent request joins the
-      // escalation evidence. Per-model queues: title success, the tool call,
-      // then the failing call (the last behavior repeats).
-      host.provider.setModelScripts({
-        "fake-model": {
-          behaviors: [
-            scenarioScript("success").behaviors[0],
-            {
-              body: JSON.stringify({
-                id: "chatcmpl-fake",
-                object: "chat.completion",
-                created: 1_700_000_000,
-                model: "fake-model",
-                choices: [
-                  {
-                    index: 0,
-                    message: {
-                      role: "assistant",
-                      content: null,
-                      tool_calls: [
-                        {
-                          id: "call-esc-1",
-                          type: "function",
-                          function: {
-                            name: "adaptive_escalate",
-                            arguments: JSON.stringify({
-                              reason: "The task needs stronger reasoning",
-                              evidence: "The current model cannot fit the requested corpus",
-                            }),
-                          },
-                        },
-                      ],
-                    },
-                    finish_reason: "tool_calls",
-                  },
-                ],
-                usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-              }),
-            },
-            {
-              status: 413,
-              body: JSON.stringify({ error: { message: "context length exceeded" } }),
-            },
-          ],
-        },
-        "fake-model-2": { behaviors: [scenarioScript("success").behaviors[0]] },
-      })
-
-      const run = await host.run({
-        script: overflow413,
-        text: "summarize a huge corpus",
-      })
-
-      const list = await pollReceipts(
-        host,
-        (all) =>
-          all.some(
-            (r) =>
-              r.decision.kind === "escalate" &&
-              r.decision.evidence.some((entry) => entry.kind === "agent-request"),
-          ),
-        60_000,
-      )
-      const escalate = list.find(
+      const failed = list.find(
         (r) =>
-          r.decision.kind === "escalate" &&
-          r.decision.evidence.some((entry) => entry.kind === "agent-request"),
+          r.sessionID === run.sessionID &&
+          r.decision.kind === "apply" &&
+          r.outcome?.status === "failed",
       )
-      expect(escalate).toBeDefined()
-      if (escalate?.decision.kind !== "escalate") return
-      expect(escalate.decision.step).toBe("tier")
-      expect(escalate.decision.tier).toBe("advanced")
-      expect(escalate.decision.target).toEqual({ providerID: "fake", id: "fake-model-2" })
-      expect(escalate.sessionID).toBe(run.sessionID)
-      // The tool's structured request reached the decision: the agent-request
-      // evidence carries the reason the agent gave (detail is
-      // `<reason>: <evidence>`, bounded).
-      const agentEvidence = escalate.decision.evidence.find(
-        (entry) => entry.kind === "agent-request",
-      )
-      expect(agentEvidence?.detail).toContain("stronger reasoning")
+      expect(failed).toBeDefined()
+      expect(failed?.route).toEqual({ kind: "set", id: "standard" })
+      expect(list.some((r) => r.decision.kind === "escalate")).toBe(false)
+      expect(host.provider.calls.filter((call) => callModelOf(call) === "fake-model-2")).toEqual([])
 
-      // The owned continuation runs on the escalated resource and succeeds;
-      // its outcome attaches to the (unit-less, adopted) escalate receipt.
-      const continued = await pollReceipts(
+      // The host keeps serving a following turn on the same set.
+      host.provider.setModelScripts({
+        "fake-model": { behaviors: [scenarioScript("success").behaviors[0]] },
+      })
+      await host.run({ text: "after capability failure", sessionID: run.sessionID })
+      const after = await pollReceipts(
         host,
         (all) =>
           all.some(
             (r) =>
               r.sessionID === run.sessionID &&
-              r.decision.kind === "escalate" &&
+              r.decision.kind === "apply" &&
               r.outcome?.status === "succeeded",
           ),
         60_000,
       )
       expect(
-        continued.some(
+        after.some(
           (r) =>
             r.sessionID === run.sessionID &&
-            r.decision.kind === "escalate" &&
+            r.decision.kind === "apply" &&
             r.outcome?.status === "succeeded",
         ),
       ).toBe(true)
@@ -352,24 +240,15 @@ describe("runtime e2e: supervision lifecycle", () => {
   )
 
   it(
-    "classifies quota exhaustion and falls back within the tier",
+    "classifies quota exhaustion and falls back within the set",
     { timeout: 180_000 },
     async () => {
       const host = await startHost({
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
 
       // Per-model queues: the preferred resource serves the title call then
@@ -386,7 +265,7 @@ describe("runtime e2e: supervision lifecycle", () => {
       // The 429 carries retry-after 60, so the host does not retry natively
       // and the failure reaches the terminal with the provider's text. The
       // text says the quota is spent: the resource is benched for the quota
-      // window (not a 30s rate limit) and the work continues on the tier
+      // window (not a 30s rate limit) and the work continues on the set
       // sibling without another user prompt (ADP-009, ADP-013).
       const list = await pollReceipts(
         host,
@@ -428,7 +307,7 @@ describe("runtime e2e: supervision lifecycle", () => {
         .filter((m) => m !== "?")
       expect(models).toEqual(["fake-model", "fake-model", "fake-model-2"])
       // Quota-shaped infra failure never escalates capability and never
-      // parks while a tier sibling is healthy (ADP-013).
+      // parks while a set sibling is healthy (ADP-013).
       expect(list.some((r) => r.decision.kind === "escalate")).toBe(false)
       expect(list.some((r) => r.decision.kind === "park")).toBe(false)
       await stop(host, run.sessionID)
@@ -442,16 +321,14 @@ describe("runtime e2e: supervision lifecycle", () => {
       const outage = scenarioScript("outage")
       const host = await startHost({})
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: { quick: [], standard: [{ providerID: "fake", id: "fake-model" }], advanced: [] },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+        defaultSetId: "standard",
       })
 
       // Per-model queue: every fake-model call fails with a 503 (countable
       // outage). The 1s Retry-After keeps the host's native retry loop fast
       // (its own default backoff is ~2s and it waits out larger Retry-After
-      // values verbatim), and the veto ping-pong (recovery = the tier's only
+      // values verbatim), and the veto ping-pong (recovery = the set's only
       // candidate) makes each episode fail in milliseconds — the five
       // consecutive countable failures accumulate within a couple of runs.
       // No success behavior exists in this phase, so no late call can reset
@@ -574,12 +451,12 @@ describe("runtime e2e: supervision lifecycle", () => {
         const record = {
           id: `${warm.sessionID}#1`,
           sessionID: warm.sessionID,
-          tier: "standard",
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           detail: "planted by restart e2e",
           parkedAt: Date.now(),
         }
-        const value = JSON.stringify({ version: 1, parked: [record] })
+        const value = JSON.stringify({ version: 3, parked: [record] })
         execFileSync(
           "sqlite3",
           [
@@ -598,14 +475,8 @@ describe("runtime e2e: supervision lifecycle", () => {
           paths: { home, project },
         })
         hosts.push(second)
-        await rpc(second).settings.set({
-          version: 1,
-          mode: "active",
-          tiers: {
-            quick: [],
-            standard: [{ providerID: "fake", id: "fake-model-2" }],
-            advanced: [],
-          },
+        await configureSets(second, [setOf("standard", "Standard", [MODEL_B])], {
+          defaultSetId: "standard",
         })
         // An unrelated unit drives the host to an idle boundary, at which the
         // parked record is eligible for resumption.
@@ -675,17 +546,8 @@ describe("runtime e2e: supervision lifecycle", () => {
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
 
       const run = await host.run({ script: toolCall, text: "create the marker" })
@@ -693,7 +555,7 @@ describe("runtime e2e: supervision lifecycle", () => {
       // Owned recovery continues the episode after the rate-limited attempt.
       // By the continuation's admission the preferred resource's short
       // rate-limit window has expired, so the same preferred resource is
-      // re-applied — the recovery is horizontal within the tier either way.
+      // re-applied — the recovery is horizontal within the set either way.
       const list = await pollReceipts(
         host,
         (all) =>
@@ -732,17 +594,8 @@ describe("runtime e2e: supervision lifecycle", () => {
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
 
       host.provider.setModelScripts({
@@ -851,10 +704,8 @@ describe("runtime e2e: supervision lifecycle", () => {
       // subagents are separate units sharing provider health (ADP-013).
       const host = await startHost({ script: scenarioScript("success") })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: { quick: [], standard: [{ providerID: "fake", id: "fake-model" }], advanced: [] },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A])], {
+        defaultSetId: "standard",
       })
       host.provider.setScript({
         behaviors: [
@@ -931,7 +782,7 @@ describe("runtime e2e: supervision lifecycle", () => {
       hasFallback: true,
     },
     {
-      label: "an exhausted tier (park)",
+      label: "an exhausted set (park)",
       failure: subagentQuota,
       category: "quota_exhausted",
       hasFallback: false,
@@ -954,31 +805,35 @@ describe("runtime e2e: supervision lifecycle", () => {
         agents: { general: { model: "fake/fake-child" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [
+      // No default: the parent defers on its configured model, while the
+      // parent selects the `quick` set once for its next child via the agent
+      // tool (`target: nextChild`).
+      await configureSets(
+        host,
+        [
+          setOf("quick", "Quick", [
             { providerID: "fake", id: "fake-child" },
             ...(hasFallback ? [{ providerID: "backup", id: "fake-child-2" }] : []),
-          ],
-          // Empty: the parent keeps its configured model, while the child's
-          // role hint routes it to quick (ADP-002).
-          standard: [],
-          advanced: [],
-        },
-        agentTiers: { general: "quick" },
-      })
+          ]),
+        ],
+        { defaultSetId: null },
+      )
       host.provider.setModelScripts({
-        // Title, the subagent launch, then the parent's own continuation. The
-        // background child reports back later; the queue repeats its last
-        // (successful) behavior for those wake-up turns.
+        // Title, the nextChild selection tool call, the subagent launch, then
+        // the parent's own continuation. The background child reports back
+        // later; the queue repeats its last (successful) behavior.
         "fake-model": {
           behaviors: [
             reply("title").behaviors[0],
             toolCall(
+              "adaptive_select_set",
+              JSON.stringify({ setId: "quick", target: "nextChild" }),
+              "call_select",
+            ),
+            toolCall(
               "subagent",
               '{"agent":"general","description":"fallback probe","prompt":"say child recovered"}',
+              "call_subagent",
             ),
             reply("parent complete").behaviors[0],
           ],
@@ -1003,8 +858,8 @@ describe("runtime e2e: supervision lifecycle", () => {
       if (hasFallback) {
         const recoveredReceipt = (r: Receipt): boolean =>
           r.sessionID !== parent.id &&
-          r.route?.kind === "tier" &&
-          r.route.tier === "quick" &&
+          r.route?.kind === "set" &&
+          r.route.id === "quick" &&
           r.decision.kind === "apply" &&
           r.decision.model.providerID === "backup" &&
           r.outcome?.status === "succeeded"
@@ -1015,8 +870,8 @@ describe("runtime e2e: supervision lifecycle", () => {
           all.some(
             (r) =>
               r.sessionID === recovered?.sessionID &&
-              r.route?.kind === "tier" &&
-              r.route.tier === "quick" &&
+              r.route?.kind === "set" &&
+              r.route.id === "quick" &&
               r.outcome?.status === "failed" &&
               r.outcome.category === category,
           ),
@@ -1035,7 +890,7 @@ describe("runtime e2e: supervision lifecycle", () => {
         expect(
           all
             .filter((r) => r.sessionID === parent.id)
-            .every((r) => !(r.route?.kind === "tier" && r.route.tier === "quick")),
+            .every((r) => !(r.route?.kind === "set" && r.route.id === "quick")),
         ).toBe(true)
       } else {
         const parkedReceipt = (r: Receipt): boolean =>
@@ -1045,9 +900,9 @@ describe("runtime e2e: supervision lifecycle", () => {
         const all = await pollReceipts(host, (list) => list.some(parkedReceipt), 45_000)
         const parked = all.find(parkedReceipt)
         expect(parked, diagnostic(all)).toBeDefined()
-        // The first unit was admitted on the child's role tier, so its park
-        // is durable at that route (a lost agent hint would park "standard").
-        expect(parked).toMatchObject({ route: { kind: "tier", tier: "quick" } })
+        // The child's unit was admitted on the nextChild-selected set, so its
+        // park is durable at that route (a lost selection would park default/no route).
+        expect(parked).toMatchObject({ route: { kind: "set", id: "quick" } })
         expect(
           all.some(
             (r) =>

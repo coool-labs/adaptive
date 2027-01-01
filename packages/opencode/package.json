@@ -1,7 +1,7 @@
 {
   "name": "@coool/opencode-adaptive",
   "version": "1.9.0",
-  "description": "Execution supervisor plugin for OpenCode v2: capability-tier routing, structured-evidence escalation, horizontal failure recovery, and resource health tracking.",
+  "description": "Execution supervisor plugin for OpenCode v2: model-set routing, explicit pins, horizontal failure recovery, and resource health tracking.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -46,7 +46,7 @@
     "plugin-test": "opencode-plugin-test",
     "e2e:web": "playwright test",
     "e2e:gui": "vitest run --config test/e2e-gui/vitest.config.ts --coverage",
-    "e2e:desktop": "npm run build && vitest run --config test/e2e-desktop/vitest.config.ts",
+    "e2e:desktop": "npm run build && ADAPTIVE_REQUIRE_DESKTOP_E2E=1 vitest run --config test/e2e-desktop/vitest.config.ts",
     "e2e:tui": "termwright test -- --config test/e2e-tui/vitest.config.ts",
     "traceability": "vite-node ../../scripts/traceability.ts --pkg opencode",
     "verify:release": "npm run verify"

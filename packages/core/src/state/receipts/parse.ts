@@ -9,8 +9,6 @@
  */
 import {
   APPLY_REASONS,
-  ESCALATION_EVIDENCE_KINDS,
-  ESCALATION_STEPS,
   PARK_REASONS,
   SKIP_REASONS,
   SCHEDULER_DEFER_REASONS,
@@ -18,21 +16,43 @@ import {
 import type {
   ApplyDecision,
   DeferDecision,
-  Decision,
-  EscalateDecision,
-  EscalationEvidence,
   ObserveOnlyDecision,
   ParkDecision,
   SkippedCandidate,
 } from "../../routing/scheduler/types.js"
-import { TIERS, isModelSetId } from "../../routing/tier-policy/types.js"
-import type { RouteRef, TierName } from "../../routing/tier-policy/types.js"
+import { isModelSetId } from "../../routing/set-policy/types.js"
 import { INTERRUPT_REASONS } from "../../routing/work-unit/interruption.js"
 import { FAILURE_CATEGORIES } from "../../health/classifier/types.js"
 import { parseModelRef } from "../settings/parse.js"
 import { boundText } from "./bound.js"
 import { MAX_RECEIPTS, RECEIPTS_VERSION } from "./types.js"
-import type { Receipt, ReceiptOutcome } from "./types.js"
+import type {
+  LegacyEscalateDecision,
+  LegacyEscalationEvidence,
+  LegacyTierName,
+  Receipt,
+  ReceiptDecision,
+  ReceiptObserveOnly,
+  ReceiptOutcome,
+  ReceiptRoute,
+} from "./types.js"
+
+const LEGACY_TIERS: readonly LegacyTierName[] = ["quick", "standard", "advanced"]
+const LEGACY_ESCALATION_STEPS = ["variant", "tier"] as const
+const LEGACY_ESCALATION_EVIDENCE = [
+  "agent-request",
+  "reviewer-rejection",
+  "verification-failure",
+  "repeated-failure",
+  "explicit-blocker",
+] as const
+const LEGACY_DEFER_REASONS = [
+  "escalation-not-justified",
+  "escalation-budget-exhausted",
+  "escalation-ceiling",
+  "escalation-no-candidate",
+] as const
+const LEGACY_PARK_REASONS = ["pin-blocked"] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -54,28 +74,35 @@ function parseVocab<V extends readonly string[]>(
   return vocabulary.find((entry) => entry === raw)
 }
 
-function parseTier(raw: unknown): TierName | undefined {
+function parseTier(raw: unknown): LegacyTierName | undefined {
   if (typeof raw !== "string") return undefined
-  return TIERS.find((tier) => tier === raw)
+  return LEGACY_TIERS.find((tier) => tier === raw)
+}
+
+function routeFromSetId(id: string): ReceiptRoute {
+  return { kind: "set", id }
 }
 
 /**
- * Receipt routes migrate from the v1 bare `tier`. A set id is shape-checked
- * only: history must survive the deletion of the set it names.
+ * Receipt routes keep their historical shape: a tier route stays a tier
+ * route and is never remapped to a model set. Set ids are shape-checked only
+ * — history must survive the deletion of the set it names.
  */
-function parseRoute(raw: Record<string, unknown>): RouteRef | undefined {
-  const routeRaw = raw["route"]
-  if (isRecord(routeRaw)) {
-    if (routeRaw["kind"] === "tier") {
-      const tier = parseTier(routeRaw["tier"])
-      return tier === undefined ? undefined : { kind: "tier", tier }
-    }
-    if (routeRaw["kind"] === "set") {
-      const id = routeRaw["id"]
-      return typeof id === "string" && isModelSetId(id) ? { kind: "set", id } : undefined
-    }
-    return undefined
+function parseRouteObject(routeRaw: Record<string, unknown>): ReceiptRoute | undefined {
+  if (routeRaw["kind"] === "tier") {
+    const tier = parseTier(routeRaw["tier"])
+    return tier === undefined ? undefined : { kind: "tier", tier }
   }
+  if (routeRaw["kind"] === "set") {
+    const id = routeRaw["id"]
+    return typeof id === "string" && isModelSetId(id) ? routeFromSetId(id) : undefined
+  }
+  return undefined
+}
+
+function parseRoute(raw: Record<string, unknown>): ReceiptRoute | undefined {
+  const routeRaw = raw["route"]
+  if (isRecord(routeRaw)) return parseRouteObject(routeRaw)
   const tier = parseTier(raw["tier"])
   return tier === undefined ? undefined : { kind: "tier", tier }
 }
@@ -117,29 +144,37 @@ function parseApply(raw: Record<string, unknown>): ApplyDecision | undefined {
   return {
     kind: "apply",
     model,
-    ...(route !== undefined ? { route } : {}),
+    ...(route?.kind === "set" ? { route } : {}),
     reason,
     evidence,
   }
 }
 
-function parseDefer(raw: Record<string, unknown>): DeferDecision | undefined {
+function parseDefer(raw: Record<string, unknown>): DeferDecision | ReceiptDecision | undefined {
   const reason = parseVocab(raw["reason"], SCHEDULER_DEFER_REASONS)
-  if (reason === undefined) return undefined
   const detail = parseDetailBounded(raw["detail"])
-  return { kind: "defer", reason, ...(detail !== undefined ? { detail } : {}) }
+  if (reason !== undefined) {
+    return { kind: "defer", reason, ...(detail !== undefined ? { detail } : {}) }
+  }
+  const legacy = parseVocab(raw["reason"], LEGACY_DEFER_REASONS)
+  if (legacy === undefined) return undefined
+  return { kind: "defer", reason: legacy, ...(detail !== undefined ? { detail } : {}) }
 }
 
-function parsePark(raw: Record<string, unknown>): ParkDecision | undefined {
+function parsePark(raw: Record<string, unknown>): ParkDecision | ReceiptDecision | undefined {
   const reason = parseVocab(raw["reason"], PARK_REASONS)
-  if (reason === undefined) return undefined
   const detail = parseDetailBounded(raw["detail"])
-  return { kind: "park", reason, ...(detail !== undefined ? { detail } : {}) }
+  if (reason !== undefined) {
+    return { kind: "park", reason, ...(detail !== undefined ? { detail } : {}) }
+  }
+  const legacy = parseVocab(raw["reason"], LEGACY_PARK_REASONS)
+  if (legacy === undefined) return undefined
+  return { kind: "park", reason: legacy, ...(detail !== undefined ? { detail } : {}) }
 }
 
-function parseEscalate(raw: Record<string, unknown>): EscalateDecision | undefined {
+function parseEscalate(raw: Record<string, unknown>): LegacyEscalateDecision | undefined {
   const target = parseModelRef(raw["target"])
-  const step = parseVocab(raw["step"], ESCALATION_STEPS)
+  const step = parseVocab(raw["step"], LEGACY_ESCALATION_STEPS)
   const tier = parseTier(raw["tier"])
   const budgetRemainingRaw = raw["budgetRemaining"]
   if (
@@ -152,10 +187,10 @@ function parseEscalate(raw: Record<string, unknown>): EscalateDecision | undefin
   }
   const evidenceRaw = raw["evidence"]
   if (!Array.isArray(evidenceRaw)) return undefined
-  const evidence: EscalationEvidence[] = []
+  const evidence: LegacyEscalationEvidence[] = []
   for (const entry of evidenceRaw.slice(0, 4)) {
     if (!isRecord(entry)) continue
-    const kind = parseVocab(entry["kind"], ESCALATION_EVIDENCE_KINDS)
+    const kind = parseVocab(entry["kind"], LEGACY_ESCALATION_EVIDENCE)
     if (kind === undefined) continue
     const detail = parseDetailBounded(entry["detail"])
     evidence.push({ kind, ...(detail !== undefined ? { detail } : {}) })
@@ -176,13 +211,14 @@ const MAX_PARSE_DEPTH = 2
 function parseObserveOnly(
   raw: Record<string, unknown>,
   depth: number,
-): ObserveOnlyDecision | undefined {
+): ObserveOnlyDecision | ReceiptObserveOnly | undefined {
   if (depth >= MAX_PARSE_DEPTH) return undefined
   const would = parseDecision(raw["would"], depth + 1)
-  return would === undefined ? undefined : { kind: "observe-only", would }
+  if (would === undefined) return undefined
+  return { kind: "observe-only", would }
 }
 
-function parseDecision(raw: unknown, depth = 0): Decision | undefined {
+function parseDecision(raw: unknown, depth = 0): ReceiptDecision | undefined {
   if (!isRecord(raw)) return undefined
   switch (raw["kind"]) {
     case "apply":

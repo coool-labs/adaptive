@@ -73,7 +73,7 @@ it("loads defaults only for a missing file and rejects malformed settings with f
   bindings.read.mockResolvedValueOnce('{"mode":"broken"}')
   await expect(load()).rejects.toThrow("invalid mode")
   bindings.read.mockResolvedValueOnce("not json")
-  await expect(load()).rejects.toThrow("Adaptive settings: invalid JSON")
+  await expect(load()).rejects.toThrow("not valid JSON")
   for (const failure of [
     new Error("denied"),
     Object.assign(new Error("denied"), { code: "EACCES" }),

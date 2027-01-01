@@ -3,7 +3,7 @@
  * work (resume / cancel) and the doctor report — one dialog and one copy for
  * every host, driven through a scripted view.
  */
-// covers: ["ADP-024", "ADP-062"]
+// covers: ["ADP-024", "ADP-062", "ADP-070"]
 import { describe, expect, it } from "vitest"
 import {
   cancelHere,
@@ -16,7 +16,7 @@ import {
 } from "../../src/flow/actions.js"
 import { STATUS_EMPTY_MESSAGE } from "../../src/flow/status.js"
 import type { ModelRef } from "../../src/routing/work-unit/types.js"
-import { resource, scripted, snapshot } from "./fake-env.js"
+import { resource, scripted, setStatus, snapshot } from "./fake-env.js"
 
 const A: ModelRef = { providerID: "prov", id: "a" }
 const B: ModelRef = { providerID: "prov", id: "b" }
@@ -33,14 +33,21 @@ describe("runHealthReset", () => {
     const reset: ModelRef[] = []
     const host = scripted({
       status: snapshot({
-        tiers: {
-          quick: [resource({ ref: A })],
-          standard: [
-            resource({ ref: A }),
-            resource({ ref: B, health: "unavailable", breaker: "open" }),
-          ],
-          advanced: [],
-        },
+        sets: [
+          setStatus({
+            id: "quick",
+            label: "Quick",
+            resources: [resource({ ref: A })],
+          }),
+          setStatus({
+            id: "standard",
+            label: "Standard",
+            resources: [
+              resource({ ref: A }),
+              resource({ ref: B, health: "unavailable", breaker: "open" }),
+            ],
+          }),
+        ],
       }),
     })
     host.picks.push("prov/b")
@@ -69,7 +76,7 @@ describe("runHealthReset", () => {
       return Promise.resolve()
     }
     const status = snapshot({
-      tiers: { quick: [resource({ ref: A })], standard: [], advanced: [] },
+      sets: [setStatus({ id: "quick", label: "Quick", resources: [resource({ ref: A })] })],
     })
     const dismissed = scripted({ status })
     dismissed.picks.push(undefined)
@@ -141,7 +148,7 @@ describe("runParkedWork", () => {
   const waiting = snapshot({
     parked: 2,
     waiting: [
-      { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null },
+      { sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: null },
       { sessionID: "other", route: { kind: "set", id: "fast" }, resumeAt: null },
     ],
   })
@@ -165,7 +172,7 @@ describe("runParkedWork", () => {
   it("lists held work beside waiting work and cancels this session's held wait directly", async () => {
     const status = snapshot({
       parked: 2,
-      waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: null }],
+      waiting: [{ sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: null }],
       held: [{ sessionID: "s2", route: { kind: "set", id: "gone" } }],
     })
     const host = scripted({ status, sessionID: "s2" })
@@ -175,7 +182,7 @@ describe("runParkedWork", () => {
       {
         title: "Parked work",
         options: [
-          { title: "s1", description: "standard · waiting" },
+          { title: "s1", description: "set:standard · waiting" },
           {
             title: "This session (held)",
             description: "held · set:gone · route unavailable or retries spent",
@@ -217,7 +224,7 @@ describe("runParkedWork", () => {
       {
         title: "Parked work",
         options: [
-          { title: "This session", description: "standard · waiting" },
+          { title: "This session", description: "set:standard · waiting" },
           { title: "other", description: "set:fast · waiting" },
         ],
       },
@@ -269,14 +276,14 @@ describe("runParkedWork", () => {
   it("reads the wall clock when the host injects none", async () => {
     const host = scripted({
       status: snapshot({
-        waiting: [{ sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: 0 }],
+        waiting: [{ sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: 0 }],
       }),
       sessionID: "s1",
       clock: false,
     })
     await runParkedWork(host.env, actions)
     expect(host.selects[0]?.options).toEqual([
-      { title: "This session", description: "standard · waiting · resuming" },
+      { title: "This session", description: "set:standard · waiting · resuming" },
     ])
   })
 })

@@ -280,6 +280,10 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const driveFlow = (node: UiNode): void => {
     state.lastFlowNode = node
     const nodes = walk(record(node))
+    if (nodes.some((entry) => entry.props["key"] === "adaptive-flow-loading")) {
+      state.flowConsumed = true
+      return
+    }
     const findButton = (label: string): UiNodeRecord | undefined =>
       nodes.find((entry) => entry.kind === "button" && entry.props["text"] === label)
     const press = (target: UiNodeRecord | undefined): void => {
@@ -377,6 +381,10 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     Open: (id, data) => {
       dialogOpened.push({ id, data })
       if (id === "flow" && state.flowRenderer !== undefined) {
+        if (state.flowOpen) {
+          state.flowData = data
+          return
+        }
         state.flowOpen = true
         state.flowConsumed = false
         state.flowData = data

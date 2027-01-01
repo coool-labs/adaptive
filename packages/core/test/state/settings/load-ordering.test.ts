@@ -1,4 +1,4 @@
-// covers: ["ADP-031", "ADP-036"]
+// covers: ["ADP-031", "ADP-036", "ADP-072"]
 import { expect, it } from "vitest"
 import { SettingsStore, defaultSettings } from "../../../src/state/settings/index.js"
 

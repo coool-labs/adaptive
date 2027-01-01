@@ -145,7 +145,7 @@ describe("parked-work phone notifications", () => {
         {
           id: "u1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
           attempts: MAX_PARKED_ATTEMPTS - 1,

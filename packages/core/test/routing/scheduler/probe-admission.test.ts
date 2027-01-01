@@ -63,7 +63,7 @@ describe("a burst of admissions over one recovering resource", () => {
       expect(decision).toMatchObject({
         kind: "apply",
         model: B,
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "fallback",
       })
     }

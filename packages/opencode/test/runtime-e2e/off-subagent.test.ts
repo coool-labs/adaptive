@@ -1,7 +1,7 @@
-// covers: ["ADP-054", "ADP-068"]
+// covers: ["ADP-054", "ADP-068", "ADP-069", "ADP-074"]
 /**
  * Runtime E2E on a real OpenCode host: a session switched OFF keeps its
- * spawned subagent off too (ADP-054/ADP-068). The capability ladder names a
+ * spawned subagent off too (ADP-054/ADP-068). The default set names a
  * different model than the child inherits, so any Adaptive admission of the
  * child would move it onto `fake-model-2` — which this test would catch. The
  * parent spawns the child through the host's real `subagent` tool; neither
@@ -13,7 +13,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import type { FakeProviderBehavior } from "@coool/adaptive-testkit/fake-provider/scenarios"
 
 import { rpc, startHost, type StartedHost } from "./helpers.js"
-import { MODELS, MODEL_B, callPrompt, configureSets, poll, reply } from "./sets.js"
+import { MODELS, MODEL_B, callPrompt, configureSets, poll, reply, setOf } from "./sets.js"
 
 const hosts: StartedHost[] = []
 
@@ -48,9 +48,11 @@ describe("runtime e2e: a parent switched off keeps its subagent off (ADP-054/ADP
   it("never switches a subagent spawned by an off parent", { timeout: 180_000 }, async () => {
     const host = await startHost({ models: MODELS })
     hosts.push(host)
-    // The standard ladder is MODEL_B: any routed admission of the child would
+    // The default set is MODEL_B: any routed admission of the child would
     // switch it, so a clean run proves the child inherited the parent's OFF.
-    await configureSets(host, [], { tiers: { standard: [MODEL_B] } })
+    await configureSets(host, [setOf("standard", "Standard", [MODEL_B])], {
+      defaultSetId: "standard",
+    })
     const parent = await host.client.session.create()
     await rpc(host).sessionMode.set(parent.id, "off")
     host.provider.setModelScripts({

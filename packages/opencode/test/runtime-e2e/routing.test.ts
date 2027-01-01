@@ -1,19 +1,20 @@
 /**
- * Runtime E2E: routing ladder behaviors on a real OpenCode host (ADP-041).
- * Covers: quick routing, advanced routing, explicit pin override,
- * compatibility rejection (not-in-inventory skip), fail-open on corrupt
- * persisted settings.
+ * Runtime E2E: default-set routing and defer behaviors on a real OpenCode host
+ * (ADP-002, ADP-003, ADP-005, ADP-017, ADP-028, ADP-029, ADP-031, ADP-036,
+ * ADP-041, ADP-066, ADP-069).
  *
- * Routing at runtime is pin → agent-role hint → default standard; the tier
- * hint needs the agent observed once (warm-up) before it can route.
+ * Covers: default set routing, no-default and default-empty defer, pin-only
+ * exclusion from default, compatibility skip (not-in-inventory), and
+ * fail-open on corrupt persisted settings.
  */
-// covers: ["ADP-002", "ADP-003", "ADP-005", "ADP-017", "ADP-028", "ADP-029", "ADP-031", "ADP-036", "ADP-041"]
+// covers: ["ADP-002", "ADP-003", "ADP-005", "ADP-017", "ADP-028", "ADP-029", "ADP-031", "ADP-036", "ADP-041", "ADP-066", "ADP-069", "ADP-071", "ADP-074"]
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { rpc, scenarioScript, startHost, type StartedHost } from "./helpers.js"
+import { configureSets, MODEL_A, MODEL_B, MODELS, setOf } from "./sets.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { Settings } from "@coool/adaptive-core/state/settings/types"
 
@@ -28,107 +29,163 @@ const receipts = async (host: StartedHost): Promise<Receipt[]> => {
   return list as Receipt[]
 }
 
-describe("runtime e2e: routing ladder", () => {
-  it("routes through the agent tier hint after a warm-up unit", { timeout: 120_000 }, async () => {
-    const host = await startHost({
-      script: scenarioScript("success"),
-      models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
-    })
-    hosts.push(host)
-    await rpc(host).settings.set({
-      version: 1,
-      mode: "active",
-      tiers: { quick: [{ providerID: "fake", id: "fake-model-2" }], standard: [], advanced: [] },
-      agentTiers: { build: "quick" },
-    })
+const waitForReceipt = async (
+  host: StartedHost,
+  predicate: (receipt: Receipt) => boolean,
+  timeoutMs = 60_000,
+): Promise<Receipt | undefined> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const found = (await receipts(host)).find(predicate)
+    if (found !== undefined || Date.now() > deadline) return found
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+}
 
-    // First unit: the agent has not been observed yet, so the hint cannot
-    // apply and routing defaults to standard. Second unit: the hint routes.
-    // Both units share one session — the agent hint is observed per session
-    // during the first unit's model requests, and the second unit's
-    // admission (now in the awaited prompt hook, before its own model
-    // resolution) can only see the agent that unit 1 already reported.
-    const warm = await host.run({ script: scenarioScript("success"), text: "warm up" })
-    await host.run({
-      script: scenarioScript("success"),
-      text: "second unit",
-      sessionID: warm.sessionID,
+const modelIds = (host: StartedHost): string[] =>
+  host.provider.calls
+    .map((call) => {
+      try {
+        const parsed = JSON.parse(call.body) as { model?: unknown }
+        return typeof parsed.model === "string" ? parsed.model : "?"
+      } catch {
+        return "?"
+      }
     })
+    .filter((model) => model !== "?")
 
-    const applies = (await receipts(host)).filter(
-      (r) => r.decision.kind === "apply" && r.decision.reason === "preferred",
-    )
-    // Unit 1 defers (agent unobserved); unit 2 routes through the hint.
-    expect(applies.length).toBeGreaterThanOrEqual(1)
-    const last = applies.at(-1)
-    if (last?.decision.kind !== "apply") return
-    expect(last.decision.route).toEqual({ kind: "tier", tier: "quick" })
-    expect(last.decision.model.id).toBe("fake-model-2")
-  })
-
+describe("runtime e2e: model-set routing", () => {
   it(
-    "routes the advanced tier when configured as the agent's tier",
+    "routes by the default set and stamps the receipt with that set route",
     { timeout: 120_000 },
     async () => {
       const host = await startHost({
         script: scenarioScript("success"),
-        models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
+        models: MODELS,
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: { quick: [], standard: [], advanced: [{ providerID: "fake", id: "fake-model-2" }] },
-        agentTiers: { build: "advanced" },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_B])], {
+        defaultSetId: "standard",
       })
 
-      const warm = await host.run({ script: scenarioScript("success"), text: "warm up" })
-      await host.run({
-        script: scenarioScript("success"),
-        text: "second unit",
-        sessionID: warm.sessionID,
-      })
-
-      const applies = (await receipts(host)).filter(
-        (r) => r.decision.kind === "apply" && r.decision.reason === "preferred",
+      const run = await host.run({ script: scenarioScript("success"), text: "do routine work" })
+      const applied = await waitForReceipt(
+        host,
+        (receipt) => receipt.sessionID === run.sessionID && receipt.decision.kind === "apply",
       )
-      expect(applies.length).toBeGreaterThanOrEqual(1)
-      const last = applies.at(-1)
-      if (last?.decision.kind !== "apply") return
-      expect(last.decision.route).toEqual({ kind: "tier", tier: "advanced" })
-      expect(last.decision.model.id).toBe("fake-model-2")
+      expect(applied, JSON.stringify(await receipts(host))).toBeDefined()
+      if (applied?.decision.kind !== "apply") return
+      expect(applied.route).toEqual({ kind: "set", id: "standard" })
+      expect(applied.decision.reason).toBe("preferred")
+      expect(applied.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
+      expect(modelIds(host)).toContain("fake-model-2")
     },
   )
 
   it(
-    "routes by the explicit pin even against the agent tier hint",
+    "defers with no-default when the default is explicitly cleared and leaves the host model",
     { timeout: 120_000 },
     async () => {
-      const host = await startHost({
-        script: scenarioScript("success"),
-        models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
-      })
+      const host = await startHost({ script: scenarioScript("success"), models: MODELS })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: { quick: [{ providerID: "fake", id: "fake-model" }], standard: [], advanced: [] },
-        agentTiers: { build: "quick" },
-        pin: { providerID: "fake", id: "fake-model-2" },
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [MODEL_A]), setOf("alt", "Alt", [MODEL_B])],
+        {
+          defaultSetId: null,
+        },
+      )
+
+      const run = await host.run({ script: scenarioScript("success"), text: "let OpenCode choose" })
+      const deferred = await waitForReceipt(
+        host,
+        (receipt) => receipt.sessionID === run.sessionID && receipt.decision.kind === "defer",
+      )
+      expect(deferred, JSON.stringify(await receipts(host))).toBeDefined()
+      if (deferred?.decision.kind !== "defer") return
+      expect(deferred.decision).toEqual({
+        kind: "defer",
+        reason: "routing-defer",
+        detail: "no-default",
       })
+      // OpenCode's own model stands: no switch to either configured set model.
+      expect(modelIds(host)).not.toContain("fake-model-2")
+      expect((await receipts(host)).some((receipt) => receipt.decision.kind === "apply")).toBe(
+        false,
+      )
+    },
+  )
 
-      // The pin applies on the very first unit — it outranks everything and
-      // needs no observed agent.
-      await host.run({ script: scenarioScript("success"), text: "pinned work" })
+  it(
+    "defers with default-empty when the configured default set has no models",
+    { timeout: 120_000 },
+    async () => {
+      const host = await startHost({ script: scenarioScript("success"), models: MODELS })
+      hosts.push(host)
+      await configureSets(host, [setOf("standard", "Standard", [])], { defaultSetId: "standard" })
 
-      const applies = (await receipts(host)).filter((r) => r.decision.kind === "apply")
-      expect(applies.length).toBeGreaterThanOrEqual(1)
-      const pinned = applies[0]
-      if (pinned?.decision.kind !== "apply") return
-      expect(pinned.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
-      expect(pinned.decision.reason).toBe("pin")
-      // A pin is not a route: the receipt carries no route.
-      expect(pinned.decision.route).toBeUndefined()
+      const run = await host.run({ script: scenarioScript("success"), text: "setup pending" })
+      const deferred = await waitForReceipt(
+        host,
+        (receipt) => receipt.sessionID === run.sessionID && receipt.decision.kind === "defer",
+      )
+      expect(deferred, JSON.stringify(await receipts(host))).toBeDefined()
+      if (deferred?.decision.kind !== "defer") return
+      expect(deferred.decision).toEqual({
+        kind: "defer",
+        reason: "routing-defer",
+        detail: "default-empty",
+      })
+    },
+  )
+
+  it(
+    "never defaults to a pin-only set: only an explicit pin routes it",
+    { timeout: 120_000 },
+    async () => {
+      const host = await startHost({ script: scenarioScript("success"), models: MODELS })
+      hosts.push(host)
+      const pinOnly = setOf("premium", "Premium", [MODEL_B], { agentSelectable: false })
+      const standard = setOf("standard", "Standard", [MODEL_A])
+      // A pin-only set cannot be the default.
+      const rejected = (await rpc(host).settings.set({
+        mode: "active",
+        sets: [standard, pinOnly],
+        defaultSetId: "premium",
+      })) as { ok: boolean; errors: string[] }
+      expect(rejected.ok).toBe(false)
+      expect(rejected.errors.join(" ")).toContain("Pin only")
+
+      await configureSets(host, [standard, pinOnly], { defaultSetId: "standard" })
+      // Ordinary admission uses the selectable default, not the pin-only set.
+      const ordinary = await host.run({ script: scenarioScript("success"), text: "ordinary work" })
+      const defaultApply = await waitForReceipt(
+        host,
+        (receipt) => receipt.sessionID === ordinary.sessionID && receipt.decision.kind === "apply",
+      )
+      expect(defaultApply?.route).toEqual({ kind: "set", id: "standard" })
+      expect(modelIds(host)).not.toContain("fake-model-2")
+
+      // An explicit session pin selects the pin-only set.
+      const pinned = await host.client.session.create()
+      const pin = (await rpc(host).sessionPin.set(pinned.id, {
+        kind: "set",
+        setId: "premium",
+      })) as { ok: boolean }
+      expect(pin.ok).toBe(true)
+      await host.run({ text: "pinned premium work", sessionID: pinned.id })
+      const pinnedApply = await waitForReceipt(
+        host,
+        (receipt) =>
+          receipt.sessionID === pinned.id &&
+          receipt.decision.kind === "apply" &&
+          receipt.route?.kind === "set" &&
+          receipt.route.id === "premium",
+      )
+      expect(pinnedApply).toBeDefined()
+      if (pinnedApply?.decision.kind !== "apply") return
+      expect(pinnedApply.decision.model).toEqual({ providerID: "fake", id: "fake-model-2" })
+      expect(modelIds(host)).toContain("fake-model-2")
     },
   )
 
@@ -138,23 +195,18 @@ describe("runtime e2e: routing ladder", () => {
     async () => {
       const host = await startHost({ script: scenarioScript("success") })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "ghost-model" },
-            { providerID: "fake", id: "fake-model" },
-          ],
-          advanced: [],
-        },
-      })
+      await configureSets(
+        host,
+        [setOf("standard", "Standard", [{ providerID: "fake", id: "ghost-model" }, MODEL_A])],
+        { defaultSetId: "standard" },
+      )
 
       await host.run({ script: scenarioScript("success"), text: "skip ghost" })
 
-      const admission = (await receipts(host)).find(
-        (r) => r.decision.kind === "apply" && r.decision.evidence.skipped.length > 0,
+      const admission = await waitForReceipt(
+        host,
+        (receipt) =>
+          receipt.decision.kind === "apply" && receipt.decision.evidence.skipped.length > 0,
       )
       expect(admission).toBeDefined()
       if (admission?.decision.kind !== "apply") return
@@ -174,7 +226,7 @@ describe("runtime e2e: routing ladder", () => {
       for (const dir of ["config", "data", "cache"]) mkdirSync(join(home, dir))
       try {
         const first = await startHost({ paths: { home, project } })
-        await rpc(first).settings.set({ version: 1, mode: "active" })
+        await rpc(first).settings.set({ mode: "active" })
         await first.close()
 
         // Corrupt the persisted settings row in the host's kv storage.
@@ -188,17 +240,17 @@ describe("runtime e2e: routing ladder", () => {
         )
 
         const second = await startHost({ paths: { home, project } })
+        hosts.push(second)
         // The read path is total: a corrupted record degrades to defaults.
         const settings = (await rpc(second).settings.get()) as Settings
-        expect(settings).toEqual({
-          version: 2,
+        expect(settings).toMatchObject({
+          version: 3,
           mode: "observe",
-          tiers: { quick: [], standard: [], advanced: [] },
-          sets: [],
-          pin: null,
-          agentTiers: {},
+          defaultSetId: "standard",
+          pin: { kind: "off" },
           inviteDismissed: false,
         })
+        expect(settings.sets.map((set) => set.id)).toEqual(["quick", "standard", "advanced"])
         // Ordinary OpenCode behavior continues unsupervised (observe).
         await second.run({ script: scenarioScript("success"), text: "still works" })
         const status = (await rpc(second).status.get()) as { mode: string }

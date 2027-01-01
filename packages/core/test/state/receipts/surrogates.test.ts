@@ -1,7 +1,7 @@
 /**
- * Receipt text bounds must never cut an emoji in half: agent-written escalation
- * evidence ends up in receipts, and a lone surrogate would persist, render as
- * garbage, and throw in URI encoders (ADP-030, ADP-051).
+ * Receipt text bounds must never cut an emoji in half: free-text details end
+ * up in receipts, and a lone surrogate would persist, render as garbage, and
+ * throw in URI encoders (ADP-030, ADP-051).
  */
 // covers: ["ADP-030", "ADP-051"]
 import fc from "fast-check"
@@ -26,19 +26,35 @@ describe("receipt text bounds keep surrogate pairs whole", () => {
     expect(boundText(text)).toBe(`${"a".repeat(MAX_RECEIPT_TEXT - 2)}😀`)
   })
 
-  it("bounds escalate evidence detail without a lone surrogate, and it survives a read", () => {
+  it("bounds boundDecision detail without a lone surrogate", () => {
     const detail = `${"b".repeat(MAX_RECEIPT_TEXT - 1)}🚀 more`
-    const decision = boundDecision({
-      kind: "escalate",
-      target: { providerID: "p", id: "m" },
-      step: "tier",
-      tier: "advanced",
-      evidence: [{ kind: "agent-request", detail }],
-      budgetRemaining: 1,
-    })
+    const decision = boundDecision({ kind: "defer", reason: "routing-defer", detail })
+    expect(decision.kind).toBe("defer")
+    if (decision.kind === "defer") {
+      expect(decision.detail).toBe("b".repeat(MAX_RECEIPT_TEXT - 1))
+      expect(LONE_SURROGATE.test(decision.detail ?? "")).toBe(false)
+    }
+  })
+
+  it("bounds legacy escalation evidence detail on read without a lone surrogate", () => {
+    const detail = `${"b".repeat(MAX_RECEIPT_TEXT - 1)}🚀 more`
     const stored = JSON.stringify({
       version: RECEIPTS_VERSION,
-      receipts: [{ id: 1, at: 1, sessionID: "s", decision }],
+      receipts: [
+        {
+          id: 1,
+          at: 1,
+          sessionID: "s",
+          decision: {
+            kind: "escalate",
+            target: { providerID: "p", id: "m" },
+            step: "tier",
+            tier: "advanced",
+            evidence: [{ kind: "agent-request", detail }],
+            budgetRemaining: 1,
+          },
+        },
+      ],
     })
     const [receipt] = parseReceiptsPayload(JSON.parse(stored))
     const read = receipt?.decision.kind === "escalate" ? receipt.decision.evidence[0]?.detail : ""

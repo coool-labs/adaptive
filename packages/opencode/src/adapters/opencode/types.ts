@@ -7,7 +7,7 @@
  * beyond types.
  */
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { RequestKind } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RequestKind } from "@coool/adaptive-core/routing/set-policy/types"
 
 /**
  * Structural mirror of the wire `Session.StructuredError` (also the classifier

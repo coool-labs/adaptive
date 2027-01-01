@@ -12,7 +12,7 @@ import type {
 import type { AdaptiveApi } from "@coool/adaptive-core/flow/controller"
 import type { DoctorCheck } from "@coool/adaptive-core/flow/doctor"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { SessionModeSetResult } from "@coool/adaptive-core/state/session-modes/types"
@@ -21,7 +21,7 @@ import type {
   Settings,
   SettingsPatch,
 } from "@coool/adaptive-core/state/settings/types"
-import type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
+import type { SessionPinSetResult } from "@coool/adaptive-core/state/session-pins/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import type { RpcClient } from "./rpc.js"
 
@@ -67,12 +67,12 @@ export function createAdaptiveApi(
         .then((out) => out.mode),
     setSessionMode: (sessionID, mode) =>
       rpc.call<SessionModeSetResult>("session-mode.set", { sessionID, mode }, directory()),
-    routeRequest: (sessionID) =>
+    sessionPin: (sessionID) =>
       rpc
-        .call<{ readonly route: RouteRef | null }>("route-request.get", { sessionID }, directory())
-        .then((out) => out.route),
-    setRouteRequest: (sessionID, route) =>
-      rpc.call<RouteRequestSetResult>("route-request.set", { sessionID, route }, directory()),
+        .call<{ readonly pin: Pin }>("session-pin.get", { sessionID }, directory())
+        .then((out) => out.pin),
+    setSessionPin: (sessionID, pin) =>
+      rpc.call<SessionPinSetResult>("session-pin.set", { sessionID, pin }, directory()),
   }
 }
 

@@ -12,7 +12,7 @@
  * re-reads storage first, so a stale instance can neither resurrect a record
  * another instance resumed nor resume it a second time.
  */
-import { isRouteRef } from "../../routing/tier-policy/types.js"
+import { isRouteRef } from "../../routing/set-policy/types.js"
 import { parseParkedPayload } from "./parse.js"
 import { MAX_PARKED, MAX_PARKED_TEXT, PARKED_VERSION } from "./types.js"
 import type { ParkedPayload, ParkedRecord, ParkedStorage } from "./types.js"
@@ -41,7 +41,7 @@ function assertParkable(record: ParkedRecord): void {
     throw new Error("invalid parked record: parkedAt must be a non-negative finite number")
   }
   if (!isRouteRef(record.route)) {
-    throw new Error("invalid parked record: route must be a tier or model-set reference")
+    throw new Error("invalid parked record: route must be a model-set reference")
   }
   // A dropped count would silently reset the resume budget (ADP-011).
   if (

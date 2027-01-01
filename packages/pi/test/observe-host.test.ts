@@ -9,14 +9,17 @@ import { observeInput } from "../src/host/observe.js"
 it("observes full history rather than recommending a model that only fits the new prompt", async () => {
   const f = routingFixture({
     ...defaultSettings(),
-    tiers: {
-      quick: [],
-      standard: [
-        { providerID: "local", id: "a" },
-        { providerID: "local", id: "b" },
-      ],
-      advanced: [],
-    },
+    sets: defaultSettings().sets.map((set) =>
+      set.id === "standard"
+        ? {
+            ...set,
+            models: [
+              { providerID: "local", id: "a" },
+              { providerID: "local", id: "b" },
+            ],
+          }
+        : set,
+    ),
   })
   const messages = [{ role: "user" as const, content: "history".repeat(1000), timestamp: 0 }]
   const ctx = {
@@ -45,7 +48,9 @@ it("observes full history rather than recommending a model that only fits the ne
 it("captures feedback before awaits, reports observation before quiet notes, and isolates feedback failures", async () => {
   const f = routingFixture({
     ...defaultSettings(),
-    tiers: { quick: [], standard: [{ providerID: "local", id: "a" }], advanced: [] },
+    sets: defaultSettings().sets.map((set) =>
+      set.id === "standard" ? { ...set, models: [{ providerID: "local", id: "a" }] } : set,
+    ),
   })
   const ctx = {
     model: f.a,
@@ -68,7 +73,7 @@ it("captures feedback before awaits, reports observation before quiet notes, and
   expect(capture).toHaveBeenCalledWith(ctx)
   expect(show).not.toHaveBeenCalled()
   await pending
-  expect(show).toHaveBeenCalledExactlyOnceWith({ kind: "observing", tier: "standard" })
+  expect(show).toHaveBeenCalledExactlyOnceWith({ kind: "observing", set: "standard" })
   expect(f.host.appendEntry).not.toHaveBeenCalled()
 })
 
@@ -107,14 +112,17 @@ it("reports degraded observation and never lets feedback interrupt the user", as
 it("uses the SDK's compacted and edited context, ignores Adaptive notes, and keeps historical images", async () => {
   const f = routingFixture({
     ...defaultSettings(),
-    tiers: {
-      quick: [],
-      standard: [
-        { providerID: "local", id: "a" },
-        { providerID: "local", id: "b" },
-      ],
-      advanced: [],
-    },
+    sets: defaultSettings().sets.map((set) =>
+      set.id === "standard"
+        ? {
+            ...set,
+            models: [
+              { providerID: "local", id: "a" },
+              { providerID: "local", id: "b" },
+            ],
+          }
+        : set,
+    ),
   })
   const timestamp = "2026-01-01T00:00:00.000Z"
   const entries: SessionEntry[] = [
@@ -187,6 +195,32 @@ it("uses the SDK's compacted and edited context, ignores Adaptive notes, and kee
     decision: { would: { model: { id: "a" } } },
   })
   expect(f.host.appendEntry).not.toHaveBeenCalled()
+})
+
+it("reports an observing setup fallback when the default route defers", async () => {
+  const f = routingFixture({ ...defaultSettings(), defaultSetId: null, sets: [] })
+  const ctx = {
+    model: f.a,
+    modelRegistry: { getAvailable: () => f.faux.models },
+    sessionManager: {
+      getBranch: () => [],
+      getSessionId: () => "session",
+      buildSessionProjection: () => ({
+        messages: [],
+        entries: [],
+        thinkingLevel: "off",
+        model: null,
+      }),
+    },
+  }
+  const show = vi.fn()
+  await observeInput(
+    f.host,
+    f.sources,
+    { last: undefined },
+    () => show,
+  )({ type: "input", source: "interactive", text: "next" }, ctx)
+  expect(show).toHaveBeenCalledExactlyOnceWith({ kind: "observing", set: "default" })
 })
 
 it("fails open without a full-context API and performs no routing work while OFF", async () => {

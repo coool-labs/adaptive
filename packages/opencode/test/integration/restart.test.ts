@@ -3,11 +3,10 @@
  * parked work) must survive a restart; runtime-only state (breaker, rate
  * windows, capacity sensor readings, per-unit budgets) resets honestly.
  */
-// covers: ["ADP-024", "ADP-030", "ADP-036"]
+// covers: ["ADP-024", "ADP-030", "ADP-036", "ADP-072"]
 import { describe, expect, it } from "vitest"
 
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
-import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
 import {
   INTERRUPTED_USER,
   activeStorage,
@@ -18,25 +17,32 @@ import {
   readState,
   ref,
   selected,
-  seed,
-  settingsJSON,
   startTracking,
   succeeded,
-  wireRef,
 } from "./helpers.js"
 import { parseParkedPayload } from "@coool/adaptive-core/state/parked-work/index"
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/index"
 import { storedParked, storedReceipts } from "../supervisor/helpers.js"
 
 describe("restart round-trips", () => {
-  it("carries settings across a restart", async () => {
+  it("carries settings, model sets, defaults and pins across a restart", async () => {
     const storage = activeStorage()
     const first = makeSupervisor({ storage, session: new FakeSupervisorSession() })
-    const result = await first.updateSettings({ mode: "observe" })
+    const result = await first.updateSettings({
+      mode: "observe",
+      pin: { kind: "model", model: ref("prov", "a") },
+    })
     expect(result).toMatchObject({ ok: true })
 
     const second = makeSupervisor({ storage, session: new FakeSupervisorSession() })
-    expect(await second.settings()).toMatchObject({ mode: "observe" })
+    const loaded = await second.settings()
+    expect(loaded.mode).toBe("observe")
+    expect(loaded.defaultSetId).toBe("standard")
+    expect(loaded.pin).toEqual({ kind: "model", model: ref("prov", "a") })
+    expect(loaded.sets.find((set) => set.id === "standard")?.models).toEqual([
+      ref("prov", "a"),
+      ref("prov", "b"),
+    ])
   })
 
   it("continues receipt ids across a restart (newest first)", async () => {
@@ -161,49 +167,6 @@ describe("restart round-trips", () => {
     await second.handleRetry(fresh)
     // A new unit has an empty budget: the veto path applies again.
     expect(fresh.decision).toEqual({ retry: false })
-  })
-
-  it("gives a fresh unit a fresh escalation budget across a restart", async () => {
-    const storage = activeStorage()
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", {
-        standard: [wireRef("prov", "a")],
-        advanced: [wireRef("prov", "b")],
-      }),
-    )
-    const session = new FakeSupervisorSession()
-    const first = makeSupervisor({ storage, session })
-    for (let i = 0; i < 2; i += 1) {
-      await startTracking(first, ref("prov", "a"), 10)
-      await first.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: { type: "UnknownError", message: "", status: 413 },
-      })
-      await flush()
-    }
-    const escalations = parseReceiptsPayload(storedReceipts(storage)).filter(
-      (receipt) => receipt.decision.kind === "escalate",
-    )
-    expect(escalations).toHaveLength(2)
-
-    const second = makeSupervisor({ storage, session })
-    await startTracking(second, ref("prov", "a"), 30)
-    await second.handleReport({
-      kind: "execution-failed",
-      sessionID: "s1",
-      at: 40,
-      error: { type: "UnknownError", message: "", status: 413 },
-    })
-    await flush()
-    const after = parseReceiptsPayload(storedReceipts(storage)).filter(
-      (receipt) => receipt.decision.kind === "escalate",
-    )
-    // The third failure escalates again — budget is per unit.
-    expect(after).toHaveLength(3)
   })
 
   it("resets capacity sensor readings on restart (telemetry is not durable)", async () => {

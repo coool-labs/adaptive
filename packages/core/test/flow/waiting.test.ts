@@ -49,12 +49,12 @@ describe("waitingSessions", () => {
   it("maps each parked session to its resume time", () => {
     const snapshot: StatusSnapshot = {
       mode: "active",
-      pin: null,
-      tiers: { quick: [], standard: [], advanced: [] },
+      pin: { kind: "off" },
+      defaultSetId: "standard",
       sets: [],
       parked: 2,
       waiting: [
-        { sessionID: "s1", route: { kind: "tier", tier: "standard" }, resumeAt: 5000 },
+        { sessionID: "s1", route: { kind: "set", id: "standard" }, resumeAt: 5000 },
         { sessionID: "s2", route: { kind: "set", id: "opus" }, resumeAt: null },
       ],
       held: [],

@@ -1,4 +1,4 @@
-// covers: ["ADP-007", "ADP-013", "ADP-019", "ADP-023", "ADP-024", "ADP-029", "ADP-031"]
+// covers: ["ADP-007", "ADP-013", "ADP-019", "ADP-023", "ADP-024", "ADP-029", "ADP-031", "ADP-073"]
 import { describe, expect, it, vi } from "vitest"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
 import { RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/types"
@@ -85,7 +85,7 @@ async function tripSibling(supervisor: Supervisor): Promise<void> {
 }
 
 describe("terminal availability recovery", () => {
-  it("parks an exhausted tier instead of escalating or prompting a blocked resource", async () => {
+  it("parks an exhausted set instead of escalating or prompting a blocked resource", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
@@ -102,7 +102,7 @@ describe("terminal availability recovery", () => {
     expect(parseParkedPayload(storedParked(storage))).toMatchObject([
       {
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "all-blocked",
         detail: "availability exhausted",
       },
@@ -248,7 +248,7 @@ describe("terminal availability recovery", () => {
     })
   })
 
-  it("records a defer when no tier is configured", async () => {
+  it("records a defer when the default set is empty", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     seed(storage, SETTINGS_KEY, settingsJSON("active"))
@@ -259,7 +259,7 @@ describe("terminal availability recovery", () => {
     expect(session.log).toEqual([])
     expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toMatchObject({
       kind: "defer",
-      detail: "tier-not-configured",
+      detail: "default-empty",
     })
     expect(parseParkedPayload(storedParked(storage))).toEqual([])
   })
@@ -284,7 +284,7 @@ describe("terminal availability recovery", () => {
     expect(parseParkedPayload(storedParked(storage))).toEqual([])
   })
 
-  it("does not borrow a tier when an explicit pin exhausts its quota", async () => {
+  it("does not borrow a set when an explicit model pin exhausts its quota", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     seed(storage, SETTINGS_KEY, settingsJSON("active", {}, wireRef("prov", "a")))

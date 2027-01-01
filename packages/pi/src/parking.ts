@@ -1,13 +1,15 @@
 // covers: ["ADP-024", "ADP-060"]
 import { MAX_PARKED_ATTEMPTS } from "@coool/adaptive-core/execution/parking/plan"
-import { isTierName, type TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import { isModelSetId, type SetRoute } from "@coool/adaptive-core/routing/set-policy/types"
+import { PARK_REASONS, type ParkReason } from "@coool/adaptive-core/routing/scheduler/types"
 import type { JsonFile } from "./store.js"
 
 /** Metadata only: user input stays in Pi's own session file, never this index. */
 export interface Parked {
   readonly session: string
   readonly token: string
-  readonly tier: TierName
+  readonly route: SetRoute
+  readonly reason: ParkReason
   readonly due: number
   readonly wakes: number
   readonly claimed: boolean
@@ -22,7 +24,7 @@ export interface ParkingSources {
 /**
  * Failed wake deliveries before a parked task stops auto-waking (the same
  * give-up budget OpenCode derives from MAX_PARKED_ATTEMPTS). A wake that
- * re-parks because the tier is still blocked does not consume the budget:
+ * re-parks because the set is still blocked does not consume the budget:
  * waiting for a stated reset is free, only resumed work that failed again
  * counts.
  */
@@ -41,10 +43,33 @@ function field(value: unknown, key: string): unknown {
     : undefined
 }
 
+function parseRoute(value: unknown): { route: SetRoute; legacy: boolean } {
+  const rawRoute = field(value, "route")
+  if (rawRoute !== undefined) {
+    const kind = field(rawRoute, "kind")
+    const id = field(rawRoute, "id")
+    if (kind !== "set" || typeof id !== "string" || !isModelSetId(id))
+      throw new Error("Adaptive parked: route must be a model set route")
+    return { route: { kind: "set", id }, legacy: false }
+  }
+  const tier = field(value, "tier")
+  if (tier !== "quick" && tier !== "standard" && tier !== "advanced")
+    throw new Error("Adaptive parked: route must be a model set route")
+  return { route: { kind: "set", id: tier }, legacy: true }
+}
+
+function parseReason(value: unknown, legacy: boolean): ParkReason {
+  const reason = field(value, "reason")
+  if (reason === undefined && legacy) return "all-blocked"
+  if (typeof reason !== "string") throw new Error("Adaptive parked: reason is invalid")
+  const found = PARK_REASONS.find((entry) => entry === reason)
+  if (found === undefined) throw new Error("Adaptive parked: reason is invalid")
+  return found
+}
+
 export function parseParked(value: unknown): Parked {
   const session = field(value, "session")
   const token = field(value, "token")
-  const tier = field(value, "tier")
   const due = field(value, "due")
   const wakes = field(value, "wakes")
   const claimed = field(value, "claimed")
@@ -52,8 +77,8 @@ export function parseParked(value: unknown): Parked {
     throw new Error("Adaptive parked: session must be a non-empty string")
   if (typeof token !== "string" || token.length === 0)
     throw new Error("Adaptive parked: token must be a non-empty string")
-  if (typeof tier !== "string" || !isTierName(tier))
-    throw new Error("Adaptive parked: tier must be quick, standard, or advanced")
+  const { route, legacy } = parseRoute(value)
+  const reason = parseReason(value, legacy)
   if (typeof due !== "number" || !Number.isFinite(due) || due < 0)
     throw new Error("Adaptive parked: due must be a finite timestamp")
   // Manual retries after the give-up may keep failing, so `wakes` has no
@@ -61,7 +86,7 @@ export function parseParked(value: unknown): Parked {
   if (typeof wakes !== "number" || !Number.isSafeInteger(wakes) || wakes < 0)
     throw new Error("Adaptive parked: wakes must be a non-negative integer")
   if (typeof claimed !== "boolean") throw new Error("Adaptive parked: claimed must be boolean")
-  return { session, token, tier, due, wakes, claimed }
+  return { session, token, route, reason, due, wakes, claimed }
 }
 
 function records(value: unknown): Parked[] {

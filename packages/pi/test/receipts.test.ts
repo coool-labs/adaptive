@@ -7,7 +7,7 @@ const input = {
   sessionID: "s",
   unitID: "u",
   at: 100,
-  tier: "standard" as const,
+  route: { kind: "set" as const, id: "standard" },
   decision: { kind: "defer" as const, reason: "routing-defer" as const },
 }
 

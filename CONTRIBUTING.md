@@ -2,7 +2,7 @@ covers: ["ADP-046"]
 
 # Contributing to Adaptive
 
-An OpenCode v2 plugin that supervises execution episodes: capability-tier routing (quick / standard / advanced), structured-evidence escalation, horizontal failure recovery, and resource-health tracking. The requirements live in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) and the test layers in [packages/opencode/docs/TEST_STRATEGY.md](packages/opencode/docs/TEST_STRATEGY.md).
+A multi-host execution supervisor (OpenCode v2 plugin and Pi extension) that routes each execution episode to a configured model set or exact pinned model, applies tri-state global/session pins, recovers horizontally within the selected set through provider failures and quota limits, and tracks resource health. There are no capability ranks or automatic escalation ladder. The requirements live in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), the architecture in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the test layers in [packages/opencode/docs/TEST_STRATEGY.md](packages/opencode/docs/TEST_STRATEGY.md) and [packages/pi/docs/TEST_STRATEGY.md](packages/pi/docs/TEST_STRATEGY.md).
 
 ## Setup
 
@@ -31,11 +31,15 @@ npm run doctor                   # diagnose local prerequisites
 
 `check` compares against `main` and includes staged, unstaged, and untracked
 changes. Shared/root changes select every workspace. `verify` adds build,
-packaging, packed-host checks, runtime E2E, UI E2E, and traceability in order.
-It builds before runtime E2E so a clean checkout needs no stale artifacts.
-Logs land in `test-artifacts/run/<workspace>/<step>.log`; failures show the
-last 40 lines. Explicit `--skip <step>` options appear in the final verdict;
-a skipped run is not release evidence.
+packaging, packed-host checks, runtime E2E, GUI/Web/TUI/Desktop E2E, and
+traceability in order. It builds before runtime E2E so a clean checkout needs no
+stale artifacts. Logs land in `test-artifacts/run/<workspace>/<step>.log`;
+failures show the last 40 lines. Explicit `--skip <step>` options appear in the
+final verdict; a skipped run is not release evidence. The real Desktop gate
+(`e2e:desktop`) sets `ADAPTIVE_REQUIRE_DESKTOP_E2E=1`: a missing OpenCode
+Desktop app, built GUI bundle or inspector fails the gate instead of silently
+skipping (an explicit local `ADAPTIVE_ALLOW_DESKTOP_SKIP=1` is a recorded skip,
+never release evidence).
 
 Individual gates remain available:
 
@@ -49,11 +53,13 @@ npm run coverage       # vitest + 100% statement/branch/function/line gate on sr
 npm run build          # bundled plugins + GUI bundle
 npm run pack:check     # tarball inspection + publish dry-run (ADP-048)
 npm run plugin-test    # packed plugin against real OpenCode hosts (2.2.1 / current / latest)
-npm run e2e:runtime    # real-host routing, recovery, persistence and RPC
+npm run e2e:runtime    # real-host model-set/pin routing, recovery, persistence and RPC
 npm run e2e:gui        # GUI /adaptive journeys: built bundle + stand-in host on a real server (100% coverage gate)
-npm run e2e:web        # Playwright web E2E (Chromium + WebKit, desktop + narrow)
-npm run e2e:tui        # Termwright PTY TUI E2E (80x24 / narrow / wide)
-npm run traceability   # requirement-coverage gate (ADP-047)
+npm run e2e:web        # Playwright web E2E (Chromium desktop + narrow 390x844, WebKit)
+npm run e2e:tui        # Termwright PTY TUI E2E (80x24, 100x30, 200x50; global + project-local)
+npm run e2e:desktop    # real OpenCode Desktop app via Rune (required gate; fails if app/bundle missing)
+npm run traceability   # requirement + required-surface coverage gate (ADP-047)
+npm run verify -- --all # complete release gate, including all required surfaces and Desktop
 ```
 
 `npm run verify -- --all` is the complete release gate (there is no CI).
@@ -80,19 +86,33 @@ return. The regression test is kept forever.
   `istanbul ignore`, no empty tests.
 - Tests declare the requirements they cover with a
   `// covers: ["ADP-xxx", ...]` line above the first import;
-  `npm run traceability` fails if a requirement loses all coverage or an
-  E2E-applicable requirement loses its E2E coverage. The report lands in
-  `test-artifacts/traceability.json`.
-- E2E suites target real OpenCode hosts (server + web + PTY TUI) with the
-  deterministic fake provider; journeys that a host version cannot support
-  carry an inverted canary plus a documented proof of the limitation.
+  `npm run traceability` parses `docs/REQUIREMENTS.md`, host applicability
+  scopes and the machine-checked `## Required E2E surfaces` table. It fails if
+  an id is unknown, a requirement loses all declaring files, an E2E-applicable
+  requirement lacks real E2E coverage, or a required real surface lacks an E2E
+  mapping in that workspace. Unit declarations never satisfy real E2E. Reports
+  land in `test-artifacts/traceability.json`.
+- Real E2E surfaces are never substituted by stand-ins: OpenCode real runtime
+  (real host + deterministic fake provider), Web (Playwright Chromium desktop +
+  narrow 390x844 + WebKit), TUI (Termwright PTY global + project-local at
+  80x24/100x30/200x50), real Desktop (Rune against the actual OpenCode Desktop
+  app), plus the GUI stand-in adapter suite; Pi covers real SDK/faux provider,
+  JSON CLI, packed minimum/latest matrix and PTY TUI. Cross-surface sync covers
+  Desktop↔Web, Desktop↔TUI, Web↔TUI and Pi two-process persistence. Journeys
+  that a host version cannot support carry an inverted canary plus a documented
+  proof of the limitation.
+- Wait on conditions (Playwright auto-waiting, Termwright `wait_for_idle`,
+  `session.wait`), use zero retries, retain artifacts, and never report a
+  skipped gate as release-ready (`skipped: none` in final verify evidence).
 
 ## Docs
 
-- [docs/PRODUCT.md](docs/PRODUCT.md) — what the plugin is and is not.
-- [packages/opencode/docs/ARCHITECTURE.md](packages/opencode/docs/ARCHITECTURE.md) — module map and dependency rules.
-- [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) — the requirement list the traceability gate reads.
-- [packages/opencode/docs/TEST_STRATEGY.md](packages/opencode/docs/TEST_STRATEGY.md) — test layers and scenario maps.
+- [docs/PRODUCT.md](docs/PRODUCT.md) — what Adaptive is and is not.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — shared architecture, routing vocabulary and migration.
+- [packages/opencode/docs/ARCHITECTURE.md](packages/opencode/docs/ARCHITECTURE.md) — OpenCode module map and wiring.
+- [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) — requirement list, host scopes and required E2E surfaces read by the traceability gate.
+- [packages/opencode/docs/TEST_STRATEGY.md](packages/opencode/docs/TEST_STRATEGY.md) — OpenCode test layers and scenario maps.
+- [packages/pi/docs/TEST_STRATEGY.md](packages/pi/docs/TEST_STRATEGY.md) — Pi acceptance and packed matrix.
 
 ## Releases
 

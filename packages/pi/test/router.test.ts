@@ -1,19 +1,34 @@
+// covers: ["ADP-004"]
 import { expect, it } from "vitest"
 import { schedulerHealthKey } from "@coool/adaptive-core/routing/scheduler/types"
+import type { RoutingDecision } from "@coool/adaptive-core/routing/set-policy/types"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import { admissionCandidates, routeAdmission, VIRTUAL_IDS, type RouteInput } from "../src/router.js"
+import type { ModelSet, Settings } from "@coool/adaptive-core/state/settings/types"
+import {
+  routeAdmission,
+  routeOf,
+  routingCandidates,
+  VIRTUAL_IDS,
+  type RouteInput,
+} from "../src/router.js"
 
 const a = { providerID: "faux", id: "a" }
 const b = { providerID: "faux", id: "b" }
-const settings = {
-  ...defaultSettings(),
-  mode: "active" as const,
-  tiers: { quick: [a], standard: [b], advanced: [a] },
+function sets(models: readonly (typeof a)[]): ModelSet[] {
+  return [
+    { id: "quick", label: "Quick", description: "", models: [], agentSelectable: true },
+    { id: "standard", label: "Standard", description: "", models, agentSelectable: true },
+    { id: "advanced", label: "Advanced", description: "", models: [], agentSelectable: true },
+  ]
 }
+const settings: Settings = {
+  ...defaultSettings(),
+  mode: "active",
+  sets: sets([b, a]),
+}
+const setRoute: RoutingDecision = { kind: "set", id: "standard", source: "default" }
 const input: RouteInput = {
-  tier: "standard",
-  sticky: false,
-  previous: undefined,
+  routing: setRoute,
   settings,
   inventory: [a, b].map((ref) => ({
     providerID: ref.providerID,
@@ -28,47 +43,64 @@ const input: RouteInput = {
   exclude: [],
 }
 
-it("registers exactly the four intended virtual IDs and admits within the planned tier", () => {
-  expect(VIRTUAL_IDS).toEqual(["auto", "quick", "standard", "advanced"])
-  for (const tier of ["quick", "standard", "advanced"] as const) {
-    expect(routeAdmission({ ...input, tier })).toMatchObject({
-      kind: "apply",
-      model: tier === "standard" ? b : a,
-    })
-  }
+it("registers exactly the single intended virtual ID", () => {
+  expect(VIRTUAL_IDS).toEqual(["auto"])
 })
 
-it("keeps in-unit requests on their physical model and honours the user pin otherwise", () => {
-  expect(routeAdmission({ ...input, sticky: true, previous: a })).toMatchObject({
+it("admits within the selected set in user order and keeps exact model pins exact", () => {
+  expect(routeAdmission(input)).toMatchObject({ kind: "apply", model: b })
+  expect(routeAdmission({ ...input, routing: { kind: "pin", model: a } })).toMatchObject({
     kind: "apply",
     model: a,
     reason: "pin",
   })
-  expect(routeAdmission({ ...input, sticky: true })).toMatchObject({ kind: "apply", model: b })
-  expect(routeAdmission({ ...input, previous: a })).toMatchObject({ model: b })
-  expect(routeAdmission({ ...input, settings: { ...settings, pin: a } })).toMatchObject({
-    model: a,
-  })
+  expect(routingCandidates(settings, { kind: "pin", model: a })).toEqual([a])
+  expect(routingCandidates(settings, setRoute)).toEqual([b, a])
+  expect(
+    routingCandidates(settings, {
+      kind: "broken-pin",
+      scope: "session",
+      setId: "x",
+      reason: "missing",
+    }),
+  ).toEqual([])
+  expect(routingCandidates(settings, { kind: "defer", reason: "no-default" })).toEqual([])
+  expect(routingCandidates(settings, { kind: "set", id: "missing", source: "default" })).toEqual([])
 })
 
-it("never borrows from another tier and gates compatibility", () => {
+it("never borrows from another set and gates compatibility", () => {
   expect(
     routeAdmission({
       ...input,
-      settings: { ...settings, tiers: { ...settings.tiers, standard: [] } },
+      settings: { ...settings, sets: sets([]) },
     }),
   ).toMatchObject({ kind: "park", reason: "no-candidates" })
   expect(routeAdmission({ ...input, demand: { tools: true } })).toMatchObject({
     kind: "park",
     reason: "no-compatible-resource",
   })
+  expect(
+    routeAdmission({
+      ...input,
+      routing: { kind: "broken-pin", scope: "global", setId: "standard", reason: "missing" },
+    }),
+  ).toMatchObject({ kind: "park", reason: "broken-pin" })
+  expect(
+    routeAdmission({ ...input, routing: { kind: "defer", reason: "no-default" } }),
+  ).toMatchObject({ kind: "defer", reason: "routing-defer", detail: "no-default" })
 })
 
 it("avoids models the unit already failed on, falling back to them when nothing else fits", () => {
-  const tiers = { ...settings.tiers, standard: [b, a] }
-  const recovering = { ...input, settings: { ...settings, tiers } }
-  expect(routeAdmission({ ...recovering, exclude: [b] })).toMatchObject({ kind: "apply", model: a })
-  expect(routeAdmission({ ...input, exclude: [b] })).toMatchObject({ kind: "apply", model: b })
+  expect(routeAdmission({ ...input, exclude: [b] })).toMatchObject({ kind: "apply", model: a })
+  expect(routeAdmission({ ...input, exclude: [b] })).toMatchObject({
+    kind: "apply",
+    model: a,
+    reason: "preferred",
+  })
+  expect(routeAdmission({ ...input, exclude: [b, a] })).toMatchObject({
+    kind: "apply",
+    model: b,
+  })
   // Health still blocks the fallback: an excluded, limited model is not retried.
   expect(
     routeAdmission({
@@ -80,12 +112,21 @@ it("avoids models the unit already failed on, falling back to them when nothing 
           reason: "rate-limited",
           key: { providerID: "faux", modelID: "b" },
         },
+        [schedulerHealthKey(a)]: {
+          kind: "blocked",
+          reason: "rate-limited",
+          key: { providerID: "faux", modelID: "a" },
+        },
       },
     }),
   ).toMatchObject({ kind: "park" })
 })
 
-it("lists the tier's models for admission, or only the user pin", () => {
-  expect(admissionCandidates(settings, "standard")).toEqual([b])
-  expect(admissionCandidates({ ...settings, pin: a }, "standard")).toEqual([a])
+it("maps routing decisions to route references for receipts and parking", () => {
+  expect(routeOf(setRoute)).toEqual({ kind: "set", id: "standard" })
+  expect(routeOf({ kind: "broken-pin", scope: "session", setId: "gone", reason: "empty" })).toEqual(
+    { kind: "set", id: "gone" },
+  )
+  expect(routeOf({ kind: "pin", model: a })).toBeUndefined()
+  expect(routeOf({ kind: "defer", reason: "default-empty" })).toBeUndefined()
 })

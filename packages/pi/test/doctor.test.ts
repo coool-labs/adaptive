@@ -2,8 +2,10 @@
 import { expect, it } from "vitest"
 import { fauxProvider } from "@earendil-works/pi-ai"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
+import type { ModelSet, Settings } from "@coool/adaptive-core/state/settings/types"
 import { doctorLines } from "@coool/adaptive-core/flow/doctor"
-import type { StatusSnapshot, ResourceStatus } from "@coool/adaptive-core/status"
+import { buildStatus, type StatusSnapshot, type ResourceStatus } from "@coool/adaptive-core/status"
+import { DEFAULT_HEALTH_CONFIG, ResourceHealthRegistry } from "@coool/adaptive-core/health/index"
 import { versionChecks } from "../src/ui/doctor.js"
 import { doctorChecks, type DoctorOptions } from "../src/host/doctor.js"
 
@@ -33,22 +35,45 @@ function resource(id: string, health: ResourceStatus["health"]): ResourceStatus 
   }
 }
 
+function sets(config: readonly (readonly [string, readonly string[]])[]): ModelSet[] {
+  return config.map(([id, models]) => ({
+    id,
+    label: id.charAt(0).toUpperCase() + id.slice(1),
+    description: "",
+    models: models.map((model) => ({ providerID: "local", id: model })),
+    agentSelectable: true,
+  }))
+}
+
 function status(overrides: Partial<StatusSnapshot> = {}): () => Promise<StatusSnapshot> {
+  const settings: Settings = {
+    ...defaultSettings(),
+    sets: sets([
+      ["quick", ["a"]],
+      ["standard", ["b"]],
+      ["advanced", ["m"]],
+    ]),
+  }
+  const registry = new ResourceHealthRegistry(() => 1_000, DEFAULT_HEALTH_CONFIG)
+  registry.observe({
+    kind: "failure",
+    key: { providerID: "local", modelID: "b" },
+    category: "quota_exhausted",
+    definitive: true,
+    retryAfterMs: 60_000,
+  })
   return () =>
     Promise.resolve({
-      mode: "observe",
-      pin: null,
-      tiers: {
-        quick: [resource("a", "healthy")],
-        standard: [resource("b", "quota_exhausted")],
-        advanced: [resource("m", "healthy")],
-      },
-      sets: [],
-      parked: 2,
-      waiting: [],
-      held: [],
-      requestedRoutes: [],
-      receipts: 0,
+      ...buildStatus({
+        settings,
+        health: registry.snapshot(),
+        capacity: {},
+        parked: 2,
+        waiting: [],
+        held: [],
+        requestedRoutes: [],
+        receipts: 0,
+      }),
       ...overrides,
     })
 }
@@ -56,13 +81,8 @@ function status(overrides: Partial<StatusSnapshot> = {}): () => Promise<StatusSn
 function options(): DoctorOptions {
   const provider = fauxProvider({ provider: "local", models: [{ id: "a" }, { id: "b" }] })
   const base = provider.models[0]
-  const virtuals = ["auto", "quick", "standard", "advanced"].map((id) => ({
-    ...base,
-    id,
-    provider: "adaptive",
-    api: "pi-virtual",
-  }))
-  const models = [...provider.models, ...virtuals]
+  const virtual = { ...base, id: "auto", provider: "adaptive", api: "pi-virtual" }
+  const models = [...provider.models, virtual]
   return {
     version: "1.5.0",
     minimum: "1.5.0",
@@ -77,11 +97,11 @@ function options(): DoctorOptions {
     settings: () =>
       Promise.resolve({
         ...defaultSettings(),
-        tiers: {
-          quick: [{ providerID: "local", id: "a" }],
-          standard: [{ providerID: "local", id: "b" }],
-          advanced: [{ providerID: "missing", id: "m" }],
-        },
+        sets: sets([
+          ["quick", ["a"]],
+          ["standard", ["b"]],
+          ["advanced", ["missing"]],
+        ]),
       }),
     capabilities: () => Promise.resolve([{ providerID: "local", id: "a", tools: true }]),
     storage: () => Promise.resolve(),
@@ -92,11 +112,11 @@ function options(): DoctorOptions {
 it("reports credentials, capability gaps, storage, health and parked work with remedies", async () => {
   const checks = await doctorChecks(options())
   const text = doctorLines(checks).join("\n")
-  expect(text).toContain("All four Adaptive models")
-  expect(text).toContain("Credentials configured for 1 tier model\n")
+  expect(text).toContain("All Adaptive models registered")
+  expect(text).toContain("Credentials configured for 1 model\n")
   expect(text).toContain("/login local")
   expect(text).toContain("model missing")
-  expect(text).toContain("Tool support not declared: local/b, missing/m")
+  expect(text).toContain("Tool support not declared: local/b, local/missing")
   expect(text).not.toContain("local/a: tool")
   expect(text).toContain("exclusive lock works")
   expect(text).toContain("Health: 1 model limited")
@@ -106,15 +126,36 @@ it("reports credentials, capability gaps, storage, health and parked work with r
   ).toBe(true)
 })
 
-it("checks empty tiers, no parked work, registration and potential router conflicts without exposing configs", async () => {
+it("checks empty sets, no parked work, registration and potential router conflicts without exposing configs", async () => {
   const base = options()
   const models = base.registry.getAll()
   const first = models[0]
   if (first === undefined) throw new Error("faux model missing")
+  const empty = {
+    ...defaultSettings(),
+    sets: sets([
+      ["quick", []],
+      ["standard", []],
+      ["advanced", []],
+    ]),
+  }
   const checks = await doctorChecks({
     ...base,
-    settings: () => Promise.resolve(defaultSettings()),
-    status: status({ tiers: { quick: [], standard: [], advanced: [] }, parked: 0 }),
+    settings: () => Promise.resolve(empty),
+    status: status({
+      sets: [
+        {
+          id: "quick",
+          label: "Quick",
+          description: "",
+          exists: true,
+          isDefault: false,
+          agentSelectable: true,
+          resources: [resource("a", "healthy")],
+        },
+      ],
+      parked: 0,
+    }),
     registry: {
       ...base.registry,
       find: () => undefined,
@@ -129,7 +170,7 @@ it("checks empty tiers, no parked work, registration and potential router confli
   })
   const text = doctorLines(checks).join("\n")
   expect(text).toContain("Missing Adaptive models")
-  expect(text).toContain("no configured models")
+  expect(text).toContain("No default set")
   expect(text).toContain("Other router model")
   expect(text).toContain("Custom request handler")
   expect(text).toContain("No parked work")

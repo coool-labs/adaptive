@@ -9,7 +9,7 @@
  * for wake sweeps.
  */
 import { sameModelRef, type ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/set-policy/types"
 import type { ResumeOutcome } from "@coool/adaptive-core/flow/actions"
 
 /** How long another instance's owned switch or prompt stays recognizable. */

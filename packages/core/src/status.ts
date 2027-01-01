@@ -1,18 +1,17 @@
 /**
  * Status snapshot for the control surfaces (ADP-033): a bounded, secret-free
  * view of the settings and the resource-health state of every configured
- * resource. Pure — the supervisor (or any future caller) gathers the inputs.
+ * model set. Pure — the supervisor gathers the inputs.
  *
- * Manual model sets (ADP-066) are listed beside the capability tiers. A set
- * referenced by parked work or a live route request but missing from settings
- * is included with `exists: false` so the surface can explain why the work is
- * held or the session keeps deferring.
+ * Every model set is listed, including empty ones. A set referenced by
+ * parked work or a live pin but missing from settings is included with
+ * `exists: false` so the surface can explain why the work is held and why
+ * the pin is broken.
  */
 import type { OperatingMode } from "./routing/scheduler/types.js"
 import { schedulerHealthKey } from "./routing/scheduler/index.js"
 import type { ModelRef } from "./routing/work-unit/types.js"
-import type { RouteRef, TierName } from "./routing/tier-policy/types.js"
-import { TIERS } from "./routing/tier-policy/types.js"
+import type { Pin, RouteRef } from "./routing/set-policy/types.js"
 import type { ResourceRecord } from "./health/resource-health/types.js"
 import type { CapacityReading } from "./health/capacity/types.js"
 import { resourceKeyID } from "./health/resource-health/index.js"
@@ -36,14 +35,20 @@ export interface ResourceStatus {
   resetAt: number | null
 }
 
-/** One manually named model set and the health of its resources. */
+/** One model set and the health of its ordered resources. */
 export interface SetStatus {
   id: string
   /** User label; falls back to the id when the set was deleted. */
   label: string
-  resources: readonly ResourceStatus[]
+  /** Bounded user description; empty for a missing set. */
+  description: string
   /** True while the set exists in settings (an empty set still exists). */
   exists: boolean
+  /** True for the configured default set (an empty default still holds the marker). */
+  isDefault: boolean
+  /** Whether the agent may choose this set automatically. */
+  agentSelectable: boolean
+  resources: readonly ResourceStatus[]
 }
 
 /** A session whose parked work waits for its route to recover (ADP-024). */
@@ -62,8 +67,10 @@ export interface HeldWork {
 
 export interface StatusSnapshot {
   mode: OperatingMode
-  pin: ModelRef | null
-  tiers: Readonly<Record<TierName, readonly ResourceStatus[]>>
+  /** Global pin (tri-state: off, exact model, or model set). */
+  pin: Pin
+  /** Configured default set id, or null when none is set. */
+  defaultSetId: string | null
   sets: readonly SetStatus[]
   parked: number
   waiting: readonly WaitingSession[]
@@ -82,17 +89,11 @@ export function buildStatus(input: {
   capacity: Readonly<Record<string, CapacityReading | null>>
   parked: number
   waiting: readonly WaitingSession[]
-  /**
-   * Parked records the wake cannot resume (a deleted set, a per-session
-   * override, spent attempts). Held work must stay visible: the doctor, the
-   * Parked-work dialog and the status table explain it, and it is never
-   * silently dropped or rerouted (ADP-066).
-   */
   held: readonly HeldWork[]
   /**
-   * Routes named by live per-session route requests. A request to a deleted
-   * set still steers the session, so the set must stay visible as missing
-   * even when no parked work references it.
+   * Routes named by live pins (global or per-session) and parked work. A pin
+   * to a deleted set still steers the session, so the missing set must stay
+   * visible even when nothing else references it.
    */
   requestedRoutes: readonly RouteRef[]
   receipts: number
@@ -114,16 +115,14 @@ export function buildStatus(input: {
     }
   }
 
-  const tiers = {} as Record<TierName, ResourceStatus[]>
-  for (const tier of TIERS) {
-    tiers[tier] = input.settings.tiers[tier].map(resourceStatus)
-  }
-
   const sets: SetStatus[] = input.settings.sets.map((set) => ({
     id: set.id,
     label: set.label,
-    resources: set.resources.map(resourceStatus),
+    description: set.description,
     exists: true,
+    isDefault: input.settings.defaultSetId === set.id,
+    agentSelectable: set.agentSelectable,
+    resources: set.models.map(resourceStatus),
   }))
   const known = new Set(sets.map((set) => set.id))
   const referenced = [
@@ -132,20 +131,23 @@ export function buildStatus(input: {
     ...input.requestedRoutes,
   ]
   for (const route of referenced) {
-    if (route.kind !== "set" || known.has(route.id)) continue
+    if (known.has(route.id)) continue
     known.add(route.id)
     sets.push({
       id: route.id,
       label: route.id,
-      resources: [],
+      description: "",
       exists: false,
+      isDefault: false,
+      agentSelectable: false,
+      resources: [],
     })
   }
 
   return {
     mode: input.settings.mode,
     pin: input.settings.pin,
-    tiers,
+    defaultSetId: input.settings.defaultSetId,
     sets,
     parked: input.parked,
     waiting: input.waiting,

@@ -1,4 +1,4 @@
-// covers: ["ADP-028", "ADP-036", "ADP-051", "ADP-054", "ADP-055", "ADP-066", "ADP-067"]
+// covers: ["ADP-028", "ADP-036", "ADP-051", "ADP-054", "ADP-055", "ADP-066", "ADP-067", "ADP-069", "ADP-073"]
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { adaptiveRpcHandlers, type AdaptiveRpcSource } from "../../src/rpc/handlers.js"
 import type { PatchResult, SettingsPatch } from "@coool/adaptive-core/state/settings/types"
@@ -6,7 +6,7 @@ import type { Settings } from "@coool/adaptive-core/state/settings/index"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/index"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import { LOG_ERROR_LENGTH } from "@coool/adaptive-core/log"
 
 function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
@@ -27,8 +27,8 @@ function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
     status: () =>
       Promise.resolve({
         mode: "observe",
-        pin: null,
-        tiers: { quick: [], standard: [], advanced: [] },
+        pin: { kind: "off" },
+        defaultSetId: null,
         sets: [],
         parked: 0,
         waiting: [],
@@ -36,10 +36,11 @@ function source(overrides: Partial<AdaptiveRpcSource> = {}): AdaptiveRpcSource {
         receipts: 0,
       }),
     receipts: () => Promise.resolve([]),
+    models: () => Promise.resolve([]),
     getSessionMode: () => Promise.resolve(null),
     setSessionMode: () => Promise.resolve(),
-    getRouteRequest: () => Promise.resolve(null),
-    setRouteRequest: () => Promise.resolve(),
+    getSessionPin: () => Promise.resolve({ kind: "off" }),
+    setSessionPin: () => Promise.resolve(),
     ...overrides,
   }
 }
@@ -67,6 +68,23 @@ function receipt(): Receipt {
     decision: { kind: "defer", reason: "routing-defer" },
   }
 }
+
+const LIVE_SETS = [
+  {
+    id: "standard",
+    label: "Standard",
+    description: "Everyday work",
+    models: [{ providerID: "prov", id: "a" }],
+    agentSelectable: true,
+  },
+  {
+    id: "opus-only",
+    label: "Opus only",
+    description: "Pin only set",
+    models: [],
+    agentSelectable: false,
+  },
+] as const
 
 describe("adaptiveRpcHandlers", () => {
   afterEach(() => {
@@ -137,22 +155,25 @@ describe("adaptiveRpcHandlers", () => {
     const receipts = [receipt()]
     const status: StatusSnapshot = {
       mode: "active",
-      pin: null,
-      tiers: { quick: [], standard: [], advanced: [] },
+      pin: { kind: "off" },
+      defaultSetId: null,
       sets: [],
       parked: 1,
       waiting: [],
       held: [],
       receipts: 1,
     }
+    const models = [{ providerID: "prov", modelID: "a", name: "Model A", variants: ["high"] }]
     const handlers = adaptiveRpcHandlers(
       source({
         status: () => Promise.resolve(status),
         receipts: () => Promise.resolve(receipts),
+        models: () => Promise.resolve(models),
       }),
     )
     await expect(handlers["status.get"](undefined, callContext())).resolves.toBe(status)
     await expect(handlers["receipts.list"](undefined, callContext())).resolves.toBe(receipts)
+    await expect(handlers["models.list"](undefined, callContext())).resolves.toEqual(models)
   })
 
   it("declares a failed read through the context error factory", async () => {
@@ -163,8 +184,9 @@ describe("adaptiveRpcHandlers", () => {
       source({
         status: () => Promise.reject(new Error("status unavailable")),
         receipts: () => Promise.reject(new Error("receipts unavailable")),
+        models: () => Promise.reject(new Error("models unavailable")),
         getSessionMode: () => Promise.reject(new Error("modes unavailable")),
-        getRouteRequest: () => Promise.reject(new Error("routes unavailable")),
+        getSessionPin: () => Promise.reject(new Error("pins unavailable")),
       }),
     )
     await expect(handlers["status.get"](undefined, callContext())).resolves.toEqual({
@@ -175,6 +197,10 @@ describe("adaptiveRpcHandlers", () => {
       type: "internal",
       message: "Error: receipts unavailable",
     })
+    await expect(handlers["models.list"](undefined, callContext())).resolves.toEqual({
+      type: "internal",
+      message: "Error: models unavailable",
+    })
     await expect(
       handlers["session-mode.get"]({ sessionID: "ses_1" }, callContext()),
     ).resolves.toEqual({
@@ -182,10 +208,10 @@ describe("adaptiveRpcHandlers", () => {
       message: "Error: modes unavailable",
     })
     await expect(
-      handlers["route-request.get"]({ sessionID: "ses_1" }, callContext()),
+      handlers["session-pin.get"]({ sessionID: "ses_1" }, callContext()),
     ).resolves.toEqual({
       type: "internal",
-      message: "Error: routes unavailable",
+      message: "Error: pins unavailable",
     })
   })
 
@@ -196,18 +222,20 @@ describe("adaptiveRpcHandlers", () => {
         settings: huge,
         status: huge,
         receipts: huge,
+        models: huge,
         resumeParked: huge,
         getSessionMode: huge,
-        getRouteRequest: huge,
+        getSessionPin: huge,
       }),
     )
     const results = [
       await handlers["settings.get"](undefined, callContext()),
       await handlers["status.get"](undefined, callContext()),
       await handlers["receipts.list"](undefined, callContext()),
+      await handlers["models.list"](undefined, callContext()),
       await handlers["parked.resume"]({ sessionID: "s" }, callContext()),
       await handlers["session-mode.get"]({ sessionID: "s" }, callContext()),
-      await handlers["route-request.get"]({ sessionID: "s" }, callContext()),
+      await handlers["session-pin.get"]({ sessionID: "s" }, callContext()),
     ]
     for (const result of results) {
       const message = (result as unknown as { message: string }).message
@@ -282,13 +310,14 @@ describe("adaptiveRpcHandlers", () => {
     expect(Object.keys(handlers).sort()).toEqual([
       "doctor.run",
       "health.reset",
+      "models.list",
       "parked.cancel",
       "parked.resume",
       "receipts.list",
-      "route-request.get",
-      "route-request.set",
       "session-mode.get",
       "session-mode.set",
+      "session-pin.get",
+      "session-pin.set",
       "settings.get",
       "settings.set",
       "status.get",
@@ -398,111 +427,97 @@ describe("adaptiveRpcHandlers: session-mode (ADP-054)", () => {
   })
 })
 
-describe("adaptiveRpcHandlers: route-request (ADP-055/067)", () => {
+describe("adaptiveRpcHandlers: session-pin (ADP-055/069)", () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
-  it("route-request.get delegates to the source", async () => {
+  it("session-pin.get delegates to the source", async () => {
     const spy = vi.fn((sessionID: string) =>
-      Promise.resolve<RouteRef | null>(
-        sessionID === "ses_1" ? { kind: "tier", tier: "advanced" } : null,
+      Promise.resolve<Pin>(
+        sessionID === "ses_1" ? { kind: "set", setId: "opus-only" } : { kind: "off" },
       ),
     )
-    const handlers = adaptiveRpcHandlers(source({ getRouteRequest: spy }))
+    const handlers = adaptiveRpcHandlers(source({ getSessionPin: spy }))
     await expect(
-      handlers["route-request.get"]({ sessionID: "ses_1" }, callContext()),
+      handlers["session-pin.get"]({ sessionID: "ses_1" }, callContext()),
     ).resolves.toEqual({
-      route: { kind: "tier", tier: "advanced" },
+      pin: { kind: "set", setId: "opus-only" },
     })
     expect(spy).toHaveBeenCalledOnce()
     expect(spy.mock.calls[0]?.[0]).toBe("ses_1")
   })
 
-  it("route-request.set stores a sticky tier route and emits route-request-changed", async () => {
+  it("stores a set pin that names a live set and emits session-pin-changed", async () => {
     const set = vi.fn(() => Promise.resolve())
     const emit = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }), emit)
-    await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "tier", tier: "advanced" } },
-        callContext(),
-      ),
-    ).resolves.toEqual({ ok: true })
-    expect(set).toHaveBeenCalledWith("ses_1", { kind: "tier", tier: "advanced" })
-    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
-  })
-
-  it("route-request.set stores a manual model set route (ADP-066)", async () => {
-    const set = vi.fn(() => Promise.resolve())
-    const emit = vi.fn(() => Promise.resolve())
-    const sets = [{ id: "opus-only", label: "Opus only", resources: [] }]
     const handlers = adaptiveRpcHandlers(
       source({
-        settings: () => Promise.resolve({ ...defaultSettings(), sets }),
-        setRouteRequest: set,
+        settings: () => Promise.resolve({ ...defaultSettings(), sets: LIVE_SETS }),
+        setSessionPin: set,
       }),
       emit,
     )
     await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "set", id: "opus-only" } },
+      handlers["session-pin.set"](
+        { sessionID: "ses_1", pin: { kind: "set", setId: "standard" } },
         callContext(),
       ),
     ).resolves.toEqual({ ok: true })
-    expect(set).toHaveBeenCalledWith("ses_1", { kind: "set", id: "opus-only" })
-    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
+    expect(set).toHaveBeenCalledWith("ses_1", { kind: "set", setId: "standard" })
+    expect(emit).toHaveBeenCalledWith("session-pin-changed", { sessionID: "ses_1" })
   })
 
-  it("rejects a set route that names no live set and writes nothing", async () => {
-    const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
-    await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "set", id: "missing" } },
-        callContext(),
-      ),
-    ).resolves.toEqual({ ok: false, errors: ['route.id: no model set "missing"'] })
-    expect(set).not.toHaveBeenCalled()
-  })
-
-  it("fails open when the live-set check cannot read settings", async () => {
-    const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(
-      source({
-        settings: () => Promise.reject(new Error("unreadable")),
-        setRouteRequest: set,
-      }),
-    )
-    await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "set", id: "opus-only" } },
-        callContext(),
-      ),
-    ).resolves.toEqual({ ok: false, errors: ["internal error"] })
-    expect(set).not.toHaveBeenCalled()
-  })
-
-  it("clearing the request (null) delegates to setRouteRequest and emits", async () => {
+  it("rejects a set pin to an existing empty set and writes nothing", async () => {
     const set = vi.fn(() => Promise.resolve())
     const emit = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }), emit)
+    const handlers = adaptiveRpcHandlers(
+      source({
+        settings: () => Promise.resolve({ ...defaultSettings(), sets: LIVE_SETS }),
+        setSessionPin: set,
+      }),
+      emit,
+    )
     await expect(
-      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
+      handlers["session-pin.set"](
+        { sessionID: "ses_1", pin: { kind: "set", setId: "opus-only" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({
+      ok: false,
+      errors: ['pin.setId: model set "Opus only" has no models — add a model first'],
+    })
+    expect(set).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  it("stores an exact model pin and re-normalizes the wire shape", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }))
+    const pin = { kind: "model" as const, model: { providerID: "prov", id: "a", variant: "high" } }
+    await expect(
+      handlers["session-pin.set"]({ sessionID: "ses_1", pin }, callContext()),
     ).resolves.toEqual({ ok: true })
-    expect(set).toHaveBeenCalledWith("ses_1", null)
-    expect(emit).toHaveBeenCalledWith("route-request-changed", { sessionID: "ses_1" })
+    expect(set).toHaveBeenCalledWith("ses_1", pin)
+  })
+
+  it("clearing the pin (off) delegates to setSessionPin and emits", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const emit = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }), emit)
+    await expect(
+      handlers["session-pin.set"]({ sessionID: "ses_1", pin: { kind: "off" } }, callContext()),
+    ).resolves.toEqual({ ok: true })
+    expect(set).toHaveBeenCalledWith("ses_1", { kind: "off" })
+    expect(emit).toHaveBeenCalledWith("session-pin-changed", { sessionID: "ses_1" })
   })
 
   it("rejects an out-of-bounds sessionID without calling the source", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }))
     for (const sessionID of ["", "x".repeat(129)]) {
       await expect(
-        handlers["route-request.set"](
-          { sessionID, route: { kind: "tier", tier: "quick" } },
-          callContext(),
-        ),
+        handlers["session-pin.set"]({ sessionID, pin: { kind: "off" } }, callContext()),
       ).resolves.toEqual({
         ok: false,
         errors: ["sessionID must be a non-empty string of at most 128 characters"],
@@ -511,70 +526,67 @@ describe("adaptiveRpcHandlers: route-request (ADP-055/067)", () => {
     expect(set).not.toHaveBeenCalled()
   })
 
-  it("rejects an unknown tier without calling the source", async () => {
+  it("rejects a malformed pin without calling the source", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(
-      // A hostile or stale client can send anything; the gate narrows first.
-      source({ setRouteRequest: set }),
-    )
-    await expect(
-      handlers["route-request.set"](
-        {
-          sessionID: "ses_1",
-          route: { kind: "tier", tier: "bogus" } as unknown as RouteRef,
-        },
-        callContext(),
-      ),
-    ).resolves.toEqual({
-      ok: false,
-      errors: ["route.tier must be one of quick, standard, advanced"],
-    })
-    expect(set).not.toHaveBeenCalled()
-  })
-
-  it("rejects a set id the read path would drop without calling the source", async () => {
-    const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
-    for (const id of ["Opus Only", "opus_only", "x".repeat(65)]) {
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }))
+    for (const pin of [
+      null,
+      "off",
+      { kind: "other" },
+      { kind: "set", setId: "Not A Slug" },
+      { kind: "set", setId: "auto" },
+      { kind: "model", model: { providerID: "", id: "a" } },
+    ]) {
       await expect(
-        handlers["route-request.set"](
-          { sessionID: "ses_1", route: { kind: "set", id } },
-          callContext(),
-        ),
+        handlers["session-pin.set"]({ sessionID: "ses_1", pin: pin as Pin }, callContext()),
       ).resolves.toEqual({
         ok: false,
-        errors: ["route.id must be a lowercase slug of at most 64 characters"],
+        errors: ["pin must be off, a model pin, or a set pin"],
       })
     }
     expect(set).not.toHaveBeenCalled()
+  })
+
+  it("rejects a set pin that names no live set and writes nothing", async () => {
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }))
+    await expect(
+      handlers["session-pin.set"](
+        { sessionID: "ses_1", pin: { kind: "set", setId: "missing" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: false, errors: ['pin.setId: no model set "missing"'] })
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it("fails open when the live-set check cannot read settings", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    const set = vi.fn(() => Promise.resolve())
+    const handlers = adaptiveRpcHandlers(
+      source({
+        settings: () => Promise.reject(new Error("unreadable")),
+        setSessionPin: set,
+      }),
+    )
+    await expect(
+      handlers["session-pin.set"](
+        { sessionID: "ses_1", pin: { kind: "set", setId: "opus-only" } },
+        callContext(),
+      ),
+    ).resolves.toEqual({ ok: false, errors: ["internal error"] })
+    expect(set).not.toHaveBeenCalled()
+    expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-settings")
   })
 
   it("degrades a failed set to an error result", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     const emit = vi.fn(() => Promise.resolve())
     const handlers = adaptiveRpcHandlers(
-      source({ setRouteRequest: () => Promise.reject(new Error("storage down")) }),
+      source({ setSessionPin: () => Promise.reject(new Error("storage down")) }),
       emit,
     )
     await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "tier", tier: "quick" } },
-        callContext(),
-      ),
-    ).resolves.toEqual({ ok: false, errors: ["internal error"] })
-    expect(emit).not.toHaveBeenCalled()
-    expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-set")
-  })
-
-  it("does not emit when the clear fails internally", async () => {
-    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
-    const emit = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(
-      source({ setRouteRequest: () => Promise.reject(new Error("storage down")) }),
-      emit,
-    )
-    await expect(
-      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
+      handlers["session-pin.set"]({ sessionID: "ses_1", pin: { kind: "off" } }, callContext()),
     ).resolves.toEqual({ ok: false, errors: ["internal error"] })
     expect(emit).not.toHaveBeenCalled()
     expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-set")
@@ -582,23 +594,20 @@ describe("adaptiveRpcHandlers: route-request (ADP-055/067)", () => {
 
   it("logs emit failures without losing the set result", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined)
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: () => Promise.resolve() }), () =>
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: () => Promise.resolve() }), () =>
       Promise.reject(new Error("emit boom")),
     )
     await expect(
-      handlers["route-request.set"]({ sessionID: "ses_1", route: null }, callContext()),
+      handlers["session-pin.set"]({ sessionID: "ses_1", pin: { kind: "off" } }, callContext()),
     ).resolves.toEqual({ ok: true })
     expect(spy.mock.calls[0]?.[0]).toContain("[coool.adaptive] rpc-emit")
   })
 
   it("succeeds without an emitter (emit is optional)", async () => {
     const set = vi.fn(() => Promise.resolve())
-    const handlers = adaptiveRpcHandlers(source({ setRouteRequest: set }))
+    const handlers = adaptiveRpcHandlers(source({ setSessionPin: set }))
     await expect(
-      handlers["route-request.set"](
-        { sessionID: "ses_1", route: { kind: "tier", tier: "quick" } },
-        callContext(),
-      ),
+      handlers["session-pin.set"]({ sessionID: "ses_1", pin: { kind: "off" } }, callContext()),
     ).resolves.toEqual({ ok: true })
     expect(set).toHaveBeenCalledOnce()
   })

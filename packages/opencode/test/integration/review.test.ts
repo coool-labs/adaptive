@@ -3,13 +3,14 @@
  * narrative; Observe ≡ Control; manual intent wins; mode switches take
  * effect at the next admission.
  */
-// covers: ["ADP-002", "ADP-010", "ADP-015", "ADP-021", "ADP-028", "ADP-029", "ADP-030"]
+// covers: ["ADP-002", "ADP-010", "ADP-015", "ADP-021", "ADP-028", "ADP-029", "ADP-030", "ADP-070", "ADP-073"]
 import { describe, expect, it } from "vitest"
 
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
 import { SETTINGS_KEY } from "@coool/adaptive-core/state/settings/types"
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/index"
-import { storedReceipts } from "../supervisor/helpers.js"
+import { parseParkedPayload } from "@coool/adaptive-core/state/parked-work/index"
+import { storedParked, storedReceipts } from "../supervisor/helpers.js"
 import {
   INTERRUPTED_USER,
   activeStorage,
@@ -41,7 +42,7 @@ describe("decision review", () => {
       model: ref("prov", "a"),
       reason: "preferred",
     })
-    expect(receipts[0]?.route).toEqual({ kind: "tier", tier: "standard" })
+    expect(receipts[0]?.route).toEqual({ kind: "set", id: "standard" })
     expect(receipts[0]?.outcome).toEqual({ status: "succeeded" })
   })
 
@@ -192,7 +193,7 @@ describe("decision review", () => {
     expect(session.log).toEqual(["wait:s1", "switch:s1:prov/a", `prompt:s1:${CONTINUATION_PROMPT}`])
     // The user asking Adaptive back re-enables routing for later units too
     // (the fallback switch already cleared the manual mark).
-    supervisor.noteTierRequest("s1", "standard")
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
     await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 40 })
     const reEnabled = parseReceiptsPayload(storedReceipts(storage)).at(-1)
     expect(reEnabled?.decision).toMatchObject({ kind: "apply", model: ref("prov", "a") })
@@ -242,7 +243,7 @@ describe("decision review", () => {
     })
   })
 
-  it("carries escalation evidence into the receipt decision", async () => {
+  it("records a bad-work capability failure without escalating or failing over", async () => {
     const storage = activeStorage()
     seed(
       storage,
@@ -255,7 +256,6 @@ describe("decision review", () => {
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
     await startTracking(supervisor, ref("prov", "a"))
-    expect(supervisor.noteEscalationRequest("s1", "needs larger context", "413 on 200k")).toBe(true)
     await supervisor.handleReport({
       kind: "execution-failed",
       sessionID: "s1",
@@ -263,25 +263,12 @@ describe("decision review", () => {
       error: { type: "UnknownError", message: "", status: 413 },
     })
     await flush()
-    expect(session.log).toEqual([
-      "switch:s1:prov/a",
-      "wait:s1",
-      "switch:s1:prov/b",
-      `prompt:s1:${CONTINUATION_PROMPT}`,
-    ])
+    expect(session.log).toEqual(["switch:s1:prov/a"])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
-    const decision = receipts[1]?.decision
-    expect(decision).toMatchObject({
-      kind: "escalate",
-      step: "tier",
-      tier: "advanced",
-      budgetRemaining: 1,
-    })
-    if (decision?.kind !== "escalate") throw new Error("unreachable")
-    expect(decision.evidence).toEqual([
-      { kind: "agent-request", detail: "needs larger context: 413 on 200k" },
-      { kind: "repeated-failure", detail: "context_overflow" },
-    ])
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]?.outcome).toMatchObject({ status: "failed", category: "context_overflow" })
+    expect(receipts.some((receipt) => receipt.decision.kind === "escalate")).toBe(false)
+    expect(parseParkedPayload(storedParked(storage))).toEqual([])
   })
 
   it("applies a mode switch at the next admission (no lying receipts)", async () => {

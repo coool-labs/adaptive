@@ -3,13 +3,11 @@
  * across restart, structural bounding (the no-secrets invariant), outcome
  * attachment, and total read-side parsing (ADP-031 discipline for state).
  */
-// covers: ["ADP-030", "ADP-051", "ADP-066"]
+// covers: ["ADP-030", "ADP-051", "ADP-066", "ADP-072"]
 import fc from "fast-check"
 import { describe, expect, test } from "vitest"
 import {
   APPLY_REASONS,
-  ESCALATION_EVIDENCE_KINDS,
-  ESCALATION_STEPS,
   MAX_EVIDENCE_SKIPPED,
   PARK_REASONS,
   SKIP_REASONS,
@@ -20,8 +18,8 @@ import type {
   Decision,
   SkippedCandidate,
 } from "../../../src/routing/scheduler/types.js"
-import { MAX_MODEL_SET_ID, TIERS } from "../../../src/routing/tier-policy/types.js"
-import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
+import { MAX_MODEL_SET_ID } from "../../../src/routing/set-policy/types.js"
+import type { RouteRef } from "../../../src/routing/set-policy/types.js"
 import {
   MAX_RECEIPTS,
   MAX_RECEIPT_TEXT,
@@ -76,14 +74,13 @@ function ref(providerID: string, id: string, variant?: string) {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
 }
 
-const TIER: RouteRef = { kind: "tier", tier: "standard" }
 const SET: RouteRef = { kind: "set", id: "coding" }
 
 function applyDecision(overrides: Partial<ApplyDecision> = {}): Decision {
   return {
     kind: "apply",
     model: ref("p", "m"),
-    route: TIER,
+    route: SET,
     reason: "preferred",
     evidence: { skipped: [{ ref: ref("p", "m2"), why: "rate-limited" }] },
     ...overrides,
@@ -95,7 +92,7 @@ function input(overrides: Partial<ReceiptInput> = {}): ReceiptInput {
     at: 1_000,
     sessionID: "s",
     unitID: "s#1",
-    route: TIER,
+    route: SET,
     decision: applyDecision(),
     ...overrides,
   }
@@ -232,19 +229,18 @@ describe("boundText / boundDecision", () => {
     expect(bounded.route).toEqual({ kind: "set", id: "x".repeat(MAX_RECEIPT_TEXT) })
   })
 
-  test("bounds escalate evidence detail and nested observe-only", () => {
-    const escalate: Decision = {
-      kind: "escalate",
-      target: ref("p", "m", "high"),
-      step: "variant",
-      tier: "standard",
-      evidence: [{ kind: "agent-request", detail: longText }],
-      budgetRemaining: 2,
+  test("bounds a route id on an observe-only wrapped apply decision", () => {
+    const decision: Decision = {
+      kind: "apply",
+      model: ref("p", "m", "high"),
+      route: { kind: "set", id: longText },
+      reason: "preferred",
+      evidence: { skipped: [] },
     }
-    const bounded = boundDecision({ kind: "observe-only", would: escalate })
+    const bounded = boundDecision({ kind: "observe-only", would: decision })
     if (bounded.kind !== "observe-only") throw new Error("expected observe-only")
-    if (bounded.would.kind !== "escalate") throw new Error("expected escalate")
-    expect(bounded.would.evidence[0]?.detail).toHaveLength(MAX_RECEIPT_TEXT)
+    if (bounded.would.kind !== "apply") throw new Error("expected apply")
+    expect(bounded.would.route).toEqual({ kind: "set", id: "x".repeat(MAX_RECEIPT_TEXT) })
   })
 
   test("returns deeply nested observe-only decisions unchanged at the depth cap", () => {
@@ -263,7 +259,7 @@ describe("parseReceiptsPayload", () => {
     at: 1_000,
     sessionID: "s",
     unitID: "s#1",
-    route: TIER,
+    route: SET,
     decision: applyDecision(),
     outcome: { status: "failed", category: "rate_limited" },
   }
@@ -277,7 +273,7 @@ describe("parseReceiptsPayload", () => {
     expect(parseReceiptsPayload([validReceipt])).toEqual([validReceipt])
   })
 
-  test("migrates a v1 receipt's bare tier, including the apply decision's", () => {
+  test("keeps a v1 receipt's legacy tier route verbatim, dropping it from the apply route", () => {
     const v1 = {
       id: 1,
       at: 5,
@@ -295,7 +291,7 @@ describe("parseReceiptsPayload", () => {
     expect(receipt?.route).toEqual({ kind: "tier", tier: "advanced" })
     const decision = receipt?.decision
     if (decision?.kind !== "apply") throw new Error("expected apply")
-    expect(decision.route).toEqual({ kind: "tier", tier: "advanced" })
+    expect(decision.route).toBeUndefined()
   })
 
   test("round-trips set routes, including a deleted set id", () => {
@@ -305,6 +301,71 @@ describe("parseReceiptsPayload", () => {
       decision: applyDecision({ route: { kind: "set", id: "deleted-set" } }),
     }
     expect(parseReceiptsPayload({ version: 2, receipts: [receipt] })).toEqual([receipt])
+  })
+
+  test("accepts legacy set-route receipt metadata and observe-only nestings", () => {
+    const legacyDefer = {
+      id: 1,
+      at: 1,
+      sessionID: "s",
+      route: { kind: "set", id: "coding" },
+      decision: { kind: "defer", reason: "escalation-not-justified", detail: "d" },
+    }
+    const legacyPark = {
+      id: 2,
+      at: 1,
+      sessionID: "s",
+      decision: { kind: "park", reason: "pin-blocked", detail: "d" },
+    }
+    const legacyDeferNoDetail = {
+      id: 4,
+      at: 1,
+      sessionID: "s",
+      decision: { kind: "defer", reason: "escalation-ceiling" },
+    }
+    const legacyParkNoDetail = {
+      id: 5,
+      at: 1,
+      sessionID: "s",
+      decision: { kind: "park", reason: "pin-blocked" },
+    }
+    const newDefers = ["no-default", "default-missing", "default-empty"].map((reason, index) => ({
+      id: 10 + index,
+      at: 1,
+      sessionID: "s",
+      decision: { kind: "defer", reason },
+    }))
+    const legacyEscalate = {
+      id: 3,
+      at: 1,
+      sessionID: "s",
+      decision: {
+        kind: "escalate",
+        target: ref("p", "m"),
+        step: "tier",
+        tier: "advanced",
+        evidence: [{ kind: "agent-request", detail: "needs more" }],
+        budgetRemaining: 1,
+      },
+    }
+    const parsed = parseReceiptsPayload([
+      legacyDefer,
+      legacyPark,
+      legacyEscalate,
+      legacyDeferNoDetail,
+      legacyParkNoDetail,
+      ...newDefers,
+    ])
+    expect(parsed.map((receipt) => receipt.decision.kind)).toEqual([
+      "defer",
+      "park",
+      "escalate",
+      "defer",
+      "park",
+      "defer",
+      "defer",
+      "defer",
+    ])
   })
 
   test("rejects other versions, non-payloads, and non-array receipts", () => {
@@ -368,7 +429,7 @@ describe("parseReceiptsPayload", () => {
       decision: {
         kind: "apply",
         model: ref("p", "m"),
-        route: TIER,
+        route: SET,
         reason: "preferred",
         evidence: { skipped: [{ ref: ref("p", "m2"), why: "vibes" }] },
       },
@@ -404,7 +465,7 @@ describe("parseReceiptsPayload", () => {
   })
 
   test("drops receipts with malformed decision sub-structures, keeps the rest", () => {
-    const base = { at: 1, sessionID: "s", unitID: "s#1", route: TIER }
+    const base = { at: 1, sessionID: "s", unitID: "s#1", route: SET }
     const malformed: unknown[] = [
       // evidence is not a record
       {
@@ -542,7 +603,7 @@ describe("parseReceiptsPayload", () => {
     const manyEvidence = Array.from({ length: 9 }, () => ({
       kind: "agent-request" as const,
     }))
-    const escalate: Decision = {
+    const escalate = {
       kind: "escalate",
       target: ref("p", "m"),
       step: "tier",
@@ -649,12 +710,8 @@ describe("ReceiptStore", () => {
       input({
         unitID: "s#1",
         decision: {
-          kind: "escalate",
-          target: ref("p", "m"),
-          step: "variant",
-          tier: "standard",
-          evidence: [],
-          budgetRemaining: 1,
+          kind: "defer",
+          reason: "routing-defer",
         },
       }),
     )
@@ -815,10 +872,9 @@ describe("receipt properties", () => {
     ref: refArb,
     why: fc.constantFrom(...SKIP_REASONS),
   })
-  const routeArb: fc.Arbitrary<RouteRef> = fc.oneof(
-    fc.constantFrom(...TIERS).map((tier): RouteRef => ({ kind: "tier", tier })),
-    fc.constantFrom("coding", "review", "deleted-set").map((id): RouteRef => ({ kind: "set", id })),
-  )
+  const routeArb: fc.Arbitrary<RouteRef> = fc
+    .constantFrom("coding", "review", "deleted-set")
+    .map((id): RouteRef => ({ kind: "set", id }))
   const applyArb = fc
     .record({
       kind: fc.constant("apply" as const),
@@ -860,33 +916,7 @@ describe("receipt properties", () => {
       reason: raw.reason,
       ...(raw.detail !== undefined ? { detail: raw.detail } : {}),
     }))
-  const escalateArb: fc.Arbitrary<Decision> = fc
-    .record({
-      kind: fc.constant("escalate" as const),
-      target: refArb,
-      step: fc.constantFrom(...ESCALATION_STEPS),
-      tier: fc.constantFrom(...TIERS),
-      evidence: fc.array(
-        fc.record({
-          kind: fc.constantFrom(...ESCALATION_EVIDENCE_KINDS),
-          detail: fc.option(freeText, { nil: undefined }),
-        }),
-        { maxLength: 4 },
-      ),
-      budgetRemaining: fc.nat({ max: 10 }),
-    })
-    .map((raw) => ({
-      kind: raw.kind,
-      target: raw.target,
-      step: raw.step,
-      tier: raw.tier,
-      evidence: raw.evidence.map((item) => ({
-        kind: item.kind,
-        ...(item.detail !== undefined ? { detail: item.detail } : {}),
-      })),
-      budgetRemaining: raw.budgetRemaining,
-    }))
-  const coreArb = fc.oneof(applyArb, deferArb, parkArb, escalateArb)
+  const coreArb = fc.oneof(applyArb, deferArb, parkArb)
   const decisionArb = fc.option(
     fc.record({ kind: fc.constant("observe-only" as const), would: coreArb }),
     { nil: undefined },

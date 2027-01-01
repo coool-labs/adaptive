@@ -5,17 +5,16 @@
  * payloads (receipts/parked are parsed back from storage — the stores are
  * private by design).
  */
-// covers: ["ADP-002", "ADP-010", "ADP-013", "ADP-015", "ADP-016", "ADP-024", "ADP-029", "ADP-030", "ADP-031", "ADP-054", "ADP-055", "ADP-056"]
+// covers: ["ADP-002", "ADP-010", "ADP-013", "ADP-015", "ADP-016", "ADP-024", "ADP-029", "ADP-030", "ADP-031", "ADP-054", "ADP-055", "ADP-056", "ADP-070", "ADP-071", "ADP-072", "ADP-073"]
 import { describe, expect, it, vi } from "vitest"
 
 import type { ModelSource } from "../../src/adapters/opencode/inventory.js"
 import type { StorageSource } from "../../src/adapters/opencode/storage.js"
-import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
 import type { SupervisorSessionSource } from "../../src/supervisor/types.js"
 
 import { makeInfo, wireRef } from "../adapters/opencode/helpers.js"
 import { parseReceiptsPayload } from "@coool/adaptive-core/state/receipts/index"
-import { parseRouteRequestsPayload } from "@coool/adaptive-core/state/route-requests/index"
+import { parseSessionPinsPayload } from "@coool/adaptive-core/state/session-pins/index"
 import { parseParkedPayload } from "@coool/adaptive-core/state/parked-work/index"
 import { RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/types"
 import { PARKED_KEY } from "@coool/adaptive-core/state/parked-work/types"
@@ -27,9 +26,9 @@ import { CAPACITY_KEY } from "@coool/adaptive-core/state/capacity/types"
 import { HEALTH_KEY } from "@coool/adaptive-core/state/health/types"
 import { SESSION_MODES_KEY } from "@coool/adaptive-core/state/session-modes/types"
 import {
-  ROUTE_REQUESTS_KEY,
-  MAX_ROUTE_REQUEST_RECORDS,
-} from "@coool/adaptive-core/state/route-requests/types"
+  SESSION_PINS_KEY,
+  MAX_SESSION_PIN_RECORDS,
+} from "@coool/adaptive-core/state/session-pins/types"
 import {
   activeStorage,
   FailAfterStorage,
@@ -40,7 +39,9 @@ import {
   makeSupervisor,
   ref,
   seed,
+  modelSet,
   settingsJSON,
+  settingsV3JSON,
   storedParked,
   storedReceipts,
   storedSettings,
@@ -129,7 +130,7 @@ describe("supervisor", () => {
     expect(receipts).toHaveLength(1)
     expect(receipts[0]?.decision).toEqual({
       kind: "observe-only",
-      would: { kind: "defer", reason: "routing-defer", detail: "tier-not-configured" },
+      would: { kind: "defer", reason: "routing-defer", detail: "default-empty" },
     })
   })
 
@@ -143,11 +144,11 @@ describe("supervisor", () => {
     expect(receipts[0]?.decision).toEqual({
       kind: "apply",
       model: ref("prov", "a"),
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
-    expect(receipts[0]?.route).toEqual({ kind: "tier", tier: "standard" })
+    expect(receipts[0]?.route).toEqual({ kind: "set", id: "standard" })
   })
 
   it("applies an explicit pin even with empty tiers", async () => {
@@ -246,10 +247,12 @@ describe("supervisor", () => {
     await flush()
     const reader = makeSupervisor({ storage, session: new FakeSupervisorSession() })
     const status = await reader.status()
-    expect(status.tiers.standard[0]?.windowed).toBe(true)
-    expect(status.tiers.standard[0]?.health).toBe("rate_limited")
+    expect(status.sets.find((set) => set.id === "standard")?.resources[0]?.windowed).toBe(true)
+    expect(status.sets.find((set) => set.id === "standard")?.resources[0]?.health).toBe(
+      "rate_limited",
+    )
     const own = await observer.status()
-    expect(own.tiers.standard[0]?.windowed).toBe(true)
+    expect(own.sets.find((set) => set.id === "standard")?.resources[0]?.windowed).toBe(true)
   })
 
   it("degrades fail-open when the health mirror cannot persist", async () => {
@@ -615,7 +618,7 @@ describe("supervisor", () => {
       expect(parked[0]).toMatchObject({
         id: "s1#1",
         sessionID: "s1",
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "all-blocked",
         detail: "continuation failed",
       })
@@ -661,7 +664,7 @@ describe("supervisor", () => {
           {
             id: "s1#1",
             sessionID: "s1",
-            route: { kind: "tier", tier: "standard" },
+            route: { kind: "set", id: "standard" },
             reason: "all-blocked",
             parkedAt,
           },
@@ -704,7 +707,7 @@ describe("supervisor", () => {
         would: {
           kind: "apply",
           model: ref("prov", "a"),
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "preferred",
           evidence: { skipped: [] },
         },
@@ -946,7 +949,7 @@ describe("supervisor", () => {
       // The user asking Adaptive back re-enables routing for later units too
       // (the fallback switch already cleared the manual mark — adaptive
       // routing continues, so the prompt re-admits onto a).
-      await supervisor.setRouteRequest("s1", { kind: "tier", tier: "standard" })
+      await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
       await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 40 })
       await supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
       expect(session.log).toEqual([
@@ -1166,7 +1169,7 @@ describe("supervisor", () => {
           {
             id: "s9#1",
             sessionID: "s9",
-            route: { kind: "tier", tier: "standard" },
+            route: { kind: "set", id: "standard" },
             reason: "all-blocked",
             parkedAt: 5,
           },
@@ -1190,7 +1193,7 @@ describe("supervisor", () => {
           {
             id: "s1#1",
             sessionID: "s1",
-            route: { kind: "tier", tier: "standard" },
+            route: { kind: "set", id: "standard" },
             reason: "all-blocked",
             parkedAt: 5,
           },
@@ -1224,7 +1227,7 @@ describe("supervisor", () => {
           {
             id: "s1#1",
             sessionID: "s1",
-            route: { kind: "tier", tier: "standard" },
+            route: { kind: "set", id: "standard" },
             reason: "all-blocked",
             parkedAt: 5,
           },
@@ -1249,7 +1252,7 @@ describe("supervisor", () => {
           {
             id: "s1#1",
             sessionID: "s1",
-            route: { kind: "tier", tier: "standard" },
+            route: { kind: "set", id: "standard" },
             reason: "all-blocked",
             parkedAt: 5,
           },
@@ -1531,9 +1534,9 @@ describe("supervisor", () => {
         },
       })
       await flush()
-      const failed = (await supervisor.status()).tiers.standard.find(
-        (entry) => entry.ref.id === "a",
-      )
+      const failed = (await supervisor.status()).sets
+        .find((set) => set.id === "standard")
+        ?.resources.find((entry) => entry.ref.id === "a")
       expect(failed?.health).toBe("quota_exhausted")
       expect(failed?.windowUntil).toBe(resetAt)
     })
@@ -1763,716 +1766,6 @@ describe("supervisor", () => {
       expect(session.log).toEqual(["switch:s1:prov/a@high"])
     })
   })
-
-  describe("escalation on capability failure (T-18, ADP-015..017)", () => {
-    const STARTED = { kind: "execution-started", sessionID: "s1", at: 10 } as const
-
-    /** Control-mode settings with a standard and an advanced tier. */
-    function escalateStorage(mode: OperatingMode = "active"): KeyFailStorage {
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON(mode, {
-          standard: [wireRef("prov", "a")],
-          advanced: [wireRef("prov", "b")],
-        }),
-      )
-      return storage
-    }
-
-    const CONTEXT_OVERFLOW = { type: "UnknownError", message: "", status: 413 } as const
-
-    /** Run one admitted, failing episode and return the observed state. */
-    async function failingEpisode(
-      storage: KeyFailStorage,
-      session: FakeSupervisorSession,
-      error: { type: string; message: string; status?: number },
-    ): Promise<void> {
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error,
-      })
-      await flush()
-    }
-
-    it("escalates to the next tier on a context-overflow failure", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-      expect(session.log).toEqual([
-        "switch:s1:prov/a",
-        "wait:s1",
-        "switch:s1:prov/b",
-        `prompt:s1:${CONTINUATION_PROMPT}`,
-      ])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "escalate",
-        target: ref("prov", "b"),
-        step: "tier",
-        tier: "advanced",
-        evidence: [{ kind: "repeated-failure", detail: "context_overflow" }],
-        budgetRemaining: 1,
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "advanced" })
-    })
-
-    it("spends one escalation budget across a task's continuations, renewed by the next user prompt", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("active", {
-          quick: [wireRef("prov", "q")],
-          standard: [wireRef("prov", "a")],
-          advanced: [wireRef("prov", "b")],
-        }),
-      )
-      const supervisor = makeSupervisor({
-        storage,
-        session,
-        infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
-      })
-      await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
-      // Each failing episode opens a new unit: the user's prompt, then the
-      // owned continuation the first escalation delivered.
-      const fail = async (model: string, at: number): Promise<void> => {
-        await supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
-        await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at })
-        await supervisor.handleReport({
-          kind: "model-selected",
-          sessionID: "s1",
-          at: at + 1,
-          model: ref("prov", model),
-        })
-        await supervisor.handleReport({
-          kind: "execution-failed",
-          sessionID: "s1",
-          at: at + 2,
-          error: CONTEXT_OVERFLOW,
-        })
-        await flush()
-      }
-      await fail("q", 10)
-      await fail("a", 20)
-      const escalations = parseReceiptsPayload(storedReceipts(storage)).filter(
-        (receipt) => receipt.decision.kind === "escalate",
-      )
-      expect(escalations.map((receipt) => receipt.decision)).toMatchObject([
-        { kind: "escalate", tier: "standard", budgetRemaining: 1 },
-        { kind: "escalate", tier: "advanced", budgetRemaining: 0 },
-      ])
-      // The advanced continuation completes the task; the next user prompt
-      // starts a new task with a fresh budget.
-      await supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
-      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 25 })
-      await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 26 })
-      await supervisor.handleReport({ kind: "prompt", sessionID: "s1" })
-      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 30 })
-      await supervisor.handleReport({
-        kind: "model-selected",
-        sessionID: "s1",
-        at: 31,
-        model: ref("prov", "q"),
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 32,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      expect(
-        parseReceiptsPayload(storedReceipts(storage))
-          .filter((receipt) => receipt.decision.kind === "escalate")
-          .at(-1)?.decision,
-      ).toMatchObject({ kind: "escalate", tier: "standard", budgetRemaining: 1 })
-    })
-
-    it("never escalates onto the resource that failed when the host reports it as variant 'default'", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("active", {
-          standard: [wireRef("prov", "a")],
-          advanced: [wireRef("prov", "a"), wireRef("prov", "b")],
-        }),
-      )
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      // The host names base-model calls variant "default" (2.2.5): that is
-      // still prov/a, so the advanced tier's own prov/a is no stronger target.
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: { providerID: "prov", id: "a", variant: "default" },
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toMatchObject({
-        kind: "escalate",
-        target: ref("prov", "b"),
-        tier: "advanced",
-      })
-    })
-
-    it("escalates onto a variant-carrying target listed in the inventory", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("active", {
-          standard: [wireRef("prov", "a")],
-          advanced: [wireRef("prov", "b", "high")],
-        }),
-      )
-      const supervisor = makeSupervisor({
-        storage,
-        session,
-        infos: [makeInfo("prov", "a"), makeInfo("prov", "b", { variants: ["high"] })],
-      })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      expect(session.log).toContain("switch:s1:prov/b@high")
-    })
-
-    it("records an observe-only escalation decision without switching", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage("observe")
-      await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-      expect(session.log).toEqual([])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[0]?.decision).toMatchObject({
-        kind: "observe-only",
-        would: { kind: "apply", model: ref("prov", "a") },
-      })
-      expect(receipts[1]?.decision).toEqual({
-        kind: "observe-only",
-        would: {
-          kind: "escalate",
-          target: ref("prov", "b"),
-          step: "tier",
-          tier: "advanced",
-          evidence: [{ kind: "repeated-failure", detail: "context_overflow" }],
-          budgetRemaining: 1,
-        },
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "advanced" })
-    })
-
-    it("records an observe-only defer on the current tier when no target exists", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("observe", {
-          standard: [wireRef("prov", "a")],
-          advanced: [],
-        }),
-      )
-      await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-      expect(session.log).toEqual([])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "observe-only",
-        would: { kind: "defer", reason: "escalation-no-candidate" },
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-    })
-
-    it("never escalates on an infrastructure failure (ADP-019)", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      await failingEpisode(storage, session, {
-        type: "UnknownError",
-        message: "",
-        status: 429,
-      })
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts).toHaveLength(2)
-      // Availability evidence never escalates: the only rung is quarantined,
-      // so the unit parks on its own tier instead of climbing to advanced.
-      expect(receipts[1]?.decision).toMatchObject({ kind: "park", reason: "all-blocked" })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-    })
-
-    it("never escalates on an auth failure", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      await failingEpisode(storage, session, {
-        type: "UnauthorizedError",
-        message: "",
-        status: 401,
-      })
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts).toHaveLength(2)
-      // A credential failure is not capability evidence: the only rung is
-      // quarantined, so the unit parks on its own tier instead of climbing.
-      expect(receipts[1]?.decision).toMatchObject({ kind: "park", reason: "all-blocked" })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-    })
-
-    it("defers with escalation-no-candidate when the next tier is empty", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
-      await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "defer",
-        reason: "escalation-no-candidate",
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-    })
-
-    it("defers with escalation-ceiling at the top tier", async () => {
-      // Agent-role routing (ADP-002 level 3) is the admission path that can
-      // land on the top tier; from there the escalation ladder tops out.
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("active", { advanced: [wireRef("prov", "b")] }, null, {
-          reviewer: "advanced",
-        }),
-      )
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "b"),
-        requestKind: "primary",
-        agent: "reviewer",
-      })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-selected",
-        sessionID: "s1",
-        at: 15,
-        model: ref("prov", "b"),
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      expect(session.log).toEqual(["switch:s1:prov/b"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[0]?.decision).toMatchObject({ kind: "apply", model: ref("prov", "b") })
-      expect(receipts[1]?.decision).toEqual({
-        kind: "defer",
-        reason: "escalation-ceiling",
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "advanced" })
-    })
-
-    it("escalates on a content-policy rejection via the textual last resort", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      await failingEpisode(storage, session, {
-        type: "ProviderRequestError",
-        message: "the request was rejected by the content policy",
-        status: 400,
-      })
-      expect(session.log).toEqual([
-        "switch:s1:prov/a",
-        "wait:s1",
-        "switch:s1:prov/b",
-        `prompt:s1:${CONTINUATION_PROMPT}`,
-      ])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[0]?.outcome).toEqual({ status: "failed", category: "content_policy" })
-    })
-
-    it("escalates again for a fresh unit (budget cleared on close)", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 30 })
-      await supervisor.handleReport({
-        kind: "model-selected",
-        sessionID: "s1",
-        at: 35,
-        model: ref("prov", "b"),
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 40,
-        error: { type: "UnknownError", message: "", status: 413 },
-      })
-      await flush()
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      const escalations = receipts.filter((receipt) => receipt.decision.kind === "escalate")
-      // The second unit runs on the escalated model (b) itself. Escalating
-      // "to" the model that just failed is a no-op, so the eligible-target
-      // filter leaves nothing to escalate to and the budget is not burned.
-      expect(escalations).toHaveLength(1)
-      expect(receipts.find((receipt) => receipt.decision.kind === "defer")).toMatchObject({
-        decision: { kind: "defer", reason: "escalation-no-candidate" },
-      })
-    })
-
-    it("escalates a variantless unit even without an attributable tier source", async () => {
-      // A failure without an admitted tier (e.g. pin routing) never escalates:
-      // there is no tier context to escalate within.
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(storage, SETTINGS_KEY, settingsJSON("active", {}, wireRef("prov", "b")))
-      await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-      expect(session.log).toEqual(["switch:s1:prov/b"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts).toHaveLength(1)
-    })
-
-    it("carries escalation-tool requests as evidence (ADP-015)", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      expect(supervisor.noteEscalationRequest("s1", "needs larger context", "413 on 200k")).toBe(
-        true,
-      )
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "escalate",
-        target: ref("prov", "b"),
-        step: "tier",
-        tier: "advanced",
-        evidence: [
-          { kind: "agent-request", detail: "needs larger context: 413 on 200k" },
-          { kind: "repeated-failure", detail: "context_overflow" },
-        ],
-        budgetRemaining: 1,
-      })
-    })
-
-    it("discards tool evidence when the unit completes without failure", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      expect(supervisor.noteEscalationRequest("s1", "r", "e")).toBe(true)
-      await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 15 })
-      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 20 })
-      await supervisor.handleReport({
-        kind: "model-selected",
-        sessionID: "s1",
-        at: 25,
-        model: ref("prov", "a"),
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 30,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts.at(-1)?.decision).toMatchObject({
-        kind: "escalate",
-        evidence: [{ kind: "repeated-failure", detail: "context_overflow" }],
-      })
-    })
-
-    it("discards an escalation request without an active unit", () => {
-      const supervisor = makeSupervisor({
-        storage: escalateStorage(),
-        session: new FakeSupervisorSession(),
-      })
-      expect(supervisor.noteEscalationRequest("s1", "r", "e")).toBe(false)
-    })
-
-    it("bounds recorded tool evidence per unit", async () => {
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      const supervisor = makeSupervisor({ storage, session })
-      await supervisor.handleReport(STARTED)
-      for (let index = 0; index < 6; index++) {
-        expect(supervisor.noteEscalationRequest("s1", "r", String(index))).toBe(true)
-      }
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      const decision = receipts[1]?.decision
-      if (decision?.kind !== "escalate") {
-        expect(decision?.kind).toBe("escalate")
-        return
-      }
-      expect(decision.evidence.map((entry) => entry.kind)).toEqual([
-        "agent-request",
-        "agent-request",
-        "agent-request",
-        "repeated-failure",
-      ])
-    })
-
-    it("logs a failed escalation continuation without parking", async () => {
-      const errors = spyErrors()
-      try {
-        const session = new FakeSupervisorSession({ failWait: true })
-        const storage = escalateStorage()
-        await failingEpisode(storage, session, CONTEXT_OVERFLOW)
-        expect(errors.lines.some((line) => line.includes("escalation-ops"))).toBe(true)
-        // The decision receipt stands even though the continuation failed.
-        const receipts = parseReceiptsPayload(storedReceipts(storage))
-        expect(receipts[1]?.decision).toMatchObject({ kind: "escalate", target: ref("prov", "b") })
-        expect(parseParkedPayload(storedParked(storage))).toHaveLength(0)
-      } finally {
-        errors.restore()
-      }
-    })
-
-    it("swallows an aborted escalation continuation without a failure log", async () => {
-      const errors = spyErrors()
-      try {
-        const log: string[] = []
-        const gates: (() => void)[] = []
-        const source = {
-          get: () => Promise.resolve({ sessionID: "s1" }),
-          wait: () =>
-            new Promise<void>((resolve) => {
-              gates.push(resolve)
-            }),
-          switchModel: (input: { model: { id: string } }) => {
-            log.push(`switch:${input.model.id}`)
-            return Promise.resolve()
-          },
-          prompt: (input: { sessionID: string; text: string }) => {
-            log.push(`prompt:${input.text}`)
-            return Promise.resolve({ sessionID: input.sessionID })
-          },
-        }
-        const session = { source, log } as unknown as FakeSupervisorSession
-        const storage = escalateStorage()
-        const supervisor = makeSupervisor({ storage, session })
-        await supervisor.handleReport(STARTED)
-        await supervisor.handleReport({
-          kind: "model-request",
-          sessionID: "s1",
-          model: ref("prov", "a"),
-          requestKind: "primary",
-        })
-        // The failed episode's escalation continuation blocks on the host
-        // settle, so the interrupt must arrive while it is still in flight.
-        const failed = supervisor.handleReport({
-          kind: "execution-failed",
-          sessionID: "s1",
-          at: 20,
-          error: CONTEXT_OVERFLOW,
-        })
-        await flush()
-        await supervisor.handleReport({
-          kind: "execution-interrupted",
-          sessionID: "s1",
-          at: 20,
-          reason: "user",
-        })
-        gates[0]?.()
-        await failed
-        await flush()
-        // The aborted continuation is steering, not an ops failure: the stale
-        // decision never acts and no escalation-ops log line is emitted.
-        expect(log).toEqual(["switch:a"])
-        expect(errors.lines.join("\n")).not.toContain("escalation-ops")
-        expect(parseParkedPayload(storedParked(storage))).toHaveLength(0)
-      } finally {
-        errors.restore()
-      }
-    })
-
-    it("defers with escalation-no-candidate when the inventory read fails (C1)", async () => {
-      // The escalation's target evaluation reads the inventory itself (the
-      // second listCandidates call); when that read fails there is no
-      // verifiable target, so the budget is kept (defer) — never a blind
-      // switch. The admission's own earlier read still succeeded.
-      const errors = spyErrors()
-      const session = new FakeSupervisorSession()
-      const storage = escalateStorage()
-      const infos = [makeInfo("prov", "a"), makeInfo("prov", "b")]
-      let calls = 0
-      const model = {
-        transform: (cb: (editor: unknown) => unknown) => {
-          calls += 1
-          if (calls > 1) return Promise.reject(new Error("inventory unavailable"))
-          const editor = {
-            list: () => infos,
-            get: (providerID: string, modelID: string) =>
-              infos.find((info) => info.providerID === providerID && info.id === modelID),
-          }
-          cb(editor)
-          return Promise.resolve({ dispose: () => Promise.resolve() })
-        },
-      } as unknown as ModelSource
-      const supervisor = new Supervisor({
-        session: session.source as unknown as SupervisorSessionSource,
-        model,
-        storage: storage.source,
-        clock: () => 1000,
-        ...inertWake(),
-      })
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "defer",
-        reason: "escalation-no-candidate",
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-      expect(errors.lines.join("\n")).toContain("[coool.adaptive] escalation:")
-      errors.restore()
-    })
-
-    it("escalation skips a breaker-blocked target and leaves its breaker untouched (C1)", async () => {
-      // b is the advanced target but its breaker is open: the escalation's
-      // non-mutating evaluation must skip it (never flip it to half-open or
-      // issue a probe) and defer instead of switching blind.
-      const session = new FakeSupervisorSession()
-      const storage = new KeyFailStorage("unused")
-      seed(
-        storage,
-        SETTINGS_KEY,
-        settingsJSON("active", {
-          standard: [wireRef("prov", "b"), wireRef("prov", "a")],
-          advanced: [wireRef("prov", "b")],
-        }),
-      )
-      const supervisor = makeSupervisor({ storage, session })
-      // Trip b's breaker (threshold 5 outage failures) while no unit is active.
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "b"),
-        requestKind: "primary",
-      })
-      for (let index = 0; index < 5; index += 1) {
-        await supervisor.handleReport({ kind: "http-response", sessionID: "s1", status: 503 })
-      }
-      await supervisor.handleReport(STARTED)
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: "s1",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-      await supervisor.handleReport({
-        kind: "execution-failed",
-        sessionID: "s1",
-        at: 20,
-        error: CONTEXT_OVERFLOW,
-      })
-      await flush()
-      expect(session.log).toEqual(["switch:s1:prov/a"])
-      const receipts = parseReceiptsPayload(storedReceipts(storage))
-      expect(receipts[1]?.decision).toEqual({
-        kind: "defer",
-        reason: "escalation-no-candidate",
-      })
-      expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
-      // The blocked evaluation consumed nothing: b's breaker is still open
-      // (a consumed probe would have left it half-open / probe-in-flight).
-      await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 30 })
-      const again = parseReceiptsPayload(storedReceipts(storage))
-      expect(again[2]?.decision).toMatchObject({
-        kind: "apply",
-        model: ref("prov", "a"),
-        reason: "fallback",
-        evidence: { skipped: [{ ref: ref("prov", "b"), why: "breaker-open" }] },
-      })
-    })
-  })
 })
 
 describe("supervisor: state API for surfaces", () => {
@@ -2543,8 +1836,8 @@ describe("supervisor: state API for surfaces", () => {
     })
     await supervisor.handleReport(CODEX_USAGE_RESPONSE)
     const snapshot = await supervisor.status()
-    expect(snapshot.tiers.standard[0]?.usedPercent).toBe(72)
-    expect(snapshot.tiers.standard[0]?.resetAt).not.toBeNull()
+    expect(snapshot.sets.find((set) => set.id === "standard")?.resources[0]?.usedPercent).toBe(72)
+    expect(snapshot.sets.find((set) => set.id === "standard")?.resources[0]?.resetAt).not.toBeNull()
   })
 
   // The TUI host loads the plugin twice: one instance observes the response
@@ -2557,15 +1850,21 @@ describe("supervisor: state API for surfaces", () => {
     await observer.handleReport(CODEX_USAGE_RESPONSE)
     const reader = makeSupervisor({ storage, session: new FakeSupervisorSession(), infos })
     const status = await reader.status()
-    expect(status.tiers.standard[0]?.usedPercent).toBe(72)
-    expect(status.tiers.standard[0]?.resetAt).not.toBeNull()
+    expect(status.sets.find((set) => set.id === "standard")?.resources[0]?.usedPercent).toBe(72)
+    expect(status.sets.find((set) => set.id === "standard")?.resources[0]?.resetAt).not.toBeNull()
   })
 
   it("status shows sensed capacity for a manual set's resources", async () => {
     const storage = activeStorage()
-    const settings = settingsJSON("active")
-    settings["sets"] = [{ id: "solo", label: "Solo", resources: [wireRef("openai", "a")] }]
-    seed(storage, SETTINGS_KEY, settings)
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsV3JSON({
+        mode: "active",
+        sets: [modelSet("solo", [wireRef("openai", "a")], { label: "Solo" })],
+        defaultSetId: "solo",
+      }),
+    )
     const supervisor = makeSupervisor({
       storage,
       session: new FakeSupervisorSession(),
@@ -2590,7 +1889,7 @@ describe("supervisor: state API for surfaces", () => {
     })
     expect(storage.data.get(CAPACITY_KEY)).toEqual({ version: 1, readings: [] })
     const snapshot = await supervisor.status()
-    expect(snapshot.tiers.standard[0]?.usedPercent).toBeNull()
+    expect(snapshot.sets.find((set) => set.id === "standard")?.resources[0]?.usedPercent).toBeNull()
   })
 
   it("reports no capacity for a resource nothing has sensed", async () => {
@@ -2600,8 +1899,8 @@ describe("supervisor: state API for surfaces", () => {
       infos: [makeInfo("openai", "a")],
     })
     const snapshot = await supervisor.status()
-    expect(snapshot.tiers.standard[0]?.usedPercent).toBeNull()
-    expect(snapshot.tiers.standard[0]?.resetAt).toBeNull()
+    expect(snapshot.sets.find((set) => set.id === "standard")?.resources[0]?.usedPercent).toBeNull()
+    expect(snapshot.sets.find((set) => set.id === "standard")?.resources[0]?.resetAt).toBeNull()
   })
 
   it("keeps handling the response when the capacity mirror cannot persist", async () => {
@@ -2628,7 +1927,7 @@ describe("supervisor: state API for surfaces", () => {
       // recorded as health evidence for the resource.
       expect(errors.lines.some((line) => line.includes("[coool.adaptive] capacity:"))).toBe(true)
       const status = await supervisor.status()
-      expect(status.tiers.standard[0]?.windowed).toBe(true)
+      expect(status.sets.find((set) => set.id === "standard")?.resources[0]?.windowed).toBe(true)
     } finally {
       errors.restore()
     }
@@ -2736,7 +2035,7 @@ describe('prompt-hook admission (awaited session.hook("prompt"))', () => {
     const supervisor = makeSupervisor({ storage, session })
     await supervisor.handleReport(PROMPT_S1)
     await supervisor.handleReport(STARTED_S1)
-    supervisor.noteTierRequest("s1", "advanced")
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "advanced" })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
     expect(parseReceiptsPayload(storedReceipts(storage))).toHaveLength(1)
@@ -3073,7 +2372,7 @@ describe('prompt-hook admission (awaited session.hook("prompt"))', () => {
     expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toEqual({
       kind: "apply",
       model: ref("prov", "a"),
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
       reason: "preferred",
       evidence: { skipped: [] },
     })
@@ -3126,7 +2425,7 @@ describe('prompt-hook admission (awaited session.hook("prompt"))', () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
@@ -3547,7 +2846,7 @@ describe('prompt-hook admission (awaited session.hook("prompt"))', () => {
     expect(receipts.at(-1)?.decision).toMatchObject({
       kind: "apply",
       model: ref("prov", "a"),
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
       reason: "probe",
       evidence: { skipped: [] },
     })
@@ -3731,56 +3030,7 @@ describe('prompt-hook admission (awaited session.hook("prompt"))', () => {
   })
 })
 
-describe("review regressions (continuation admission, idle sweep, escalation targets, id reuse, bounds)", () => {
-  const PROMPT_S1 = { kind: "prompt", sessionID: "s1" } as const
-
-  it("does not re-admit an escalation continuation at execution-started (A1)", async () => {
-    // The escalation's owned continuation previously left the prompt-hook
-    // marker unset, so the continuation's execution-started re-routed a fresh
-    // admission and flipped the episode back to the (healthy) preferred model
-    // mid-unit — the escalated model served exactly one turn.
-    const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", {
-        standard: [wireRef("prov", "a")],
-        advanced: [wireRef("prov", "b")],
-      }),
-    )
-    const supervisor = makeSupervisor({ storage, session })
-    await supervisor.handleReport(STARTED_S1)
-    await supervisor.handleReport({
-      kind: "model-selected",
-      sessionID: "s1",
-      at: 15,
-      model: ref("prov", "a"),
-    })
-    await supervisor.handleReport({
-      kind: "execution-failed",
-      sessionID: "s1",
-      at: 20,
-      error: { type: "UnknownError", message: "", status: 413 },
-    })
-    await flush()
-    // The owned continuation prompt triggers the awaited prompt hook; it must
-    // carry the escalation's tier instead of re-admitting, and the
-    // continuation's execution-started must open its unit on that tier.
-    await supervisor.handleReport(PROMPT_S1)
-    await supervisor.handleReport(STARTED_S1)
-    expect(session.log).toEqual([
-      "switch:s1:prov/a",
-      "wait:s1",
-      "switch:s1:prov/b",
-      `prompt:s1:${CONTINUATION_PROMPT}`,
-    ])
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    // Only the initial apply and the escalation decision — no re-admission.
-    expect(receipts).toHaveLength(2)
-    expect(receipts.map((receipt) => receipt.decision.kind)).toEqual(["apply", "escalate"])
-  })
-
+describe("review regressions (continuation admission, idle sweep, id reuse, bounds)", () => {
   it("the idle sweep skips a session that still has an active unit (A3)", async () => {
     // Prompting a session mid-episode would supersede the user's in-flight
     // work; an idle event from another session must not touch it.
@@ -3792,14 +3042,14 @@ describe("review regressions (continuation admission, idle sweep, escalation tar
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
         {
           id: "s2#1",
           sessionID: "s2",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 6,
         },
@@ -3827,14 +3077,14 @@ describe("review regressions (continuation admission, idle sweep, escalation tar
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
         {
           id: "s1#2",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 6,
         },
@@ -3861,7 +3111,7 @@ describe("review regressions (continuation admission, idle sweep, escalation tar
         {
           id: "s1#3",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
@@ -3911,151 +3161,6 @@ describe("review regressions (continuation admission, idle sweep, escalation tar
       undefined,
       "s1#1",
     ])
-  })
-
-  it("escalation skips targets that are not in the inventory (C1)", async () => {
-    const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", {
-        standard: [wireRef("prov", "a")],
-        advanced: [wireRef("prov", "zzz")],
-      }),
-    )
-    const supervisor = makeSupervisor({ storage, session })
-    await supervisor.handleReport(STARTED_S1)
-    await supervisor.handleReport({
-      kind: "model-selected",
-      sessionID: "s1",
-      at: 15,
-      model: ref("prov", "a"),
-    })
-    await supervisor.handleReport({
-      kind: "execution-failed",
-      sessionID: "s1",
-      at: 20,
-      error: { type: "UnknownError", message: "", status: 413 },
-    })
-    await flush()
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts.at(-1)?.decision).toMatchObject({
-      kind: "defer",
-      reason: "escalation-no-candidate",
-    })
-    expect(session.log).toEqual(["switch:s1:prov/a"])
-  })
-
-  it("escalation skips targets the compatibility gate rejects (C1)", async () => {
-    // b is disabled in the host inventory: switching to it would burn the
-    // escalation budget on a switch that cannot work.
-    const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", {
-        standard: [wireRef("prov", "a")],
-        advanced: [wireRef("prov", "b")],
-      }),
-    )
-    const supervisor = makeSupervisor({
-      storage,
-      session,
-      infos: [makeInfo("prov", "a"), makeInfo("prov", "b", { enabled: false })],
-    })
-    await supervisor.handleReport(STARTED_S1)
-    await supervisor.handleReport({
-      kind: "model-selected",
-      sessionID: "s1",
-      at: 15,
-      model: ref("prov", "a"),
-    })
-    await supervisor.handleReport({
-      kind: "execution-failed",
-      sessionID: "s1",
-      at: 20,
-      error: { type: "UnknownError", message: "", status: 413 },
-    })
-    await flush()
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts.at(-1)?.decision).toMatchObject({
-      kind: "defer",
-      reason: "escalation-no-candidate",
-    })
-    expect(session.log).toEqual(["switch:s1:prov/a"])
-  })
-
-  it("escalation skips the model that just failed (C1: no no-op escalation)", async () => {
-    const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON("active", {
-        standard: [wireRef("prov", "a")],
-        advanced: [wireRef("prov", "a")],
-      }),
-    )
-    const supervisor = makeSupervisor({ storage, session })
-    await supervisor.handleReport(STARTED_S1)
-    await supervisor.handleReport({
-      kind: "model-selected",
-      sessionID: "s1",
-      at: 15,
-      model: ref("prov", "a"),
-    })
-    await supervisor.handleReport({
-      kind: "execution-failed",
-      sessionID: "s1",
-      at: 20,
-      error: { type: "UnknownError", message: "", status: 413 },
-    })
-    await flush()
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts.at(-1)?.decision).toMatchObject({
-      kind: "defer",
-      reason: "escalation-no-candidate",
-    })
-    expect(session.log).toEqual(["switch:s1:prov/a"])
-  })
-
-  it("evicts agent hints beyond the cap so per-session state stays bounded (A7)", async () => {
-    // After 1024 other sessions record agent hints, the oldest hint (s1's)
-    // is evicted and its next admission falls back to the default tier.
-    const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage("unused")
-    seed(
-      storage,
-      SETTINGS_KEY,
-      settingsJSON(
-        "active",
-        { quick: [wireRef("prov", "b")], standard: [wireRef("prov", "a")] },
-        null,
-        { build: "quick" },
-      ),
-    )
-    const supervisor = makeSupervisor({ storage, session })
-    await supervisor.handleReport({
-      kind: "model-request",
-      sessionID: "s1",
-      agent: "build",
-      model: ref("prov", "a"),
-      requestKind: "primary",
-    })
-    for (let index = 0; index < 1024; index += 1) {
-      await supervisor.handleReport({
-        kind: "model-request",
-        sessionID: `x${String(index)}`,
-        agent: "build",
-        model: ref("prov", "a"),
-        requestKind: "primary",
-      })
-    }
-    await supervisor.handleReport(PROMPT_S1)
-    // Without the eviction the hint would still route s1 to quick (prov/b).
-    expect(session.log).toEqual(["switch:s1:prov/a"])
   })
 })
 
@@ -4162,11 +3267,11 @@ describe("manual model selection (ADP-028: Adaptive never fights manual model ch
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual([])
     // The user's control-surface request lifts the manual-selection hold.
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "standard" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts[1]?.route).toEqual({ kind: "tier", tier: "standard" })
+    expect(receipts[1]?.route).toEqual({ kind: "set", id: "standard" })
     expect(receipts[1]?.decision).toMatchObject({ kind: "apply", model: ref("prov", "a") })
   })
 
@@ -4502,7 +3607,7 @@ describe("per-session mode overrides (ADP-054)", () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt,
         },
@@ -4564,7 +3669,7 @@ describe("per-session mode overrides (ADP-054)", () => {
     expect(receipts[0]?.decision).toMatchObject({
       kind: "apply",
       model: ref("prov", "a"),
-      route: { kind: "tier", tier: "standard" },
+      route: { kind: "set", id: "standard" },
     })
   })
 
@@ -4589,7 +3694,7 @@ describe("per-session mode overrides (ADP-054)", () => {
       would: {
         kind: "apply",
         model: ref("prov", "a"),
-        route: { kind: "tier", tier: "standard" },
+        route: { kind: "set", id: "standard" },
         reason: "preferred",
         evidence: { skipped: [] },
       },
@@ -4760,14 +3865,14 @@ describe("per-session mode overrides (ADP-054)", () => {
       clock: () => 1000,
       ...inertWake(),
     })
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })
     await supervisor.handleReport({ kind: "idle", sessionID: "s2" })
     // The parked record was not destroyed (observe mode leaves it parked and
     // the transient error left the session "alive"), and neither were the
     // override and the tier request.
     expect(parseParkedPayload(storedParked(storage))).toHaveLength(1)
     expect(await supervisor.getSessionMode("s1")).toBe("observe")
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
   })
 
   it("an overridden session keeps its override when it is alive at idle", async () => {
@@ -4780,7 +3885,7 @@ describe("per-session mode overrides (ADP-054)", () => {
   })
 })
 
-describe("tier requests (ADP-055)", () => {
+describe("session pins and agent selections (ADP-055/069)", () => {
   const PROMPT_S1 = { kind: "prompt", sessionID: "s1" } as const
 
   /** A supervisor whose session source treats one session as dead. */
@@ -4818,24 +3923,40 @@ describe("tier requests (ADP-055)", () => {
     return { supervisor, session }
   }
 
-  it("a sticky tier request routes the next admission into the requested tier", async () => {
+  it("a sticky session set pin routes the next admission and survives it", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "standard" })
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "standard" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "standard" })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
     expect(receipts[0]?.sessionID).toBe("s1")
-    expect(receipts[0]?.route).toEqual({ kind: "tier", tier: "standard" })
+    expect(receipts[0]?.route).toEqual({ kind: "set", id: "standard" })
     expect(receipts[0]?.decision).toMatchObject({ kind: "apply", model: ref("prov", "a") })
-    // Sticky: the request survives the admission until explicitly cleared.
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "standard" })
+    // Sticky: the pin survives the admission until explicitly cleared.
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "standard" })
   })
 
-  it("an agent tier request applies to exactly one admission and is not persisted", async () => {
+  it("a session model pin routes exactly that model with no route", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session })
+    await supervisor.setSessionPin("s1", { kind: "model", model: ref("prov", "b") })
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/b"])
+    const receipts = parseReceiptsPayload(storedReceipts(storage))
+    expect(receipts[0]?.route).toBeUndefined()
+    expect(receipts[0]?.decision).toMatchObject({
+      kind: "apply",
+      model: ref("prov", "b"),
+      reason: "pin",
+    })
+  })
+
+  it("an agent set selection applies to exactly one admission and is not persisted", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
     seed(
@@ -4852,22 +3973,22 @@ describe("tier requests (ADP-055)", () => {
       session,
       infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
     })
-    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    expect(await supervisor.noteAgentSelection("s1", "quick")).toMatchObject({ accepted: true })
     // One-shot means the control surface never sees it.
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/q"])
     expect(parseReceiptsPayload(storedReceipts(storage))[0]?.route).toEqual({
-      kind: "tier",
-      tier: "quick",
+      kind: "set",
+      id: "quick",
     })
-    // The next admission follows the ladder again (standard).
+    // The next admission follows the default set again (standard).
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/q", "switch:s1:prov/a"])
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
   })
 
-  it("an agent tier request steers a unit that opens without a prompt", async () => {
+  it("an agent set selection steers a unit that opens without a prompt", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
     seed(
@@ -4883,7 +4004,7 @@ describe("tier requests (ADP-055)", () => {
       session,
       infos: [makeInfo("prov", "q"), makeInfo("prov", "a")],
     })
-    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
+    expect(await supervisor.noteAgentSelection("s1", "quick")).toMatchObject({ accepted: true })
     await supervisor.handleReport({ kind: "execution-started", sessionID: "s1", at: 10 })
     expect(session.log).toEqual(["switch:s1:prov/q"])
     await supervisor.handleReport({ kind: "execution-succeeded", sessionID: "s1", at: 11 })
@@ -4891,17 +4012,29 @@ describe("tier requests (ADP-055)", () => {
     expect(session.log).toEqual(["switch:s1:prov/q", "switch:s1:prov/a"])
   })
 
-  it("an agent tier request never overrides the user's manual model pick", async () => {
+  it("an agent set selection never overrides the user's manual model pick", async () => {
     const session = new FakeSupervisorSession()
-    const storage = activeStorage()
-    const supervisor = makeSupervisor({ storage, session })
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON("active", {
+        quick: [wireRef("prov", "q")],
+        standard: [wireRef("prov", "a"), wireRef("prov", "b")],
+      }),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
+    })
     await supervisor.handleReport({
       kind: "model-selected",
       sessionID: "s1",
       at: 5,
       model: ref("prov", "b"),
     })
-    expect(supervisor.noteTierRequest("s1", "advanced")).toBe(true)
+    expect(await supervisor.noteAgentSelection("s1", "quick")).toMatchObject({ accepted: true })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual([])
     expect(parseReceiptsPayload(storedReceipts(storage))[0]?.decision).toEqual({
@@ -4911,7 +4044,7 @@ describe("tier requests (ADP-055)", () => {
     })
   })
 
-  it("a user sticky tier request outranks the agent's one-shot request", async () => {
+  it("a user sticky session pin blocks agent selection and routes the pinned set", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
     seed(
@@ -4928,15 +4061,69 @@ describe("tier requests (ADP-055)", () => {
       session,
       infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
     })
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "standard" })
-    expect(supervisor.noteTierRequest("s1", "advanced")).toBe(true)
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
+    expect(await supervisor.noteAgentSelection("s1", "advanced")).toMatchObject({
+      accepted: false,
+      message: 'This session is pinned (model set "Standard"); no set was recorded.',
+    })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
-    // The user's record survives; the agent's one-shot is gone either way.
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "standard" })
+    // The user's record survives the admission.
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "standard" })
   })
 
-  it("a pending agent tier request is dropped by a restart", async () => {
+  it("a global pin outranks a session pin and an agent selection", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(
+      storage,
+      SETTINGS_KEY,
+      settingsJSON(
+        "active",
+        {
+          quick: [wireRef("prov", "q")],
+          standard: [wireRef("prov", "a")],
+          advanced: [wireRef("prov", "b")],
+        },
+        { kind: "set", setId: "advanced" },
+      ),
+    )
+    const supervisor = makeSupervisor({
+      storage,
+      session,
+      infos: [makeInfo("prov", "q"), makeInfo("prov", "a"), makeInfo("prov", "b")],
+    })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "standard" })
+    expect(await supervisor.noteAgentSelection("s1", "quick")).toMatchObject({
+      accepted: false,
+      message: 'Global pin locks the set choice (model set "Advanced"); no set was recorded.',
+    })
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/b"])
+    expect(parseReceiptsPayload(storedReceipts(storage))[0]?.route).toEqual({
+      kind: "set",
+      id: "advanced",
+    })
+  })
+
+  it("a session pin to a missing set parks explicit broken-pin", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = activeStorage()
+    const supervisor = makeSupervisor({ storage, session })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "missing" })
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual([])
+    expect(parseReceiptsPayload(storedReceipts(storage))[0]).toMatchObject({
+      route: { kind: "set", id: "missing" },
+      decision: {
+        kind: "park",
+        reason: "broken-pin",
+        detail: 'session pin set "missing" is missing',
+      },
+    })
+  })
+
+  it("a pending agent set selection is dropped by a restart", async () => {
     const storage = new KeyFailStorage("unused")
     seed(
       storage,
@@ -4948,15 +4135,15 @@ describe("tier requests (ADP-055)", () => {
     )
     const infos = [makeInfo("prov", "q"), makeInfo("prov", "a")]
     const first = makeSupervisor({ storage, session: new FakeSupervisorSession(), infos })
-    expect(first.noteTierRequest("s1", "quick")).toBe(true)
-    expect(await first.getRouteRequest("s1")).toBeNull()
+    expect(await first.noteAgentSelection("s1", "quick")).toMatchObject({ accepted: true })
+    expect(await first.getSessionPin("s1")).toEqual({ kind: "off" })
     const session = new FakeSupervisorSession()
     const second = makeSupervisor({ storage, session, infos })
     await second.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
   })
 
-  it("evicts the oldest agent tier request past the bounded capacity", async () => {
+  it("evicts the oldest agent set selection past the bounded capacity", async () => {
     const session = new FakeSupervisorSession()
     const storage = new KeyFailStorage("unused")
     seed(
@@ -4972,69 +4159,67 @@ describe("tier requests (ADP-055)", () => {
       session,
       infos: [makeInfo("prov", "q"), makeInfo("prov", "a")],
     })
-    for (let i = 0; i < Supervisor.MAX_AGENT_TIER_REQUESTS; i++) {
-      supervisor.noteTierRequest(`s${String(i)}`, "quick")
+    for (let i = 0; i < Supervisor.MAX_AGENT_SELECTIONS; i++) {
+      expect(await supervisor.noteAgentSelection(`s${String(i)}`, "quick")).toMatchObject({
+        accepted: true,
+      })
     }
-    expect(supervisor.noteTierRequest("s-new", "quick")).toBe(true)
-    // s0 was evicted and follows the ladder; the newest still steers quick.
+    expect(await supervisor.noteAgentSelection("s-new", "quick")).toMatchObject({ accepted: true })
+    // s0 was evicted and follows the default set; the newest still steers quick.
     await supervisor.handleReport({ kind: "prompt", sessionID: "s0" })
     expect(session.log).toEqual(["switch:s0:prov/a"])
     await supervisor.handleReport({ kind: "prompt", sessionID: "s-new" })
     expect(session.log).toEqual(["switch:s0:prov/a", "switch:s-new:prov/q"])
   })
 
-  it("keeps a live session's agent tier and drops a dead session's at the sweep", async () => {
-    const storage = activeStorage()
-    const { supervisor, session } = supervisorWithDeadSession(storage, "s2")
-    expect(supervisor.noteTierRequest("s1", "quick")).toBe(true)
-    expect(supervisor.noteTierRequest("s2", "advanced")).toBe(true)
-    await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
-    // quick is not configured here: the surviving s1 request defers instead
-    // of falling back to the standard ladder (proving it was not dropped).
-    await supervisor.handleReport(PROMPT_S1)
-    expect(session.log).toEqual([])
-    expect(parseReceiptsPayload(storedReceipts(storage)).at(-1)?.decision).toEqual({
-      kind: "defer",
-      reason: "routing-defer",
-      detail: "tier-not-configured",
-    })
-  })
-
-  it("an unknown tier name is refused without touching routing", async () => {
-    const session = new FakeSupervisorSession()
-    const storage = activeStorage()
-    const supervisor = makeSupervisor({ storage, session })
-    expect(supervisor.noteTierRequest("s1", "sideways")).toBe(false)
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
-    // The prompt admits normally (no tier request in play).
-    await supervisor.handleReport(PROMPT_S1)
-    expect(session.log).toEqual(["switch:s1:prov/a"])
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts[0]?.route).toEqual({ kind: "tier", tier: "standard" })
-    expect(receipts[0]?.decision).toMatchObject({ kind: "apply", reason: "preferred" })
-  })
-
-  it("a user pin outranks the tier request", async () => {
-    const session = new FakeSupervisorSession()
+  it("keeps a live session's agent selection and drops a dead session's at the sweep", async () => {
     const storage = new KeyFailStorage("unused")
     seed(
       storage,
       SETTINGS_KEY,
-      settingsJSON("active", { standard: [wireRef("prov", "a")] }, wireRef("prov", "b")),
+      settingsJSON("active", {
+        quick: [wireRef("prov", "b")],
+        standard: [wireRef("prov", "a")],
+      }),
     )
-    const supervisor = makeSupervisor({ storage, session })
-    supervisor.noteTierRequest("s1", "standard")
+    const { supervisor, session } = supervisorWithDeadSession(storage, "s2")
+    expect(await supervisor.noteAgentSelection("s1", "quick")).toMatchObject({ accepted: true })
+    expect(await supervisor.noteAgentSelection("s2", "quick")).toMatchObject({ accepted: true })
+    await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
+    // The surviving s1 selection still steers quick; the dead s2 one is gone.
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/b"])
-    const receipts = parseReceiptsPayload(storedReceipts(storage))
-    expect(receipts[0]?.decision).toMatchObject({ kind: "apply", reason: "pin" })
+    const errors = spyErrors()
+    try {
+      await supervisor.handleReport({ kind: "prompt", sessionID: "s2" })
+      expect(session.log.at(-1)).toBe("switch:s2:prov/a")
+    } finally {
+      errors.restore()
+    }
   })
 
-  it("an unconfigured requested tier defers with tier-not-configured", async () => {
+  it("an invalid agent set selection is refused without touching routing", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
-    supervisor.noteTierRequest("s1", "advanced")
+    expect(await supervisor.noteAgentSelection("s1", "sideways")).toMatchObject({
+      accepted: false,
+      message: 'Model set "sideways" does not exist; no set was recorded.',
+    })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
+    // The prompt admits normally (no selection in play).
+    await supervisor.handleReport(PROMPT_S1)
+    expect(session.log).toEqual(["switch:s1:prov/a"])
+    const receipts = parseReceiptsPayload(storedReceipts(storage))
+    expect(receipts[0]?.route).toEqual({ kind: "set", id: "standard" })
+    expect(receipts[0]?.decision).toMatchObject({ kind: "apply", reason: "preferred" })
+  })
+
+  it("an unconfigured default set defers with default-empty", async () => {
+    const session = new FakeSupervisorSession()
+    const storage = new KeyFailStorage("unused")
+    seed(storage, SETTINGS_KEY, settingsJSON("active", {}, null))
+    const supervisor = makeSupervisor({ storage, session })
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual([])
     const receipts = parseReceiptsPayload(storedReceipts(storage))
@@ -5042,87 +4227,89 @@ describe("tier requests (ADP-055)", () => {
     expect(receipts[0]?.decision).toEqual({
       kind: "defer",
       reason: "routing-defer",
-      detail: "tier-not-configured",
+      detail: "default-empty",
     })
   })
 
-  it("sets and clears a tier request through the control surface", async () => {
+  it("sets and clears a session pin through the control surface", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const supervisor = makeSupervisor({ storage, session })
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
-    await supervisor.setRouteRequest("s1", null)
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
-    // Clearing an absent request is a no-op.
-    await supervisor.setRouteRequest("s2", null)
-    expect(await supervisor.getRouteRequest("s2")).toBeNull()
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
+    await supervisor.setSessionPin("s1", { kind: "off" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
+    // Clearing an absent pin is a no-op.
+    await supervisor.setSessionPin("s2", { kind: "off" })
+    expect(await supervisor.getSessionPin("s2")).toEqual({ kind: "off" })
   })
 
-  it("evicts the oldest tier request past the bounded capacity", async () => {
+  it("evicts the oldest session pin past the bounded capacity", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
-    // An incrementing clock stamps each request, so the store's newest-first
+    // An incrementing clock stamps each pin, so the store's newest-first
     // bound evicts the earliest-stamped one.
     let now = 0
     const supervisor = makeSupervisor({ storage, session, clock: () => ++now })
-    for (let i = 0; i < MAX_ROUTE_REQUEST_RECORDS; i++) {
-      await supervisor.setRouteRequest(`s${String(i)}`, { kind: "tier", tier: "standard" })
+    for (let i = 0; i < MAX_SESSION_PIN_RECORDS; i++) {
+      await supervisor.setSessionPin(`s${String(i)}`, { kind: "set", setId: "standard" })
     }
-    // One more pushes the oldest (s0) out; the newest still rides.
-    await supervisor.setRouteRequest("s-new", { kind: "tier", tier: "quick" })
-    expect(await supervisor.getRouteRequest("s0")).toBeNull()
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "standard" })
-    expect(await supervisor.getRouteRequest("s-new")).toEqual({ kind: "tier", tier: "quick" })
-    const persisted = parseRouteRequestsPayload(storage.data.get(ROUTE_REQUESTS_KEY))
-    expect(persisted).toHaveLength(MAX_ROUTE_REQUEST_RECORDS)
+    await supervisor.setSessionPin("s-new", { kind: "set", setId: "quick" })
+    expect(await supervisor.getSessionPin("s0")).toEqual({ kind: "off" })
+    expect(await supervisor.getSessionPin("s1")).toEqual({
+      kind: "set",
+      setId: "standard",
+    })
+    expect(await supervisor.getSessionPin("s-new")).toEqual({
+      kind: "set",
+      setId: "quick",
+    })
+    const persisted = parseSessionPinsPayload(storage.data.get(SESSION_PINS_KEY))
+    expect(persisted).toHaveLength(MAX_SESSION_PIN_RECORDS)
   })
 
-  it("a failed tier-request write rejects without wedging routing", async () => {
+  it("a failed session-pin write rejects without wedging routing", async () => {
     const session = new FakeSupervisorSession()
-    const storage = new KeyFailStorage(ROUTE_REQUESTS_KEY)
+    const storage = new KeyFailStorage(SESSION_PINS_KEY)
     seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
     const supervisor = makeSupervisor({ storage, session })
-    await expect(
-      supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" }),
-    ).rejects.toThrow()
-    expect(await supervisor.getRouteRequest("s1")).toBeNull()
+    await expect(supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })).rejects.toThrow()
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "off" })
     // The prompt admits normally: a failed steering write is fail-open.
     await supervisor.handleReport(PROMPT_S1)
     expect(session.log).toEqual(["switch:s1:prov/a"])
   })
 
-  it("a tier request recorded through one instance is visible to a second instance sharing the storage", async () => {
-    // The TUI host loads the plugin twice (hooks instance vs RPC instance);
-    // the request must travel through the persisted mirror, not live only on
-    // the instance that recorded it.
+  it("a session pin recorded through one instance is visible to a second sharing the storage", async () => {
     const session = new FakeSupervisorSession()
     const storage = activeStorage()
     const recorder = makeSupervisor({ storage, session })
-    await recorder.setRouteRequest("s1", { kind: "tier", tier: "quick" })
-    // Flush the recorder's queue so the persisted write has committed before
-    // the second instance hydrates.
-    expect(await recorder.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
+    await recorder.setSessionPin("s1", { kind: "set", setId: "quick" })
+    // Flush the recorder's queue so the persisted write has committed.
+    expect(await recorder.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
     const router = makeSupervisor({ storage, session: new FakeSupervisorSession() })
-    expect(await router.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
+    expect(await router.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
   })
 
-  it("a dead session's tier request survives a failed prune write at the idle sweep", async () => {
+  it("a dead session's pin survives a failed prune write at the idle sweep", async () => {
     const errors = spyErrors()
-    const storage = new KeyFailStorage(ROUTE_REQUESTS_KEY)
+    const storage = new KeyFailStorage(SESSION_PINS_KEY)
     seed(storage, SETTINGS_KEY, settingsJSON("active", { standard: [wireRef("prov", "a")] }))
-    seed(storage, ROUTE_REQUESTS_KEY, {
-      version: 1,
+    seed(storage, SESSION_PINS_KEY, {
+      version: 3,
       records: [
-        { sessionID: "s2", route: { kind: "tier", tier: "advanced" }, updatedAt: 1000 },
-        { sessionID: "s1", route: { kind: "tier", tier: "quick" }, updatedAt: 1001 },
+        { sessionID: "s2", pin: { kind: "set", setId: "standard" }, updatedAt: 1000 },
+        { sessionID: "s1", pin: { kind: "set", setId: "quick" }, updatedAt: 1001 },
       ],
     })
     const { supervisor } = supervisorWithDeadSession(storage, "s2")
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
     // The prune write failed: the record stays (fail-open), the sweep moves on.
-    expect(await supervisor.getRouteRequest("s2")).toEqual({ kind: "tier", tier: "advanced" })
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
+    expect(await supervisor.getSessionPin("s2")).toEqual({
+      kind: "set",
+      setId: "standard",
+    })
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
     errors.restore()
   })
 
@@ -5134,7 +4321,7 @@ describe("tier requests (ADP-055)", () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
@@ -5142,21 +4329,24 @@ describe("tier requests (ADP-055)", () => {
     })
     const session = new FakeSupervisorSession()
     const supervisor = makeSupervisor({ storage, session })
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
-    // The parked holder joined the sweep first; the tier-request pass saw it
-    // already probed and kept the live session's request.
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
+    // The parked holder joined the sweep first; the session-pin pass saw it
+    // already probed and kept the live session's pin.
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
   })
 
-  it("prunes a dead session's tier request at the idle sweep, keeps a live one", async () => {
+  it("prunes a dead session's pin at the idle sweep, keeps a live one", async () => {
     const storage = activeStorage()
     const { supervisor } = supervisorWithDeadSession(storage, "s2")
-    await supervisor.setRouteRequest("s1", { kind: "tier", tier: "quick" })
-    await supervisor.setRouteRequest("s2", { kind: "tier", tier: "advanced" })
-    expect(await supervisor.getRouteRequest("s2")).toEqual({ kind: "tier", tier: "advanced" })
+    await supervisor.setSessionPin("s1", { kind: "set", setId: "quick" })
+    await supervisor.setSessionPin("s2", { kind: "set", setId: "advanced" })
+    expect(await supervisor.getSessionPin("s2")).toEqual({
+      kind: "set",
+      setId: "advanced",
+    })
     await supervisor.handleReport({ kind: "idle", sessionID: "s1" })
-    expect(await supervisor.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "quick" })
-    expect(await supervisor.getRouteRequest("s2")).toBeNull()
+    expect(await supervisor.getSessionPin("s1")).toEqual({ kind: "set", setId: "quick" })
+    expect(await supervisor.getSessionPin("s2")).toEqual({ kind: "off" })
   })
 })

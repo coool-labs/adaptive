@@ -1,20 +1,11 @@
 // covers: ["ADP-032", "ADP-063"]
 import { expect, it } from "vitest"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
-import { runOnboarding, editTierProposal, type OnboardingOptions } from "../src/host/onboarding.js"
+import { runOnboarding, editSetProposal, type OnboardingOptions } from "../src/host/onboarding.js"
 import { PI_COPY } from "../src/ui/copy.js"
 import { fakeView } from "./support/view.js"
 import { fakeApi } from "./support/api.js"
 
-const models = () =>
-  [1, 2, 3].map((id) => ({
-    ref: { providerID: "p", id: String(id) },
-    inputCost: id,
-    outputCost: id,
-    reasoning: false,
-    contextWindow: 1000,
-    thinkingLevels: ["off"],
-  }))
 function setup(choices: (string | number | undefined)[] = [], confirms: boolean[] = []) {
   const state = fakeApi(defaultSettings())
   const view = fakeView(choices, confirms)
@@ -23,7 +14,6 @@ function setup(choices: (string | number | undefined)[] = [], confirms: boolean[
     hasUI: true,
     api: state.api,
     view: view.view,
-    models,
     edit: (draft) => Promise.resolve(draft),
     activate: () => {
       activations.push("active")
@@ -33,7 +23,7 @@ function setup(choices: (string | number | undefined)[] = [], confirms: boolean[
   return { ...state, ...view, options, activations }
 }
 
-it("dismisses once without saving tiers, changing models, or prompting headless", async () => {
+it("dismisses once without saving model sets, changing models, or prompting headless", async () => {
   const state = setup()
   await runOnboarding(state.options)
   await runOnboarding(state.options)
@@ -52,14 +42,23 @@ it("keeps proposal edits local until a positive confirmation", async () => {
     ...state.options,
     edit: (draft) => {
       expect(state.patches).toEqual([])
-      return Promise.resolve({ ...draft, tiers: { ...draft.tiers, quick: [] } })
+      return Promise.resolve({
+        ...draft,
+        sets: draft.sets.map((set) =>
+          set.id === "quick" ? { ...set, models: [{ providerID: "p", id: "1" }] } : set,
+        ),
+      })
     },
   })
   expect(state.patches).toHaveLength(1)
   expect(state.patches[0]).toMatchObject({
     mode: "observe",
     inviteDismissed: true,
-    tiers: { quick: [] },
+    sets: [
+      { id: "quick", models: [{ providerID: "p", id: "1" }] },
+      { id: "standard" },
+      { id: "advanced" },
+    ],
   })
   expect(state.activations).toEqual([])
 })
@@ -76,39 +75,64 @@ it("only activates after a confirmed successful save, and reports failures", asy
     ...invalid.options,
     api: {
       ...invalid.api,
-      setSettings: () => Promise.resolve({ ok: false, errors: ["invalid tiers"] }),
+      setSettings: () => Promise.resolve({ ok: false, errors: ["invalid sets"] }),
     },
   })
-  expect(invalid.alerts[0]?.message).toBe("invalid tiers")
+  expect(invalid.alerts[0]?.message).toBe("invalid sets")
 })
 
-it("preserves existing tiers and handles empty available inventory honestly", async () => {
+it("preserves existing model sets and starts fresh installs with empty starter sets", async () => {
   const state = setup([1], [true])
-  await state.api.setSettings({
-    tiers: { quick: [], standard: [{ providerID: "existing", id: "m" }], advanced: [] },
-  })
+  const existing = {
+    ...defaultSettings(),
+    sets: defaultSettings().sets.map((set) =>
+      set.id === "standard" ? { ...set, models: [{ providerID: "existing", id: "m" }] } : set,
+    ),
+  }
+  await state.api.setSettings({ sets: existing.sets })
   await runOnboarding(state.options)
-  expect((await state.api.settings()).tiers.standard[0]?.providerID).toBe("existing")
-  const empty = setup()
-  await runOnboarding({ ...empty.options, models: () => [] })
-  expect(empty.selects[0]?.title).toContain("no models available")
+  expect(
+    (await state.api.settings()).sets.find((set) => set.id === "standard")?.models[0]?.providerID,
+  ).toBe("existing")
+  const fresh = setup()
+  await runOnboarding(fresh.options)
+  expect(fresh.selects[0]?.title).toContain("no models yet")
+  expect(fresh.selects[0]?.title).toContain("empty model sets")
+  expect((await fresh.api.settings()).sets.every((set) => set.models.length === 0)).toBe(true)
 })
 
-it("reuses the shared tier editor with a draft-only settings API", async () => {
+it("keeps the draft and reports invalid patches from the shared editor", async () => {
   const state = fakeApi()
-  // Tier -> Add -> model -> default variant -> escape tier, tier list and menu.
-  const editor = fakeView(["quick (0)", 0, 0, 0, undefined, undefined, undefined])
-  const initial = { ...defaultSettings(), inviteDismissed: true }
-  const draft = await editTierProposal(
+  const editor = fakeView([2, 5, undefined, undefined, undefined, undefined], [], ["x".repeat(49)])
+  const draft = await editSetProposal(
     {
       copy: PI_COPY,
       api: state.api,
       view: editor.view,
-      models: () => [{ providerID: "p", modelID: "m", name: "Model", variants: ["high"] }],
-      modelSets: false,
+      models: () => [],
+    },
+    { ...defaultSettings(), inviteDismissed: true },
+  )
+  expect(editor.alerts[0]?.title).toBe("Invalid settings")
+  expect(draft).toEqual({ ...defaultSettings(), inviteDismissed: true })
+})
+
+it("reuses the shared model-set editor with a draft-only settings API", async () => {
+  const state = fakeApi()
+  // Model sets -> Quick -> Models -> Add model -> pick p/1 (no variants) -> close.
+  const editor = fakeView([1, 1, 0, 0])
+  const initial = { ...defaultSettings(), inviteDismissed: true }
+  const draft = await editSetProposal(
+    {
+      copy: PI_COPY,
+      api: state.api,
+      view: editor.view,
+      models: () => [{ providerID: "p", modelID: "1", name: "Model", variants: [] }],
     },
     initial,
   )
-  expect(draft.tiers.quick).toEqual([{ providerID: "p", id: "m" }])
+  expect(draft.sets.find((set) => set.id === "quick")?.models).toEqual([
+    { providerID: "p", id: "1" },
+  ])
   expect(state.patches).toEqual([])
 })

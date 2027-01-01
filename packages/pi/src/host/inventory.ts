@@ -11,7 +11,6 @@ import type { CandidateModel, Demand } from "@coool/adaptive-core/routing/compat
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type { ModelSummary } from "@coool/adaptive-core/flow/tiers"
 import type { ToolCapability } from "../capabilities.js"
-import type { ProposalModel } from "../ui/proposal.js"
 
 export function availablePhysicalModels(registry: { getAvailable(): Model<Api>[] }): Model<Api>[] {
   return registry
@@ -60,17 +59,6 @@ export function modelSummaries(models: readonly Model<Api>[]): ModelSummary[] {
   }))
 }
 
-export function proposalModels(models: readonly Model<Api>[]): ProposalModel[] {
-  return models.map((model) => ({
-    ref: { providerID: model.provider, id: model.id },
-    inputCost: model.cost.input,
-    outputCost: model.cost.output,
-    reasoning: model.reasoning,
-    contextWindow: model.contextWindow,
-    thinkingLevels: getSupportedThinkingLevels(model),
-  }))
-}
-
 export function requestDemand(messages: readonly Message[], tools: readonly string[]): Demand {
   return {
     tools: tools.length > 0,
@@ -93,6 +81,6 @@ export function thinkingLevelFor(
   if (ref.variant === undefined) return clampThinkingLevel(model, requested)
   const level = getSupportedThinkingLevels(model).find((candidate) => candidate === ref.variant)
   if (level === undefined)
-    throw new Error("Adaptive variant is unavailable. Check the tier's thinking level.")
+    throw new Error("Adaptive variant is unavailable. Check the model set's thinking level.")
   return level
 }

@@ -17,7 +17,8 @@ it("claims one durable wake across independent Pi worker processes", async () =>
     await savePark(jsonFile(path), {
       session: "shared",
       token: "one-wake",
-      tier: "standard",
+      route: { kind: "set", id: "standard" },
+      reason: "all-blocked",
       due: 1_000,
       wakes: 0,
       claimed: false,

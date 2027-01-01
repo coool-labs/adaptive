@@ -3,6 +3,7 @@ import type { AdaptiveView } from "@coool/adaptive-core/flow/controller"
 export function fakeView(
   choices: (string | number | undefined)[] = [],
   confirms: (boolean | undefined)[] = [],
+  inputs: (string | undefined)[] = [],
 ) {
   const selects: { title: string; options: readonly { title: string; value: unknown }[] }[] = []
   const alerts: { title: string; message: string }[] = []
@@ -26,7 +27,7 @@ export function fakeView(
       })
     },
     confirm: () => Promise.resolve(confirms.shift()),
-    input: () => Promise.resolve(undefined),
+    input: () => Promise.resolve(inputs.shift()),
     alert: (spec) => {
       alerts.push(spec)
       return Promise.resolve()

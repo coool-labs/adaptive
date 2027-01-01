@@ -17,7 +17,8 @@ import { memoryFile } from "./memory-file.js"
 const record: Parked = {
   session: "s",
   token: "t",
-  tier: "standard",
+  route: { kind: "set", id: "standard" },
+  reason: "all-blocked",
   due: 2_000,
   wakes: 0,
   claimed: false,
@@ -79,13 +80,33 @@ it("hard-errors on malformed metadata without changing it", async () => {
   for (const [key, values] of Object.entries({
     session: ["", 1],
     token: ["", null],
-    tier: ["other", 1],
     due: [-1, Infinity, "2"],
     wakes: [-1, 1.2, "0"],
     claimed: [undefined, "true"],
   })) {
     for (const value of values) expect(() => parseParked({ ...record, [key]: value })).toThrow(key)
   }
+  for (const bad of [
+    { route: { kind: "tier", id: "quick" } },
+    { route: { kind: "set", id: "bad id" } },
+    { route: null },
+    { reason: "pin-blocked" },
+    { reason: 1 },
+    { route: undefined, tier: "other" },
+    { route: undefined, tier: 1 },
+    { route: undefined },
+  ])
+    expect(() => parseParked({ ...record, ...bad })).toThrow("Adaptive parked")
+  expect(
+    parseParked({
+      session: "s",
+      token: "t",
+      tier: "quick",
+      due: 2_000,
+      wakes: 0,
+      claimed: false,
+    }),
+  ).toMatchObject({ route: { kind: "set", id: "quick" }, reason: "all-blocked" })
   expect(() => parseParked(null)).toThrow("session")
 })
 

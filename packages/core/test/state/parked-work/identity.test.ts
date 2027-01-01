@@ -4,7 +4,7 @@
  * and whatever would not survive is rejected up front so the wiring layer can
  * fail open instead of silently orphaning waiting work.
  */
-// covers: ["ADP-011", "ADP-024", "ADP-031", "ADP-068"]
+// covers: ["ADP-011", "ADP-024", "ADP-031", "ADP-068", "ADP-072"]
 import { describe, expect, it } from "vitest"
 
 import { MAX_PARKED_TEXT } from "../../../src/state/parked-work/index.js"
@@ -14,7 +14,7 @@ import {
   type ParkedRecord,
   type ParkedStorage,
 } from "../../../src/state/parked-work/index.js"
-import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
+import type { RouteRef } from "../../../src/routing/set-policy/types.js"
 
 class MemoryStorage implements ParkedStorage {
   raw: unknown
@@ -33,13 +33,13 @@ class MemoryStorage implements ParkedStorage {
   }
 }
 
-const TIER: RouteRef = { kind: "tier", tier: "standard" }
+const SET: RouteRef = { kind: "set", id: "standard" }
 
 function record(overrides: Partial<ParkedRecord> = {}): ParkedRecord {
   return {
     id: "s#1",
     sessionID: "s",
-    route: TIER,
+    route: SET,
     reason: "all-blocked",
     parkedAt: 1,
     ...overrides,
@@ -105,7 +105,7 @@ describe("parked identity round trip", () => {
 
   it.each([
     ["an unknown route kind", { kind: "bogus" }],
-    ["an invalid tier name", { kind: "tier", tier: "massive" }],
+    ["a legacy tier route", { kind: "tier", tier: "standard" }],
     ["an invalid set id", { kind: "set", id: "Bad Id" }],
   ])("rejects %s instead of persisting an unroutable record", async (_name, route) => {
     const storage = new MemoryStorage()

@@ -16,7 +16,7 @@ import { receiptDetail } from "./receipts.js"
 export const ADAPTIVE_SUBCOMMANDS = [
   "status",
   "why",
-  "tiers",
+  "sets",
   "tools",
   "health",
   "resume",
@@ -54,7 +54,7 @@ export async function runAdaptiveCommand(env: AdaptiveEnv, input: string): Promi
     case "status":
       await runAdaptive(env, "status")
       return
-    case "tiers":
+    case "sets":
       await runAdaptive(env, "models")
       return
     case "why": {

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   candidateFor,
   listCandidates,
+  listModelSummaries,
   mapModelInfo,
 } from "../../../src/adapters/opencode/inventory.js"
 import { coreRef, fakeModel, makeInfo } from "./helpers.js"
@@ -26,6 +27,19 @@ describe("mapModelInfo", () => {
     const candidate = mapModelInfo(info)
     expect(candidate.capabilities?.input).toEqual(info.capabilities.input)
     expect(candidate.capabilities?.input).not.toBe(info.capabilities.input)
+  })
+})
+
+describe("listModelSummaries", () => {
+  it("lists configured models with their offered variants", async () => {
+    const model = fakeModel([
+      makeInfo("p1", "a", { variants: ["low", "high"] }),
+      makeInfo("p2", "b"),
+    ])
+    await expect(listModelSummaries(model)).resolves.toEqual([
+      { providerID: "p1", modelID: "a", name: "a", variants: ["low", "high"] },
+      { providerID: "p2", modelID: "b", name: "b", variants: [] },
+    ])
   })
 })
 

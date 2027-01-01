@@ -1,39 +1,47 @@
 import { expect, it } from "vitest"
 import { defaultSettings } from "@coool/adaptive-core/state/settings/parse"
+import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import {
   branchState,
   CONTINUATION_TYPE,
-  escalationAfterRun,
+  infraFailure,
+  MAX_RESTARTS_PER_TASK,
+  parkingAfterRun,
   parseTaskState,
+  pendingAgentSelection,
   pendingRecovery,
-  pendingTierRequest,
   planRoute,
   restartAfterRun,
-  parkingAfterRun,
+  SELECT_SET_TOOL,
   servedTask,
-  unitEvidence,
+  startTask,
   type BranchEntry,
   type TaskState,
 } from "../src/task.js"
 
-const ESCALATE = "adaptive_escalate"
 const quick = { providerID: "local", id: "q" }
 const standard = { providerID: "local", id: "s" }
-const advanced = { providerID: "local", id: "a" }
-const settings = {
-  ...defaultSettings(),
-  mode: "active" as const,
-  tiers: { quick: [quick], standard: [standard], advanced: [advanced] },
-}
 const state: TaskState = {
-  version: 1,
+  version: 2,
   task: "t1",
   unit: "u1",
-  tier: "standard",
-  escalations: 0,
+  route: { kind: "set", id: "standard" },
   restarts: 0,
   tried: [],
 }
+function settingsFor(overrides: Partial<Settings> = {}): Settings {
+  const base = defaultSettings()
+  return {
+    ...base,
+    ...overrides,
+    sets: base.sets.map((set) => {
+      if (set.id === "standard") return { ...set, models: [standard] }
+      if (set.id === "quick") return { ...set, models: [quick] }
+      return set
+    }),
+  }
+}
+const settings = settingsFor({ mode: "active" })
 
 function ids(): () => string {
   let next = 0
@@ -69,28 +77,54 @@ function failure(errorMessage?: string, extra: object = {}): BranchEntry {
 function continuation(details: unknown): BranchEntry {
   return { type: "custom_message", customType: CONTINUATION_TYPE, details }
 }
-const overflow = "prompt is too long: 250000 tokens > 200000 maximum"
 
-it("parses persisted task state and names the malformed field", () => {
+it("parses persisted v2 task state and migrates legacy v1 tier state", () => {
   expect(parseTaskState(undefined)).toBeUndefined()
   expect(parseTaskState(state)).toEqual(state)
-  expect(parseTaskState({ ...state, consumed: "k" })).toEqual({ ...state, consumed: "k" })
-  expect(() => parseTaskState(null)).toThrow("Adaptive task state: version must be 1")
-  expect(() => parseTaskState({ ...state, version: 2 })).toThrow("version must be 1")
+  expect(parseTaskState({ ...state, consumed: "k", hops: 2, wakes: 1, wakeToken: "w" })).toEqual({
+    ...state,
+    consumed: "k",
+    hops: 2,
+    wakes: 1,
+    wakeToken: "w",
+  })
+  expect(parseTaskState({ ...state, tried: [{ ...standard, variant: "high" }] })).toEqual({
+    ...state,
+    tried: [{ ...standard, variant: "high" }],
+  })
+  expect(
+    parseTaskState({
+      version: 1,
+      task: "t1",
+      unit: "u1",
+      tier: "advanced",
+      escalations: 2,
+      restarts: 1,
+      tried: [],
+    }),
+  ).toEqual({
+    version: 2,
+    task: "t1",
+    unit: "u1",
+    route: { kind: "set", id: "advanced" },
+    restarts: 1,
+    tried: [],
+  })
+  expect(() => parseTaskState(null)).toThrow("version must be 2")
+  expect(() => parseTaskState({ ...state, version: 3 })).toThrow("version must be 2")
   expect(() => parseTaskState({ ...state, consumed: "" })).toThrow(
     "consumed must be a non-empty string",
   )
   expect(() => parseTaskState({ ...state, consumed: 3 })).toThrow("consumed")
   expect(() => parseTaskState({ ...state, task: "" })).toThrow("task must be a non-empty string")
   expect(() => parseTaskState({ ...state, unit: 1 })).toThrow("unit must be a non-empty string")
-  expect(() => parseTaskState({ ...state, tier: "ultra" })).toThrow(
-    "tier must be quick, standard, or advanced",
+  expect(() => parseTaskState({ ...state, route: { kind: "tier", tier: "quick" } })).toThrow(
+    "route must be a model set route",
   )
-  expect(() => parseTaskState({ ...state, tier: 1 })).toThrow("tier must be")
-  for (const escalations of [-1, 1.5, "1"])
-    expect(() => parseTaskState({ ...state, escalations })).toThrow(
-      "escalations must be a non-negative integer",
-    )
+  expect(() => parseTaskState({ ...state, route: { kind: "set", id: "bad id" } })).toThrow(
+    "route must be a model set route",
+  )
+  expect(() => parseTaskState({ ...state, route: null })).toThrow("route must be a model set route")
   expect(() => parseTaskState({ ...state, restarts: -1 })).toThrow(
     "restarts must be a non-negative integer",
   )
@@ -98,22 +132,47 @@ it("parses persisted task state and names the malformed field", () => {
   expect(() => parseTaskState({ ...state, tried: [{ providerID: "local" }] })).toThrow(
     "Adaptive task state: tried[0]: id must be a non-empty string",
   )
-  expect(() => parseTaskState({ ...state, tried: [standard, "s"] })).toThrow(
-    "tried[1]: providerID must be a non-empty string",
+  expect(() => parseTaskState({ ...state, tried: [{ ...standard, variant: "" }] })).toThrow(
+    "variant must be a non-empty string",
   )
-  expect(parseTaskState({ ...state, tried: [standard] })).toEqual({ ...state, tried: [standard] })
-  expect(parseTaskState({ ...state, hops: 2, wakes: 1 })).toMatchObject({ hops: 2, wakes: 1 })
   expect(() => parseTaskState({ ...state, hops: -1 })).toThrow("hops")
   expect(() => parseTaskState({ ...state, wakes: "1" })).toThrow("wakes")
   expect(() => parseTaskState({ ...state, wakeToken: "" })).toThrow("wakeToken")
   expect(() => parseTaskState({ ...state, wakeToken: 1 })).toThrow("wakeToken")
+  expect(
+    parseTaskState({
+      version: 1,
+      task: "t1",
+      unit: "u1",
+      tier: "quick",
+      restarts: 0,
+      tried: [],
+      consumed: "k",
+    }),
+  ).toMatchObject({ consumed: "k" })
+  for (const consumed of ["", 3])
+    expect(() =>
+      parseTaskState({
+        version: 1,
+        task: "t1",
+        unit: "u1",
+        tier: "quick",
+        restarts: 0,
+        tried: [],
+        consumed,
+      }),
+    ).toThrow("consumed")
+  for (const tier of ["ultra", 1, undefined])
+    expect(() =>
+      parseTaskState({ version: 1, task: "t", unit: "u", tier, restarts: 0, tried: [] }),
+    ).toThrow("tier must be quick, standard, or advanced")
 })
 
 it("reads the latest router state of the matching virtual model only", () => {
   const later = { ...state, unit: "u2" }
   const branch = [
     routerState("auto", state),
-    routerState("quick", { ...state, tier: "quick" }),
+    routerState("quick", { ...state, route: { kind: "set", id: "quick" } }),
     {
       type: "custom",
       customType: "pi.virtual-model-state",
@@ -123,59 +182,62 @@ it("reads the latest router state of the matching virtual model only", () => {
     routerState("auto", later),
   ]
   expect(branchState(branch, "auto")).toEqual(later)
-  expect(branchState(branch, "quick")?.tier).toBe("quick")
+  expect(branchState(branch, "quick")?.route).toEqual({ kind: "set", id: "quick" })
   expect(branchState(branch, "advanced")).toBeUndefined()
   expect(branchState([], "auto")).toBeUndefined()
 })
 
-it("keeps an agent tier request only for the task that follows it", () => {
-  expect(pendingTierRequest([])).toBeUndefined()
-  // Recorded during the latest task: pending for the next prompt.
-  expect(pendingTierRequest([user, toolResult("adaptive_tier", { tier: "advanced" })])).toBe(
+it("reads one pending agent set selection for the next prompt and replaces it with a later valid call", () => {
+  expect(pendingAgentSelection([])).toBeUndefined()
+  expect(pendingAgentSelection([user, toolResult(SELECT_SET_TOOL, { setId: "advanced" })])).toBe(
     "advanced",
   )
-  // The latest valid declaration wins; junk results are ignored.
   expect(
-    pendingTierRequest([
+    pendingAgentSelection([
       user,
-      toolResult("adaptive_tier", { tier: "quick" }),
-      toolResult("adaptive_tier", { tier: "ultra" }),
-      toolResult("adaptive_tier", {}),
-      toolResult("other", { tier: "standard" }),
-      { type: "message", message: { role: "assistant", details: { tier: "quick" } } },
+      toolResult(SELECT_SET_TOOL, { setId: "quick" }),
+      toolResult(SELECT_SET_TOOL, { setId: "bad id" }),
+      toolResult("other", { setId: "standard" }),
+      { type: "message", message: { role: "assistant", details: { setId: "standard" } } },
+      toolResult(SELECT_SET_TOOL, { setId: "standard" }),
     ]),
-  ).toBe("quick")
-  // A later user prompt starts a new task: the declaration is spent once
-  // another task boundary follows the prompt it was meant to steer.
+  ).toBe("standard")
+  // A later prompt consumes it: it never becomes sticky.
   expect(
-    pendingTierRequest([
+    pendingAgentSelection([
       user,
-      toolResult("adaptive_tier", { tier: "advanced" }),
+      toolResult(SELECT_SET_TOOL, { setId: "advanced" }),
       user,
       routerState("auto", state),
       user,
     ]),
   ).toBeUndefined()
-  // The incoming prompt may already be on the branch when it is routed: the
-  // declaration still applies to it.
-  expect(pendingTierRequest([user, toolResult("adaptive_tier", { tier: "advanced" }), user])).toBe(
-    "advanced",
-  )
+  // The incoming prompt may already be on the branch when it is routed.
+  expect(
+    pendingAgentSelection([user, toolResult(SELECT_SET_TOOL, { setId: "advanced" }), user]),
+  ).toBe("advanced")
+  // A later session mode/pin write clears the pending selection.
+  expect(
+    pendingAgentSelection([
+      user,
+      toolResult(SELECT_SET_TOOL, { setId: "advanced" }),
+      { type: "custom", customType: "adaptive.session", data: { version: 2, mode: "observe" } },
+      user,
+    ]),
+  ).toBeUndefined()
 })
 
 it("accepts only our latest unconsumed continuation for the current task", () => {
   const recovery = {
     task: "t1",
     token: "k1",
-    tier: "advanced",
-    escalations: 1,
-    restarts: 0,
-    tried: [],
+    route: { kind: "set", id: "advanced" },
+    restarts: 1,
+    tried: [standard],
   }
   expect(pendingRecovery([continuation(recovery)], undefined)).toBeUndefined()
   expect(pendingRecovery([], state)).toBeUndefined()
   expect(pendingRecovery([continuation(recovery)], state)).toEqual(recovery)
-  // A later conversation entry (user prompt, another extension) invalidates it.
   expect(pendingRecovery([continuation(recovery), user], state)).toBeUndefined()
   expect(
     pendingRecovery(
@@ -183,115 +245,340 @@ it("accepts only our latest unconsumed continuation for the current task", () =>
       state,
     ),
   ).toBeUndefined()
-  // Non-conversation entries (router state, labels) do not.
   expect(pendingRecovery([continuation(recovery), routerState("auto", state)], state)).toEqual(
     recovery,
   )
   expect(pendingRecovery([continuation(recovery)], { ...state, task: "t2" })).toBeUndefined()
   expect(pendingRecovery([continuation(recovery)], { ...state, consumed: "k1" })).toBeUndefined()
+  // Legacy continuation details migrate their tier to a set route.
+  expect(
+    pendingRecovery(
+      [continuation({ task: "t1", token: "k2", tier: "quick", restarts: 0, tried: [] })],
+      state,
+    ),
+  ).toEqual({
+    task: "t1",
+    token: "k2",
+    route: { kind: "set", id: "quick" },
+    restarts: 0,
+    tried: [],
+  })
   expect(() => pendingRecovery([continuation({ ...recovery, token: "" })], state)).toThrow(
     "Adaptive continuation: token must be a non-empty string",
   )
+  expect(() =>
+    pendingRecovery([continuation({ ...recovery, route: { kind: "set", id: "bad id" } })], state),
+  ).toThrow("route must be a model set route")
+  expect(() =>
+    pendingRecovery([continuation({ ...recovery, tier: "ultra", route: undefined })], state),
+  ).toThrow("tier must be quick, standard, or advanced")
 })
 
-it("plans user prompts as new tasks with the base tier", () => {
-  const steered = [toolResult("adaptive_tier", { tier: "advanced" })]
-  expect(planRoute({ id: "auto", reason: "user", state, branch: [], newId: ids() })).toEqual({
-    tier: "standard",
+it("plans new tasks with pin precedence, pending selection revalidation, and default fallbacks", () => {
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state,
+      branch: [],
+      settings,
+      sessionPin: { kind: "off" },
+      newId: ids(),
+    }),
+  ).toEqual({
+    routing: { kind: "set", id: "standard", source: "default" },
+    route: { kind: "set", id: "standard" },
     sticky: false,
     exclude: [],
     state: {
-      version: 1,
+      version: 2,
       task: "id-1",
       unit: "id-2",
-      tier: "standard",
-      escalations: 0,
+      route: { kind: "set", id: "standard" },
       restarts: 0,
       tried: [],
     },
   })
-  expect(
-    planRoute({ id: "auto", reason: "user", state: undefined, branch: steered, newId: ids() }).tier,
-  ).toBe("advanced")
-  // The user's sticky request outranks the agent's one-shot declaration.
+  const steered = [toolResult(SELECT_SET_TOOL, { setId: "quick" })]
   expect(
     planRoute({
       id: "auto",
       reason: "user",
       state: undefined,
       branch: steered,
-      requestedTier: "quick",
+      settings,
+      sessionPin: { kind: "off" },
       newId: ids(),
-    }).tier,
-  ).toBe("quick")
-  // A declaration recorded before the latest prompt is spent, not sticky.
+    }).routing,
+  ).toEqual({ kind: "set", id: "quick", source: "agent-selection" })
+  // Session and global pins win over pending selection.
   expect(
     planRoute({
       id: "auto",
       reason: "user",
       state: undefined,
-      branch: [
-        user,
-        toolResult("adaptive_tier", { tier: "advanced" }),
-        user,
-        routerState("auto", state),
-        user,
-      ],
+      branch: steered,
+      settings,
+      sessionPin: { kind: "set", setId: "standard" },
       newId: ids(),
-    }).tier,
-  ).toBe("standard")
-  // A pinned virtual model is a user pin: tier requests never override it.
+    }).routing,
+  ).toEqual({ kind: "set", id: "standard", source: "session-pin" })
   expect(
-    planRoute({ id: "quick", reason: "user", state: undefined, branch: steered, newId: ids() })
-      .tier,
-  ).toBe("quick")
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: steered,
+      settings: { ...settings, pin: { kind: "model", model: quick } },
+      sessionPin: { kind: "off" },
+      newId: ids(),
+    }),
+  ).toMatchObject({ routing: { kind: "pin", model: quick }, route: undefined })
+  // Invalid pending selection is discarded at the boundary.
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: [toolResult(SELECT_SET_TOOL, { setId: "missing" })],
+      settings,
+      sessionPin: { kind: "off" },
+      newId: ids(),
+    }).routing,
+  ).toEqual({ kind: "set", id: "standard", source: "default" })
+  // A missing/empty default defers to the host.
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: [],
+      settings: { ...settings, defaultSetId: null },
+      sessionPin: { kind: "off" },
+      newId: ids(),
+    }).routing,
+  ).toEqual({ kind: "defer", reason: "no-default" })
+  expect(
+    planRoute({
+      id: "auto",
+      reason: "user",
+      state: undefined,
+      branch: [],
+      settings: {
+        ...settings,
+        sets: settings.sets.map((set) => (set.id === "standard" ? { ...set, models: [] } : set)),
+      },
+      sessionPin: { kind: "off" },
+      newId: ids(),
+    }).routing,
+  ).toEqual({ kind: "defer", reason: "default-empty" })
 })
 
-it("keeps continuations, retries and direct calls in the current unit", () => {
-  const escalated = { ...state, tier: "advanced" as const }
+it("plans resumed parked input without starting a fresh task", () => {
+  const resumed: TaskState = { ...state, wakes: 1, wakeToken: "w" }
+  const plan = planRoute({
+    id: "auto",
+    reason: "user",
+    state: undefined,
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    resumed,
+    newId: ids(),
+  })
+  expect(plan.state).toMatchObject({ task: "t1", unit: "u1", wakes: 1, wakeToken: "w" })
+  expect(plan.exclude).toEqual([])
+  const modelPinned = planRoute({
+    id: "auto",
+    reason: "user",
+    state: undefined,
+    branch: [],
+    settings: { ...settings, pin: { kind: "model", model: standard } },
+    sessionPin: { kind: "off" },
+    resumed,
+    newId: ids(),
+  })
+  expect(modelPinned.route).toBeUndefined()
+  expect(modelPinned.state?.route).toBeUndefined()
+})
+
+it("keeps continuations, retries and direct requests within the task's set", () => {
   const continued = planRoute({
     id: "auto",
     reason: "continuation",
-    state: escalated,
+    state,
     branch: [],
+    settings,
+    sessionPin: { kind: "off" },
     newId: ids(),
   })
-  expect(continued).toEqual({ tier: "advanced", sticky: true, exclude: [], state: escalated })
-  expect(continued.state).toBe(escalated)
-  expect(
-    planRoute({ id: "quick", reason: "retry", state: undefined, branch: [], newId: ids() }),
-  ).toEqual({ tier: "quick", sticky: true, exclude: [], state: undefined })
-  expect(planRoute({ id: "advanced", reason: "direct", state, branch: [], newId: ids() })).toEqual({
-    tier: "quick",
-    sticky: false,
+  expect(continued).toEqual({
+    routing: { kind: "set", id: "standard", source: "session-pin" },
+    route: { kind: "set", id: "standard" },
+    sticky: true,
     exclude: [],
     state,
   })
+  const sticky = planRoute({
+    id: "auto",
+    reason: "continuation",
+    state,
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    previous: standard,
+    newId: ids(),
+  })
+  expect(sticky).toMatchObject({
+    routing: { kind: "pin", model: standard },
+    sticky: true,
+    route: { kind: "set", id: "standard" },
+    state,
+  })
+  const direct = planRoute({
+    id: "auto",
+    reason: "direct",
+    state: undefined,
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    newId: ids(),
+  })
+  expect(direct).toMatchObject({ routing: { kind: "set", id: "standard", source: "default" } })
+  const retry = planRoute({
+    id: "auto",
+    reason: "retry",
+    state,
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    failed: { model: standard, message: { stopReason: "error", errorMessage: "503" } },
+    newId: ids(),
+  })
+  expect(retry).toMatchObject({
+    sticky: false,
+    exclude: [standard],
+    state: { tried: [standard], hops: 1 },
+  })
+  const deduped = planRoute({
+    id: "auto",
+    reason: "retry",
+    state: { ...state, tried: [standard] },
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    failed: {
+      model: { ...standard, variant: "high" },
+      message: { stopReason: "error", errorMessage: "503" },
+    },
+    newId: ids(),
+  })
+  expect(deduped.state?.tried).toHaveLength(1)
+  // Retrying a model-pinned task never moves to another model.
+  const pinned = planRoute({
+    id: "auto",
+    reason: "retry",
+    state: { ...state, route: undefined },
+    branch: [],
+    settings: { ...settings, pin: { kind: "model", model: standard } },
+    sessionPin: { kind: "off" },
+    failed: { model: standard, message: { stopReason: "error", errorMessage: "503" } },
+    newId: ids(),
+  })
+  expect(pinned).toMatchObject({
+    routing: { kind: "pin", model: standard },
+    sticky: true,
+    exclude: [],
+  })
+  const auth = planRoute({
+    id: "auto",
+    reason: "retry",
+    state,
+    branch: [],
+    settings,
+    sessionPin: { kind: "off" },
+    failed: { model: standard, message: { stopReason: "error", errorMessage: "401 invalid" } },
+    newId: ids(),
+  })
+  expect(auth).toMatchObject({ sticky: true, exclude: [], state })
+})
+
+it("drops a stored set route when a model pin wins over retry or recovery", () => {
+  const pinned = { ...settings, pin: { kind: "model" as const, model: standard } }
+  const retry = planRoute({
+    id: "auto",
+    reason: "retry",
+    state: { ...state, route: { kind: "set", id: "standard" } },
+    branch: [],
+    settings: pinned,
+    sessionPin: { kind: "off" },
+    failed: { model: standard, message: { stopReason: "error", errorMessage: "503" } },
+    newId: ids(),
+  })
+  expect(retry).toMatchObject({ routing: { kind: "pin", model: standard }, route: undefined })
+  expect(retry.state?.route).toBeUndefined()
+  const recovery = {
+    task: "t1",
+    token: "k-r",
+    route: { kind: "set", id: "standard" },
+    restarts: 0,
+    tried: [],
+  }
+  const continued = planRoute({
+    id: "auto",
+    reason: "continuation",
+    state,
+    branch: [continuation(recovery)],
+    settings: pinned,
+    sessionPin: { kind: "off" },
+    newId: ids(),
+  })
+  expect(continued.route).toBeUndefined()
+  expect(continued.state?.route).toBeUndefined()
+})
+
+it("carries wake counters through an immediate restart recovery", () => {
+  const branch = [
+    routerState("auto", { ...state, wakes: 2, wakeToken: "w" }),
+    user,
+    failure("503 status code"),
+  ]
+  expect(restartAfterRun(afterRunInput(branch))).toMatchObject({ wakes: 2, wakeToken: "w" })
 })
 
 it("turns an owned continuation into a new unit of the same task exactly once", () => {
-  const branch = [
-    continuation({
-      task: "t1",
-      token: "k1",
-      tier: "advanced",
-      escalations: 1,
-      restarts: 1,
-      tried: [standard],
-    }),
-  ]
-  const plan = planRoute({ id: "auto", reason: "continuation", state, branch, newId: ids() })
+  const recovery = {
+    task: "t1",
+    token: "k1",
+    route: { kind: "set", id: "quick" },
+    restarts: 1,
+    wakes: 2,
+    wakeToken: "w",
+    tried: [standard],
+  }
+  const branch = [continuation(recovery)]
+  const plan = planRoute({
+    id: "auto",
+    reason: "continuation",
+    state,
+    branch,
+    settings,
+    sessionPin: { kind: "off" },
+    newId: ids(),
+  })
   expect(plan).toEqual({
-    tier: "advanced",
+    routing: { kind: "set", id: "quick", source: "session-pin" },
+    route: { kind: "set", id: "quick" },
     sticky: false,
     exclude: [standard],
     state: {
-      version: 1,
+      version: 2,
       task: "t1",
       unit: "id-1",
-      tier: "advanced",
-      escalations: 1,
+      route: { kind: "set", id: "quick" },
       restarts: 1,
+      wakes: 2,
+      wakeToken: "w",
       tried: [standard],
       consumed: "k1",
     },
@@ -301,429 +588,171 @@ it("turns an owned continuation into a new unit of the same task exactly once", 
     reason: "continuation",
     state: plan.state,
     branch,
+    settings,
+    sessionPin: { kind: "off" },
     newId: ids(),
   })
-  expect(again).toEqual({ tier: "advanced", sticky: true, exclude: [], state: plan.state })
-  // A retry of the continued request never re-consumes the token.
-  expect(planRoute({ id: "auto", reason: "retry", state, branch, newId: ids() }).sticky).toBe(true)
+  expect(again.state).toBe(plan.state)
+  expect(again.sticky).toBe(true)
 })
 
-it("collects escalation requests of the current unit only", () => {
-  const request = { reason: "too hard", evidence: "tests fail" }
-  expect(
-    unitEvidence(
-      [
-        toolResult(ESCALATE, { reason: "old", evidence: "earlier unit" }),
-        user,
-        toolResult(ESCALATE, request),
-        toolResult(ESCALATE, { reason: "" }),
-      ],
-      ESCALATE,
-    ),
-  ).toEqual([{ kind: "agent-request", detail: "too hard: tests fail" }])
-  expect(
-    unitEvidence([toolResult(ESCALATE, request), continuation({}), failure(overflow)], ESCALATE),
-  ).toEqual([])
-})
-
-function escalation(
-  branch: readonly BranchEntry[],
-  overrides: Partial<Parameters<typeof escalationAfterRun>[0]> = {},
-) {
-  return escalationAfterRun({
+it("holds a task whose stored set disappeared instead of rerouting it", () => {
+  const plan = planRoute({
     id: "auto",
-    escalateFromPinned: false,
-    settings,
-    branch,
-    available: [quick, standard, advanced],
-    tool: ESCALATE,
-    newId: ids(),
-    ...overrides,
-  })
-}
-
-it("escalates a capability failure one tier up within the per-task budget", () => {
-  const branch = [routerState("auto", state), user, failure(overflow)]
-  expect(escalation(branch)).toEqual({
-    task: "t1",
-    token: "id-1",
-    tier: "advanced",
-    escalations: 1,
-    restarts: 0,
-    tried: [],
-  })
-  const quickTask = [routerState("auto", { ...state, tier: "quick" }), user, failure(overflow)]
-  expect(escalation(quickTask)?.tier).toBe("standard")
-  // Missing provider metadata still classifies on the error text.
-  expect(
-    escalation([
-      routerState("auto", { ...state, tier: "quick" }),
-      user,
-      failure(overflow, { provider: undefined, model: undefined }),
-    ])?.tier,
-  ).toBe("standard")
-})
-
-it("never escalates without capability evidence, budget, ceiling room or candidates", () => {
-  const failing = [routerState("auto", state), user, failure(overflow)]
-  expect(escalation(failing, { id: "standard" })).toBeUndefined()
-  expect(escalation(failing, { settings: { ...settings, mode: "observe" } })).toBeUndefined()
-  expect(escalation(failing, { settings: { ...settings, pin: standard } })).toBeUndefined()
-  expect(escalation([user, failure(overflow)])).toBeUndefined()
-  expect(escalation([routerState("auto", state), user])).toBeUndefined()
-  const succeeded = {
-    type: "message",
-    message: { role: "assistant", stopReason: "stop" },
-  }
-  expect(
-    escalation([
-      routerState("auto", state),
-      user,
-      toolResult(ESCALATE, { reason: "hard", evidence: "x" }),
-      succeeded,
-    ]),
-  ).toBeUndefined()
-  expect(
-    escalation([routerState("auto", state), user, failure("503 Service Unavailable")]),
-  ).toBeUndefined()
-  expect(escalation([routerState("auto", state), user, failure()])).toBeUndefined()
-  expect(
-    escalation([routerState("auto", { ...state, escalations: 2 }), user, failure(overflow)]),
-  ).toBeUndefined()
-  expect(
-    escalation([routerState("auto", { ...state, tier: "advanced" }), user, failure(overflow)]),
-  ).toBeUndefined()
-  expect(escalation(failing, { available: [standard] })).toBeUndefined()
-})
-
-it.each([false, true])(
-  "bounds pinned escalation with opt-in %s and capability failures only",
-  (escalateFromPinned) => {
-    for (const id of ["quick", "standard", "advanced"] as const) {
-      const pinned = { ...state, tier: id }
-      for (const message of [
-        failure(overflow),
-        failure("503 Service Unavailable"),
-        failure(undefined, { stopReason: "stop" }),
-      ]) {
-        const recovery = escalation([routerState(id, pinned), user, message], {
-          id,
-          escalateFromPinned,
-        })
-        if (escalateFromPinned && id !== "advanced" && message.message?.errorMessage === overflow) {
-          expect(recovery).toMatchObject({
-            tier: id === "quick" ? "standard" : "advanced",
-            escalations: 1,
-          })
-        } else expect(recovery).toBeUndefined()
-      }
-      expect(
-        escalation([routerState(id, { ...pinned, escalations: 2 }), user, failure(overflow)], {
-          id,
-          escalateFromPinned,
-        }),
-      ).toBeUndefined()
-      expect(
-        escalation([routerState(id, pinned), user, failure(overflow)], {
-          id,
-          escalateFromPinned,
-          settings: { ...settings, pin: standard },
-        }),
-      ).toBeUndefined()
-    }
-  },
-)
-
-const OUTAGE = "503 status code (no body)"
-const QUOTA = "429 You exceeded your current quota, please check your plan and billing details."
-function failedMessage(errorMessage: string) {
-  return { stopReason: "error", errorMessage }
-}
-
-it("carries the automatic-wake budget through both restart and escalation units", () => {
-  const input = {
-    id: "auto" as const,
-    escalateFromPinned: false,
-    settings,
-    available: [standard, advanced],
-    tool: ESCALATE,
-    newId: ids(),
-  }
-  const parked = { ...state, wakes: 2 }
-  const escalated = escalationAfterRun({
-    ...input,
-    branch: [routerState("auto", parked), user, failure(overflow)],
-  })
-  const restarted = restartAfterRun({
-    ...input,
-    branch: [routerState("auto", parked), user, failure(QUOTA)],
-  })
-  expect(escalated?.wakes).toBe(2)
-  expect(restarted?.wakes).toBe(2)
-  expect(
-    planRoute({
-      id: "auto",
-      reason: "continuation",
-      state: parked,
-      branch: [continuation(restarted)],
-      newId: ids(),
-    }).state,
-  ).toMatchObject({ wakes: 2 })
-})
-
-it("offers parking, not an immediate restart, after the restart budget is spent", () => {
-  const input = {
-    id: "auto" as const,
-    escalateFromPinned: false,
-    settings,
-    available: [standard],
-    tool: ESCALATE,
-    newId: ids(),
-  }
-  expect(parkingAfterRun({ ...input, branch: [] })).toBeUndefined()
-  expect(
-    parkingAfterRun({ ...input, branch: [routerState("auto", state), user, failure(QUOTA)] }),
-  ).toBeUndefined()
-  expect(
-    parkingAfterRun({
-      ...input,
-      branch: [routerState("auto", { ...state, restarts: 2 }), user, failure(QUOTA)],
-    }),
-  ).toMatchObject({ tier: "standard", restarts: 2, wakes: 0 })
-  expect(
-    parkingAfterRun({
-      ...input,
-      branch: [routerState("auto", { ...state, restarts: 2, wakes: 3 }), user, failure(QUOTA)],
-    }),
-  ).toMatchObject({ wakes: 3 })
-})
-
-it("burns a wake only when the resumed state carries a wake token", () => {
-  const input = {
-    id: "auto" as const,
-    escalateFromPinned: false,
-    settings,
-    available: [standard, advanced],
-    tool: ESCALATE,
-    newId: ids(),
-  }
-  const resumed = { ...state, restarts: 2, wakes: 1, wakeToken: "p1" }
-  // A delivered wake whose run failed again consumes its round and passes the token on.
-  expect(
-    parkingAfterRun({ ...input, branch: [routerState("auto", resumed), user, failure(QUOTA)] }),
-  ).toMatchObject({ wakes: 2, wakeToken: "p1" })
-  // A fresh park without a wake token consumes nothing.
-  expect(
-    parkingAfterRun({
-      ...input,
-      branch: [routerState("auto", { ...state, restarts: 2 }), user, failure(QUOTA)],
-    }),
-  ).toMatchObject({ wakes: 0 })
-  // Escalation and restart units carry the budget through unchanged.
-  const mid = { ...state, restarts: 1, wakes: 1, wakeToken: "p1" }
-  const escalated = escalationAfterRun({
-    ...input,
-    branch: [routerState("auto", mid), user, failure(overflow)],
-  })
-  const restarted = restartAfterRun({
-    ...input,
-    branch: [routerState("auto", mid), user, failure(QUOTA)],
-  })
-  expect(escalated).toMatchObject({ wakes: 1, wakeToken: "p1" })
-  expect(restarted).toMatchObject({ wakes: 1, wakeToken: "p1" })
-  expect(
-    planRoute({
-      id: "auto",
-      reason: "continuation",
-      state: resumed,
-      branch: [continuation(restarted)],
-      newId: ids(),
-    }).state,
-  ).toMatchObject({ wakes: 1, wakeToken: "p1" })
-})
-
-it("serves a task only when a successful settle concludes its wake lineage", () => {
-  const input = {
-    id: "auto" as const,
-    escalateFromPinned: false,
-    settings,
-    available: [standard],
-    tool: ESCALATE,
-    newId: ids(),
-  }
-  const done: BranchEntry = {
-    type: "message",
-    message: { role: "assistant", provider: "local", model: "s", stopReason: "stop" },
-  }
-  // A woken lineage that finished is served by task id.
-  expect(
-    servedTask({
-      ...input,
-      branch: [routerState("auto", { ...state, wakeToken: "p1" }), user, done],
-    }),
-  ).toBe("t1")
-  // A failed settle never serves — the recovery chain owns the lineage then.
-  expect(
-    servedTask({
-      ...input,
-      branch: [
-        routerState("auto", { ...state, wakeToken: "p1" }),
-        user,
-        failure("429 Too Many Requests"),
-      ],
-    }),
-  ).toBeUndefined()
-  // A success without recorded router state carries no lineage to serve.
-  expect(servedTask({ ...input, branch: [user, done] })).toBeUndefined()
-})
-
-it("redirects a native retry after an infra failure within the tier, avoiding tried models", () => {
-  const first = planRoute({
-    id: "auto",
-    reason: "retry",
-    state,
+    reason: "continuation",
+    state: { ...state, route: { kind: "set", id: "gone" } },
     branch: [],
-    failed: { model: standard, message: failedMessage(OUTAGE) },
+    settings,
+    sessionPin: { kind: "off" },
     newId: ids(),
   })
-  expect(first).toEqual({
-    tier: "standard",
-    sticky: false,
-    exclude: [standard],
-    state: { ...state, tried: [standard], hops: 1 },
+  expect(plan.routing).toEqual({
+    kind: "broken-pin",
+    scope: "session",
+    setId: "gone",
+    reason: "missing",
   })
-  // The same model failing again in this unit is recorded once.
-  const again = planRoute({
-    id: "auto",
-    reason: "retry",
-    state: first.state,
-    branch: [],
-    failed: { model: standard, message: failedMessage(OUTAGE) },
-    newId: ids(),
-  })
-  expect(again.exclude).toEqual([standard])
-  expect(again.state?.tried).toEqual([standard])
-  const other = { providerID: "other", id: "s" }
+  expect(plan.route).toEqual({ kind: "set", id: "gone" })
   expect(
     planRoute({
       id: "auto",
-      reason: "retry",
-      state: first.state,
-      branch: [],
-      failed: { model: other, message: failedMessage(OUTAGE) },
-      newId: ids(),
-    }).exclude,
-  ).toEqual([standard, other])
-})
-
-it("keeps a retry sticky when the failure is not infra or nothing is known", () => {
-  for (const failed of [
-    { model: standard, message: failedMessage(overflow) },
-    { model: standard, message: { stopReason: "aborted" } },
-    undefined,
-  ])
-    expect(
-      planRoute({ id: "auto", reason: "retry", state, branch: [], failed, newId: ids() }),
-    ).toEqual({ tier: "standard", sticky: true, exclude: [], state })
-  expect(
-    planRoute({
-      id: "quick",
-      reason: "retry",
+      reason: "user",
       state: undefined,
       branch: [],
-      failed: { model: quick, message: failedMessage(OUTAGE) },
+      settings: {
+        ...settings,
+        sets: settings.sets.map((set) => (set.id === "standard" ? { ...set, models: [] } : set)),
+      },
+      sessionPin: { kind: "off" },
+      resumed: state,
       newId: ids(),
-    }),
-  ).toEqual({ tier: "quick", sticky: true, exclude: [], state: undefined })
+    }).routing,
+  ).toEqual({ kind: "broken-pin", scope: "session", setId: "standard", reason: "empty" })
 })
 
-function restart(
-  branch: readonly BranchEntry[],
-  overrides: Partial<Parameters<typeof restartAfterRun>[0]> = {},
-) {
-  return restartAfterRun({
-    id: "standard",
-    escalateFromPinned: false,
-    settings,
-    branch,
-    available: [quick, standard, advanced],
-    tool: ESCALATE,
-    newId: ids(),
-    ...overrides,
-  })
+it("starts tasks with or without a set route and classifies failover-eligible failures", () => {
+  expect(startTask(undefined, ids())).toMatchObject({ version: 2, restarts: 0, tried: [] })
+  expect(startTask({ kind: "set", id: "q" }, ids()).route).toEqual({ kind: "set", id: "q" })
+  expect(infraFailure({ stopReason: "error", errorMessage: "503 status code" })).toBeDefined()
+  expect(
+    infraFailure({ stopReason: "error", errorMessage: "prompt is too long: 9 > 8" }),
+  ).toBeUndefined()
+})
+
+function afterRunInput(branch: readonly BranchEntry[], settingsOverride: Settings = settings) {
+  return { id: "auto" as const, settings: settingsOverride, branch, newId: ids() }
 }
 
-it("restarts a run that ended on an infra failure on the same tier, at most twice per task", () => {
-  const quota = [routerState("standard", state), user, failure(QUOTA)]
-  expect(restart(quota)).toEqual({
+it("restarts only infrastructure failures on a set-routed active task, bounded per task", () => {
+  const branch = [routerState("auto", state), user, failure("503 status code")]
+  const recovery = restartAfterRun(afterRunInput(branch))
+  expect(recovery).toEqual({
     task: "t1",
     token: "id-1",
-    tier: "standard",
-    escalations: 0,
+    route: { kind: "set", id: "standard" },
     restarts: 1,
     tried: [standard],
   })
   expect(
-    restart([routerState("auto", { ...state, restarts: 1 }), user, failure(OUTAGE)], {
-      id: "auto",
-    }),
-  ).toMatchObject({ restarts: 2, tier: "standard" })
-  expect(
-    restart([routerState("standard", { ...state, restarts: 2 }), user, failure(QUOTA)]),
+    restartAfterRun(
+      afterRunInput([
+        routerState("auto", { ...state, restarts: MAX_RESTARTS_PER_TASK }),
+        user,
+        failure("503"),
+      ]),
+    ),
   ).toBeUndefined()
-  // Without provider metadata there is no model to avoid, and the
-  // continuation must still parse.
-  for (const extra of [{ provider: undefined }, { model: undefined }]) {
-    const unnamed = restart([routerState("standard", state), user, failure(QUOTA, extra)])
-    expect(unnamed?.tried).toEqual([])
-    expect(pendingRecovery([continuation(unnamed)], state)?.token).toBe("id-1")
-  }
+  expect(
+    restartAfterRun(
+      afterRunInput([routerState("auto", state), user, failure("503")], {
+        ...settings,
+        mode: "observe",
+      }),
+    ),
+  ).toBeUndefined()
+  expect(
+    restartAfterRun(
+      afterRunInput([routerState("auto", state), user, failure("prompt is too long")]),
+    ),
+  ).toBeUndefined()
+  expect(
+    restartAfterRun(afterRunInput([routerState("auto", state), user, failure("401")])),
+  ).toBeUndefined()
+  expect(
+    restartAfterRun(
+      afterRunInput([
+        routerState("auto", state),
+        user,
+        {
+          type: "message",
+          message: {
+            role: "assistant",
+            stopReason: "error",
+            errorMessage: "503",
+            provider: "adaptive",
+          },
+        },
+      ]),
+    ),
+  ).toBeUndefined()
+  expect(
+    restartAfterRun(
+      afterRunInput([routerState("auto", { ...state, route: undefined }), user, failure("503")]),
+    ),
+  ).toBeUndefined()
+  expect(restartAfterRun(afterRunInput([routerState("auto", state), user]))).toBeUndefined()
+  expect(
+    restartAfterRun(
+      afterRunInput([
+        routerState("auto", state),
+        user,
+        failure("503", { provider: undefined, model: undefined }),
+      ]),
+    ),
+  ).toMatchObject({ tried: [] })
 })
 
-it("never restarts an aborted, capability, successful, pinned or observed run", () => {
-  const quota = [routerState("standard", state), user, failure(QUOTA)]
+it("parks a spent restart budget, counting wakes only for woken lineages", () => {
+  const spent = { ...state, restarts: MAX_RESTARTS_PER_TASK }
   expect(
-    restart([
-      routerState("standard", state),
-      user,
-      { type: "message", message: { role: "assistant", stopReason: "aborted" } },
-    ]),
-  ).toBeUndefined()
-  expect(restart([routerState("standard", state), user, failure(overflow)])).toBeUndefined()
+    parkingAfterRun(afterRunInput([routerState("auto", spent), user, failure("503")])),
+  ).toEqual({
+    task: "t1",
+    token: "id-1",
+    route: { kind: "set", id: "standard" },
+    restarts: MAX_RESTARTS_PER_TASK,
+    wakes: 0,
+    tried: [],
+  })
   expect(
-    restart([
-      routerState("standard", state),
-      user,
-      failure("401 Incorrect API key provided: sk-***."),
-    ]),
-  ).toBeUndefined()
+    parkingAfterRun(
+      afterRunInput([
+        routerState("auto", { ...spent, wakes: 2, wakeToken: "k" }),
+        user,
+        failure("503"),
+      ]),
+    ),
+  ).toMatchObject({ wakes: 3, wakeToken: "k" })
   expect(
-    restart([
-      routerState("standard", state),
-      user,
-      { type: "message", message: { role: "assistant", stopReason: "stop" } },
-    ]),
-  ).toBeUndefined()
-  // Adaptive's own routing failure is not provider evidence.
-  expect(
-    restart([
-      routerState("standard", state),
-      user,
-      failure("Adaptive unavailable: all-blocked. Check your tier settings.", {
-        provider: "adaptive",
-        model: "standard",
-      }),
-    ]),
+    parkingAfterRun(afterRunInput([routerState("auto", state), user, failure("503")])),
   ).toBeUndefined()
   expect(
-    restart([
-      routerState("standard", state),
-      user,
-      failure(OUTAGE, { provider: "adaptive", model: "standard" }),
-    ]),
+    parkingAfterRun(afterRunInput([routerState("auto", spent), user, failure("401")])),
   ).toBeUndefined()
-  expect(restart(quota, { settings: { ...settings, pin: standard } })).toBeUndefined()
-  expect(restart(quota, { settings: { ...settings, mode: "observe" } })).toBeUndefined()
-  // Infra evidence is never capability evidence (ADP-013).
-  expect(escalation([routerState("auto", state), user, failure(QUOTA)])).toBeUndefined()
+})
+
+it("serves only a successful wake lineage", () => {
+  const success = {
+    type: "message",
+    message: { role: "assistant", stopReason: "stop" },
+  }
+  expect(servedTask(afterRunInput([routerState("auto", state), user, success]))).toBe("t1")
+  expect(
+    servedTask(afterRunInput([routerState("auto", state), user, failure("503")])),
+  ).toBeUndefined()
+  expect(
+    servedTask(
+      afterRunInput([routerState("auto", state), user, success], { ...settings, mode: "off" }),
+    ),
+  ).toBe("t1")
 })

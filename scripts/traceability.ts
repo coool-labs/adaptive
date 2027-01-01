@@ -15,7 +15,12 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { packageContext } from "./package-context.js"
-import { requirementCatalogue, requirementE2ESource } from "./requirements.js"
+import {
+  requirementCatalogue,
+  requirementE2ESource,
+  requirementE2ESurfaces,
+  requirementSurfaceTable,
+} from "./requirements.js"
 
 const context = packageContext(process.argv.slice(2), process.cwd(), existsSync)
 process.chdir(context.directory)
@@ -25,6 +30,8 @@ interface RequirementCoverage {
   files: string[]
   e2eFiles: string[]
   e2eApplicable: boolean
+  surfaces: string[]
+  requiredSurfaces: string[]
 }
 
 /**
@@ -102,6 +109,10 @@ const catalogue = requirementCatalogue(
   context.workspace,
 )
 const requirementIdsAll = catalogue.applicable
+const surfaceTable = requirementSurfaceTable(
+  readFileSync("../../docs/REQUIREMENTS.md", "utf8"),
+  catalogue,
+)
 
 // Coverage sources: the test suite plus the repo-level files that carry
 // `covers:` declarations (config gate, policy docs, repo scripts).
@@ -125,13 +136,17 @@ for (const file of sources) {
   if (ids.size > 0) declarations.set(file, ids)
 }
 
-const byId = new Map<string, { files: string[]; e2eFiles: string[] }>()
+const byId = new Map<string, { files: string[]; e2eFiles: string[]; surfaces: Set<string> }>()
 for (const [file, ids] of declarations) {
   const e2e = isE2EFile(file)
+  const surfaces = requirementE2ESurfaces(context.workspace, file)
   for (const id of ids) {
-    const entry = byId.get(id) ?? { files: [], e2eFiles: [] }
+    const entry = byId.get(id) ?? { files: [], e2eFiles: [], surfaces: new Set<string>() }
     entry.files.push(file)
-    if (e2e) entry.e2eFiles.push(file)
+    if (e2e) {
+      entry.e2eFiles.push(file)
+      for (const surface of surfaces) entry.surfaces.add(surface)
+    }
     byId.set(id, entry)
   }
 }
@@ -155,6 +170,17 @@ for (const id of requirementIdsAll) {
     errors.push(
       `${id} is E2E-applicable but is only declared by non-E2E files for ${context.workspace}`,
     )
+    continue
+  }
+  if (applicable) {
+    for (const surface of surfaceTable.get(`${context.workspace}/${id}`) ?? []) {
+      if (!entry.surfaces.has(surface)) {
+        errors.push(
+          `${id} requires a real ${surface} E2E mapping for ${context.workspace} ` +
+            `(declared surfaces: ${[...entry.surfaces].sort().join(", ") || "none"})`,
+        )
+      }
+    }
   }
 }
 
@@ -170,6 +196,8 @@ const report = {
         files: entry === undefined ? [] : entry.files.slice().sort(),
         e2eFiles: entry === undefined ? [] : entry.e2eFiles.slice().sort(),
         e2eApplicable: e2eApplicable(id),
+        surfaces: entry === undefined ? [] : [...entry.surfaces].sort(),
+        requiredSurfaces: surfaceTable.get(`${context.workspace}/${id}`) ?? [],
       }
     }),
 }

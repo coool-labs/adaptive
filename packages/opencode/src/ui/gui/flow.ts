@@ -4,12 +4,17 @@
  * TUI runs. No routing logic lives here.
  */
 import { runAdaptive } from "@coool/adaptive-core/flow/controller"
-import type { AdaptiveView } from "@coool/adaptive-core/flow/controller"
+import type { AdaptiveActions } from "@coool/adaptive-core/flow/actions"
+import type {
+  AdaptiveApi,
+  AdaptiveView,
+  MainMenuChoice,
+} from "@coool/adaptive-core/flow/controller"
 import { errorText } from "@coool/adaptive-core/flow/options"
 import type { ModelSummary } from "@coool/adaptive-core/flow/tiers"
 import { OPENCODE_COPY } from "../copy.js"
 import { createAdaptiveActions, createAdaptiveApi } from "./api.js"
-import { isFlowCancelled, type FlowDialog } from "./flow-dialog.js"
+import { FLOW_CANCELLED, isFlowCancelled, type FlowDialog } from "./flow-dialog.js"
 import type { HostServices, SessionLike } from "./host.js"
 import { createRpcClient } from "./rpc.js"
 
@@ -110,28 +115,79 @@ export function guiView(host: HostServices, flow: FlowDialog): AdaptiveView {
   }
 }
 
+/** Optional Desktop cache layer; the plain typed-RPC adapter is the default. */
+export interface AdaptiveFlowDeps {
+  readonly api: AdaptiveApi
+  readonly actions: AdaptiveActions
+  readonly models: () => readonly ModelSummary[]
+  /** False before the cache has hydrated; the first flow then uses live RPC. */
+  readonly ready?: () => boolean
+}
+
+const flowTokens = new WeakMap<FlowDialog, object>()
+
+/** Rejects late dialog calls from an invocation that has been superseded. */
+export function guardedView(baseView: AdaptiveView, active: () => boolean): AdaptiveView {
+  const guarded = <T>(run: () => Promise<T>): Promise<T> =>
+    active() ? run() : Promise.reject(FLOW_CANCELLED)
+  return {
+    select: (spec) => guarded(() => baseView.select(spec)),
+    selectPaged: (spec) => guarded(() => baseView.selectPaged(spec)),
+    confirm: (spec) => guarded(() => baseView.confirm(spec)),
+    input: (spec) => guarded(() => baseView.input(spec)),
+    alert: (spec) => guarded(() => baseView.alert(spec)),
+    table: (spec) => guarded(() => baseView.table(spec)),
+    toast: (message, variant) => {
+      if (active()) baseView.toast(message, variant)
+    },
+  }
+}
+
 /** Runs the `/adaptive` flow; every failure becomes an error toast, never a throw. */
-export async function openAdaptive(host: HostServices, flow: FlowDialog): Promise<void> {
-  flow.reset()
-  const view = guiView(host, flow)
+export async function openAdaptive(
+  host: HostServices,
+  flow: FlowDialog,
+  initial?: MainMenuChoice,
+  deps?: AdaptiveFlowDeps,
+): Promise<void> {
+  const token = {}
+  flowTokens.set(flow, token)
+  const view = guardedView(guiView(host, flow), () => flowTokens.get(flow) === token)
   const rpc = createRpcClient(host.server)
   const directory = (): string | undefined => rpcDirectory(host)
   const session = ownSession(host)
-  const models = await fetchModelSummaries(host)
-  try {
-    await runAdaptive({
-      copy: OPENCODE_COPY,
+  let loadedDeps: AdaptiveFlowDeps
+  if (deps !== undefined && (deps.ready === undefined || deps.ready())) {
+    loadedDeps = deps
+  } else {
+    const models = await fetchModelSummaries(host)
+    loadedDeps = {
       api: createAdaptiveApi(rpc, directory),
-      view,
-      modelSets: true,
-      clock: () => host.system.Now(),
       actions: createAdaptiveActions(rpc, directory),
       models: () => models,
-      ...(session === undefined ? {} : { sessionID: session.id }),
-    })
+    }
+  }
+  try {
+    flow.reset()
+    flow.begin()
+    await runAdaptive(
+      {
+        copy: OPENCODE_COPY,
+        api: loadedDeps.api,
+        view,
+        clock: () => host.system.Now(),
+        actions: loadedDeps.actions,
+        models: loadedDeps.models,
+        ...(session === undefined ? {} : { sessionID: session.id }),
+      },
+      initial,
+    )
   } catch (error: unknown) {
     if (!isFlowCancelled(error)) host.toast.Show({ title: errorText(error), variant: "error" })
   } finally {
-    flow.finish()
+    if (flowTokens.get(flow) === token) {
+      flowTokens.delete(flow)
+      flow.finish()
+    }
   }
 }

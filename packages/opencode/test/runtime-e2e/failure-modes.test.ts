@@ -1,12 +1,13 @@
-// covers: ["ADP-008","ADP-009","ADP-011","ADP-013","ADP-014"]
+// covers: ["ADP-008","ADP-009","ADP-011","ADP-013","ADP-014","ADP-069","ADP-074"]
 /**
  * Runtime E2E: provider failure modes on a real OpenCode host.
  *
  * Timeout, mid-stream disconnect, and malformed (non-JSON) stream responses:
- * each runs on an active-mode two-resource standard tier with a healthy
- * advanced resource, the failure is recorded on the unit's receipt, the unit
- * recovers (native retry or the next admission boundary) WITHOUT escalating
- * to the advanced tier, and the host keeps serving a following success turn.
+ * each runs on an active-mode two-resource standard set with a healthy set
+ * belonging to another route, the failure is recorded on the unit's receipt,
+ * the unit recovers (native retry or the next admission boundary) WITHOUT
+ * borrowing from the other set, and the host keeps serving a following
+ * success turn.
  *
  * A definitive 401 authentication failure is a permanent error: the resource
  * is quarantined (hard-unavailable) and is never retried in a loop.
@@ -69,7 +70,7 @@ const stop = async (host: StartedHost, sessionID: string): Promise<void> => {
 }
 
 interface StatusSnapshot {
-  tiers: Record<string, { ref: { id: string }; health: string; breaker: string }[]>
+  sets: { id: string; resources: { ref: { id: string }; health: string; breaker: string }[] }[]
 }
 
 const status = async (host: StartedHost): Promise<StatusSnapshot> =>
@@ -102,22 +103,33 @@ const THREE_MODELS = {
 }
 
 const ACTIVE_THREE = {
-  version: 1,
   mode: "active",
-  tiers: {
-    quick: [],
-    standard: [
-      { providerID: "fake", id: "fake-model" },
-      { providerID: "fake", id: "fake-model-2" },
-    ],
-    advanced: [{ providerID: "fake", id: "fake-model-3" }],
-  },
+  sets: [
+    {
+      id: "standard",
+      label: "Standard",
+      description: "Preferred pair",
+      models: [
+        { providerID: "fake", id: "fake-model" },
+        { providerID: "fake", id: "fake-model-2" },
+      ],
+      agentSelectable: true,
+    },
+    {
+      id: "spare",
+      label: "Spare",
+      description: "Never borrowed for infrastructure failure",
+      models: [{ providerID: "fake", id: "fake-model-3" }],
+      agentSelectable: true,
+    },
+  ],
+  defaultSetId: "standard",
 } as const
 
 /**
  * Failing phase: the preferred standard resource answers the fresh session's
  * title call, then fails every main call (the last behavior repeats); the
- * tier sibling and the advanced resource always succeed. Per-model queues
+ * set sibling and the spare set's resource always succeed. Per-model queues
  * are immune to the per-run global script reset, so a late retry can never
  * observe a success it did not earn.
  */
@@ -144,7 +156,7 @@ const failureScript = (failure: FakeProviderBehavior): FakeProviderScript => ({
 
 describe("runtime e2e: provider failure modes", () => {
   it(
-    "records a provider timeout (408) on the unit, never escalates, and keeps serving",
+    "records a provider timeout (408) on the unit, never borrows another set, and keeps serving",
     { timeout: 120_000 },
     async () => {
       const host = await startHost({ models: THREE_MODELS })
@@ -182,12 +194,14 @@ describe("runtime e2e: provider failure modes", () => {
 
       // Visible in the health view: the timeout marks the resource degraded.
       const snap = await status(host)
-      const preferred = snap.tiers["standard"]?.find((entry) => entry.ref.id === "fake-model")
+      const preferred = snap.sets
+        .find((set) => set.id === "standard")
+        ?.resources.find((entry) => entry.ref.id === "fake-model")
       expect(preferred?.health).toBe("degraded")
 
-      // Infrastructure failure never escalates capability (ADP-013): no
-      // escalation decision anywhere, and the healthy advanced resource was
-      // never touched.
+      // Infrastructure failure never escalates or borrows another set
+      // (ADP-013, ADP-069): no escalation decision anywhere, and the healthy
+      // spare set's resource was never touched.
       expect(afterFailure.some((r) => r.decision.kind === "escalate")).toBe(false)
       expect(modelSequence(host).includes("fake-model-3")).toBe(false)
 
@@ -208,7 +222,7 @@ describe("runtime e2e: provider failure modes", () => {
   )
 
   it(
-    "records a mid-stream disconnect on the unit, never escalates, and keeps serving",
+    "records a mid-stream disconnect on the unit, never borrows another set, and keeps serving",
     { timeout: 120_000 },
     async () => {
       const host = await startHost({ models: THREE_MODELS })
@@ -252,7 +266,7 @@ describe("runtime e2e: provider failure modes", () => {
       // infrastructure categories it can express.
       expect(["outage", "overload", "unknown"]).toContain(failure.outcome.category)
 
-      // No capability escalation, no advanced-tier traffic (ADP-013).
+      // No capability escalation, no cross-set traffic (ADP-013, ADP-069).
       expect(afterFailure.some((r) => r.decision.kind === "escalate")).toBe(false)
       expect(modelSequence(host).includes("fake-model-3")).toBe(false)
 
@@ -273,7 +287,7 @@ describe("runtime e2e: provider failure modes", () => {
   )
 
   it(
-    "records a malformed (non-JSON) stream response on the unit, never escalates, and keeps serving",
+    "records a malformed (non-JSON) stream response on the unit, never borrows another set, and keeps serving",
     { timeout: 120_000 },
     async () => {
       const host = await startHost({ models: THREE_MODELS })
@@ -391,7 +405,9 @@ describe("runtime e2e: provider failure modes", () => {
       let quarantined = false
       for (;;) {
         const snap = await status(host)
-        const preferred = snap.tiers["standard"]?.find((entry) => entry.ref.id === "fake-model")
+        const preferred = snap.sets
+          .find((set) => set.id === "standard")
+          ?.resources.find((entry) => entry.ref.id === "fake-model")
         if (preferred?.health === "unavailable") {
           quarantined = true
           break
@@ -408,8 +424,8 @@ describe("runtime e2e: provider failure modes", () => {
       expect(callCountFor(host, "fake-model")).toBe(2)
 
       // The failed unit's work does not wait for another user message: the
-      // credential is dead, so the session continues on the tier sibling
-      // (never the advanced tier — a credential is not a capability signal).
+      // credential is dead, so the session continues on the set sibling
+      // (never the spare set — a credential is not a capability signal).
       const continued = await pollReceipts(
         host,
         (all) =>
@@ -423,8 +439,8 @@ describe("runtime e2e: provider failure modes", () => {
       expect(callCountFor(host, "fake-model-3")).toBe(0)
 
       // A following turn still works: the quarantined resource is skipped and
-      // the tier sibling serves it, with no further calls to the 401 resource
-      // and none to the advanced resource.
+      // the set sibling serves it, with no further calls to the 401 resource
+      // and none to the spare set's resource.
       const before = host.provider.requestCount()
       installRecovering(host)
       const next = await host.run({ text: "after the auth failure", sessionID: run.sessionID })

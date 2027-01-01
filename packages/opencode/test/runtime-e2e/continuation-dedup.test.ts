@@ -15,6 +15,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import { rpc, REPO_ROOT, startHost, type StartedHost } from "./helpers.js"
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
+import { configureSets, MODEL_A, MODEL_B, setOf } from "./sets.js"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 
 const hosts: StartedHost[] = []
@@ -121,17 +122,8 @@ describe("runtime e2e: automatic continuation delivery", () => {
         pluginEntries: [REPO_ROOT, REPO_ROOT],
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
       host.provider.setModelScripts({
         "fake-model": exhausted,
@@ -176,17 +168,8 @@ describe("runtime e2e: automatic continuation delivery", () => {
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
       host.provider.setModelScripts({
         "fake-model": exhausted,
@@ -234,17 +217,8 @@ describe("runtime e2e: automatic continuation delivery", () => {
         models: { "fake-model": { name: "Fake Model" }, "fake-model-2": { name: "Fake Model 2" } },
       })
       hosts.push(host)
-      await rpc(host).settings.set({
-        version: 1,
-        mode: "active",
-        tiers: {
-          quick: [],
-          standard: [
-            { providerID: "fake", id: "fake-model" },
-            { providerID: "fake", id: "fake-model-2" },
-          ],
-          advanced: [],
-        },
+      await configureSets(host, [setOf("standard", "Standard", [MODEL_A, MODEL_B])], {
+        defaultSetId: "standard",
       })
       host.provider.setModelScripts({
         "fake-model": exhausted,

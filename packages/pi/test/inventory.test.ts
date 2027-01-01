@@ -5,7 +5,6 @@ import {
   availablePhysicalModels,
   modelInventory,
   modelSummaries,
-  proposalModels,
   requestDemand,
   thinkingLevelFor,
 } from "../src/host/inventory.js"
@@ -37,10 +36,6 @@ it("uses available physical models only and preserves explicit tool/thinking cap
   })
   expect(inventory.find((entry) => entry.modelID === "c")?.capabilities?.tools).toBeUndefined()
   expect(modelSummaries(models)[0]?.variants).toContain("high")
-  expect(proposalModels(models)[0]).toMatchObject({
-    reasoning: true,
-    ref: { providerID: "local", id: "a" },
-  })
   expect(thinkingLevelFor(model, { providerID: "local", id: "a", variant: "high" }, "off")).toBe(
     "high",
   )

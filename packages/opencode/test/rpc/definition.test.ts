@@ -1,4 +1,4 @@
-// covers: ["ADP-036", "ADP-051", "ADP-054"]
+// covers: ["ADP-036", "ADP-051", "ADP-054", "ADP-055", "ADP-067", "ADP-069"]
 import { describe, expect, it } from "vitest"
 import { adaptiveRpc, ADAPTIVE_RPC_ID } from "../../src/rpc/definition.js"
 
@@ -21,7 +21,7 @@ describe("adaptiveRpc definition", () => {
   it("rejects empty and oversized session identifiers on read methods", () => {
     for (const name of [
       "session-mode.get",
-      "route-request.get",
+      "session-pin.get",
       "parked.resume",
       "parked.cancel",
     ] as const) {
@@ -43,13 +43,14 @@ describe("adaptiveRpc definition", () => {
     expect(Object.keys(adaptiveRpc.methods).sort()).toEqual([
       "doctor.run",
       "health.reset",
+      "models.list",
       "parked.cancel",
       "parked.resume",
       "receipts.list",
-      "route-request.get",
-      "route-request.set",
       "session-mode.get",
       "session-mode.set",
+      "session-pin.get",
+      "session-pin.set",
       "settings.get",
       "settings.set",
       "status.get",
@@ -57,12 +58,18 @@ describe("adaptiveRpc definition", () => {
     expect(Object.keys(adaptiveRpc.events)).toEqual([
       "settings-changed",
       "session-mode-changed",
-      "route-request-changed",
+      "session-pin-changed",
     ])
   })
 
   it("void schemas accept undefined and reject any other input", () => {
-    for (const name of ["settings.get", "status.get", "receipts.list", "doctor.run"] as const) {
+    for (const name of [
+      "settings.get",
+      "status.get",
+      "receipts.list",
+      "models.list",
+      "doctor.run",
+    ] as const) {
       const input = adaptiveRpc.methods[name].input
       expect(validate(input, undefined)).toEqual({ value: undefined })
       expect("issues" in validate(input, 1)).toBe(true)
@@ -81,7 +88,7 @@ describe("adaptiveRpc definition", () => {
 
   it("output schemas pass trusted values through", () => {
     const output = adaptiveRpc.methods["settings.get"].output
-    const value = { version: 1, mode: "observe" }
+    const value = { version: 3, mode: "observe" }
     expect(validate(output, value)).toEqual({ value })
   })
 
@@ -166,43 +173,49 @@ describe("adaptiveRpc definition", () => {
     expect("issues" in validate(schema, 3)).toBe(true)
   })
 
-  it("the route-request.set gate requires a sessionID and a tier route, set route, or null", () => {
-    const input = adaptiveRpc.methods["route-request.set"].input
-    expect(validate(input, { sessionID: "ses_1", route: null })).toEqual({
-      value: { sessionID: "ses_1", route: null },
-    })
-    for (const route of [
-      { kind: "tier", tier: "quick" },
-      { kind: "set", id: "opus-only" },
-    ] as const) {
-      expect(validate(input, { sessionID: "ses_1", route })).toEqual({
-        value: { sessionID: "ses_1", route },
-      })
-    }
-    for (const value of [
-      { sessionID: "ses_1" },
-      { sessionID: "ses_1", route: { kind: "tier", tier: "bogus" } },
-      { sessionID: "ses_1", route: { kind: "tier" } },
-      { sessionID: "ses_1", route: { kind: "set", id: "Not A Slug" } },
-      { sessionID: "ses_1", route: { kind: "set", id: "x".repeat(65) } },
-      { sessionID: "ses_1", route: "quick" },
-      { sessionID: "ses_1", route: 7 },
-      { sessionID: "ses_1", route: { kind: "other", tier: "quick" } },
-      "x",
-    ])
-      expect("issues" in validate(input, value)).toBe(true)
-  })
-
-  it("the route-request.get gate requires a sessionID string", () => {
-    const input = adaptiveRpc.methods["route-request.get"].input
+  it("the session-pin.get gate requires a sessionID string", () => {
+    const input = adaptiveRpc.methods["session-pin.get"].input
     expect(validate(input, { sessionID: "ses_1" })).toEqual({ value: { sessionID: "ses_1" } })
     expect("issues" in validate(input, {})).toBe(true)
     expect("issues" in validate(input, { sessionID: 7 })).toBe(true)
     expect("issues" in validate(input, null)).toBe(true)
   })
 
-  it("the route-request-changed event schema validates its data object", () => {
-    const schema = adaptiveRpc.events["route-request-changed"].schema
+  it("the session-pin.set gate accepts off, a model, or a model set pin", () => {
+    const input = adaptiveRpc.methods["session-pin.set"].input
+    for (const pin of [
+      { kind: "off" },
+      { kind: "set", setId: "opus-only" },
+      { kind: "model", model: { providerID: "prov", id: "a" } },
+      { kind: "model", model: { providerID: "prov", id: "a", variant: "high" } },
+    ]) {
+      expect(validate(input, { sessionID: "ses_1", pin })).toEqual({
+        value: { sessionID: "ses_1", pin },
+      })
+    }
+    for (const sessionID of ["", "s".repeat(129), 7]) {
+      expect("issues" in validate(input, { sessionID, pin: { kind: "off" } })).toBe(true)
+    }
+    for (const value of [
+      { sessionID: "ses_1" },
+      { sessionID: "ses_1", pin: null },
+      { sessionID: "ses_1", pin: "off" },
+      { sessionID: "ses_1", pin: { kind: "other" } },
+      { sessionID: "ses_1", pin: { kind: "set" } },
+      { sessionID: "ses_1", pin: { kind: "set", setId: "Not A Slug" } },
+      { sessionID: "ses_1", pin: { kind: "set", setId: "auto" } },
+      { sessionID: "ses_1", pin: { kind: "set", setId: "x".repeat(65) } },
+      { sessionID: "ses_1", pin: { kind: "model" } },
+      { sessionID: "ses_1", pin: { kind: "model", model: { providerID: "", id: "a" } } },
+      { sessionID: "ses_1", pin: { kind: "model", model: { providerID: "p", id: 7 } } },
+      "x",
+    ]) {
+      expect("issues" in validate(input, value)).toBe(true)
+    }
+  })
+
+  it("the session-pin-changed event schema validates its data object", () => {
+    const schema = adaptiveRpc.events["session-pin-changed"].schema
     expect(validate(schema, { sessionID: "ses_1" })).toEqual({ value: { sessionID: "ses_1" } })
     expect("issues" in validate(schema, { version: 1 })).toBe(true)
     expect("issues" in validate(schema, 3)).toBe(true)

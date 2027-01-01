@@ -1,12 +1,13 @@
 /**
- * Read-side parsing for persisted parked records (ADP-024). Total: accepts
- * `unknown`, drops invalid entries, never throws (ADP-031). Vocabulary is
- * membership-checked (the write path is typed); free-text is re-bounded. v1
- * records stored a bare tier and migrate to a tier route (ADP-068).
+ * Read-side parsing for persisted parked records (ADP-024, ADP-069). Total:
+ * accepts `unknown`, drops invalid entries, never throws. Legacy tier routes
+ * map to the migrated set id; unknown set ids stay parseable so held work is
+ * visible until reconfigured.
  */
 import { PARK_REASONS } from "../../routing/scheduler/types.js"
-import { TIERS, isModelSetId } from "../../routing/tier-policy/types.js"
-import type { RouteRef, TierName } from "../../routing/tier-policy/types.js"
+import type { ParkReason } from "../../routing/scheduler/types.js"
+import { isModelSetId } from "../../routing/set-policy/types.js"
+import type { RouteRef } from "../../routing/set-policy/types.js"
 import { MAX_PARKED, MAX_PARKED_TEXT, PARKED_VERSION } from "./types.js"
 import type { ParkedRecord } from "./types.js"
 
@@ -24,32 +25,34 @@ function parseOptionalBounded(raw: unknown): string | undefined {
   return value === "" ? undefined : value
 }
 
-/** Free-text detail keeps empty strings (round-trips through the store). */
 function parseDetailBounded(raw: unknown): string | undefined {
   return boundString(raw) ?? undefined
 }
 
-function parseTier(raw: unknown): TierName | undefined {
-  if (typeof raw !== "string") return undefined
-  return TIERS.find((tier) => tier === raw)
+function setRoute(id: unknown): RouteRef | undefined {
+  return typeof id === "string" && isModelSetId(id) ? { kind: "set", id } : undefined
 }
 
-/** Current route shape, or the legacy bare tier from v1 records. */
+function parseLegacyTier(raw: unknown): RouteRef | undefined {
+  return raw === "quick" || raw === "standard" || raw === "advanced"
+    ? { kind: "set", id: raw }
+    : undefined
+}
+
 function parseRoute(raw: Record<string, unknown>): RouteRef | undefined {
   const routeRaw = raw["route"]
   if (isRecord(routeRaw)) {
-    if (routeRaw["kind"] === "tier") {
-      const tier = parseTier(routeRaw["tier"])
-      return tier === undefined ? undefined : { kind: "tier", tier }
-    }
-    if (routeRaw["kind"] === "set") {
-      const id = routeRaw["id"]
-      return typeof id === "string" && isModelSetId(id) ? { kind: "set", id } : undefined
-    }
+    if (routeRaw["kind"] === "set") return setRoute(routeRaw["id"])
+    if (routeRaw["kind"] === "tier") return parseLegacyTier(routeRaw["tier"])
     return undefined
   }
-  const tier = parseTier(raw["tier"])
-  return tier === undefined ? undefined : { kind: "tier", tier }
+  return parseLegacyTier(raw["tier"])
+}
+
+function parseReason(raw: unknown): ParkReason | undefined {
+  if (raw === "pin-blocked") return "broken-pin"
+  if (typeof raw !== "string") return undefined
+  return PARK_REASONS.find((entry) => entry === raw)
 }
 
 function parseParked(raw: unknown): ParkedRecord | undefined {
@@ -57,21 +60,19 @@ function parseParked(raw: unknown): ParkedRecord | undefined {
   const id = parseOptionalBounded(raw["id"])
   const sessionID = parseOptionalBounded(raw["sessionID"])
   const route = parseRoute(raw)
-  const reasonRaw = raw["reason"]
+  const reason = parseReason(raw["reason"])
   const parkedAt = raw["parkedAt"]
   if (
     id === undefined ||
     sessionID === undefined ||
     route === undefined ||
-    typeof reasonRaw !== "string" ||
+    reason === undefined ||
     typeof parkedAt !== "number" ||
     !Number.isFinite(parkedAt) ||
     parkedAt < 0
   ) {
     return undefined
   }
-  const reason = PARK_REASONS.find((entry) => entry === reasonRaw)
-  if (reason === undefined) return undefined
   const detail = parseDetailBounded(raw["detail"])
   const attemptsRaw = raw["attempts"]
   const attempts =
@@ -89,15 +90,13 @@ function parseParked(raw: unknown): ParkedRecord | undefined {
   }
 }
 
-/**
- * Parse a persisted parked payload. Accepts the versioned shape (v1 or v2)
- * and a versionless draft array; anything else yields no records.
- */
 export function parseParkedPayload(raw: unknown): ParkedRecord[] {
   let list: unknown
   if (isRecord(raw)) {
     const version = raw["version"]
-    if (version !== PARKED_VERSION && version !== 1 && version !== undefined) return []
+    if (version !== PARKED_VERSION && version !== 2 && version !== 1 && version !== undefined) {
+      return []
+    }
     list = raw["parked"]
   } else if (Array.isArray(raw)) {
     list = raw

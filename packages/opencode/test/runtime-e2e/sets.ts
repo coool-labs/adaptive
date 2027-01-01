@@ -1,13 +1,14 @@
 /**
- * Shared runtime fixtures for manual model sets (ADP-066/067/068): the fake
- * model inventory, a settings patch that installs a set, quota scripts, and
- * the polling helpers the set scenarios reuse.
+ * Shared runtime fixtures for model sets and pins (ADP-066/067/068/069):
+ * the fake model inventory, settings patches that install sets, quota scripts,
+ * and the polling helpers the set scenarios reuse.
  */
 import { expect } from "vitest"
 
 import type { FakeProviderScript } from "@coool/adaptive-testkit/fake-provider/scenarios"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/index"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
+import type { SettingsPatch, ModelSet } from "@coool/adaptive-core/state/settings/types"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/types"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 
@@ -26,59 +27,98 @@ export interface ModelRefFixture {
 export interface ModelSetFixture {
   id: string
   label: string
-  resources: readonly ModelRefFixture[]
+  description: string
+  models: readonly ModelRefFixture[]
+  agentSelectable: boolean
+}
+
+export interface SetOptions {
+  description?: string
+  agentSelectable?: boolean
 }
 
 export const MODEL_A: ModelRefFixture = { providerID: "fake", id: "fake-model" }
 export const MODEL_B: ModelRefFixture = { providerID: "fake", id: "fake-model-2" }
+export const MODEL_C: ModelRefFixture = { providerID: "fake", id: "fake-model-3" }
 
 export const setOf = (
   id: string,
   label: string,
-  resources: readonly ModelRefFixture[],
-): ModelSetFixture => ({ id, label, resources })
+  models: readonly ModelRefFixture[],
+  options: SetOptions = {},
+): ModelSetFixture => ({
+  id,
+  label,
+  description: options.description ?? `${label} model set`,
+  models,
+  agentSelectable: options.agentSelectable ?? true,
+})
 
 export type ModeFixture = "active" | "observe" | "off"
 
 export interface ConfigureOptions {
   mode?: ModeFixture
-  tiers?: {
-    quick?: readonly ModelRefFixture[]
-    standard?: readonly ModelRefFixture[]
-    advanced?: readonly ModelRefFixture[]
-  }
+  /** Explicit default set id; null means no default. Derived from the sets when omitted. */
+  defaultSetId?: string | null
+  /** Global explicit pin. */
+  pin?: Pin
+  /** Applied after the settings patch, keyed by session id. */
+  sessionPins?: Readonly<Record<string, Pin>>
 }
 
-/** Install settings (v2) carrying the given sets; standard defaults to MODEL_A. */
+const normalizeSet = (set: ModelSetFixture): ModelSet => ({
+  id: set.id,
+  label: set.label,
+  description: set.description,
+  models: set.models,
+  agentSelectable: set.agentSelectable,
+})
+
+function deriveDefault(sets: readonly ModelSet[]): string | null {
+  const standard = sets.find((set) => set.id === "standard" && set.agentSelectable)
+  if (standard !== undefined) return standard.id
+  const selectable = sets.filter((set) => set.agentSelectable)
+  const usable = selectable.find((set) => set.models.length > 0)
+  return usable?.id ?? selectable[0]?.id ?? null
+}
+
+/** Install settings (v3) carrying the given sets; active mode by default. */
 export async function configureSets(
   host: StartedHost,
   sets: readonly ModelSetFixture[] = [],
   options: ConfigureOptions = {},
 ): Promise<void> {
-  const result = (await rpc(host).settings.set({
-    version: 2,
+  const normalized = sets.map(normalizeSet)
+  const defaultSetId =
+    options.defaultSetId === undefined ? deriveDefault(normalized) : options.defaultSetId
+  const patch: SettingsPatch = {
     mode: options.mode ?? "active",
-    tiers: {
-      quick: options.tiers?.quick ?? [],
-      standard: options.tiers?.standard ?? [MODEL_A],
-      advanced: options.tiers?.advanced ?? [],
-    },
-    sets,
-  })) as { ok: boolean; errors?: readonly string[] }
-  expect(result.ok, JSON.stringify(result)).toBe(true)
-}
-
-/** Set (or clear) one session's sticky route request through the RPC surface. */
-export async function routeSession(
-  host: StartedHost,
-  sessionID: string,
-  route: RouteRef | null,
-): Promise<void> {
-  const result = (await rpc(host).routeRequest.set(sessionID, route)) as {
+    sets: normalized,
+    defaultSetId,
+    ...(options.pin === undefined ? {} : { pin: options.pin }),
+  }
+  const result = (await rpc(host).settings.set(patch)) as {
     ok: boolean
     errors?: readonly string[]
   }
   expect(result.ok, JSON.stringify(result)).toBe(true)
+  for (const [sessionID, pin] of Object.entries(options.sessionPins ?? {})) {
+    await pinSession(host, sessionID, pin)
+  }
+}
+
+/** Set one session's sticky pin through the RPC surface. */
+export async function pinSession(host: StartedHost, sessionID: string, pin: Pin): Promise<void> {
+  const result = (await rpc(host).sessionPin.set(sessionID, pin)) as {
+    ok: boolean
+    errors?: readonly string[]
+  }
+  expect(result.ok, JSON.stringify(result)).toBe(true)
+}
+
+export const sessionPinOf = async (host: StartedHost, sessionID: string): Promise<Pin> => {
+  const output = (await rpc(host).sessionPin.get(sessionID)) as { pin: Pin }
+  return output.pin
 }
 
 export const status = async (host: StartedHost): Promise<StatusSnapshot> =>

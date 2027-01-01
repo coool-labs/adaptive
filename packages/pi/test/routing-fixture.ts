@@ -27,7 +27,7 @@ export function routingFixture(settings: Settings = defaultSettings()) {
     capacity: { file: memoryFile(), clock: () => 1_000 },
     parking: { file: memoryFile(), clock: () => 1_000, timer: () => () => undefined },
     receipts: memoryFile(),
-    preferences: memoryFile({ version: 1, verbosity: "quiet", escalateFromPinned: false }),
+    preferences: memoryFile({ version: 1, verbosity: "quiet" }),
   }
   const registerVirtualModel = vi.fn()
   const host = { appendEntry: vi.fn(), getActiveTools: vi.fn((): string[] => []) }

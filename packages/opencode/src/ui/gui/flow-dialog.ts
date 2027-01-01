@@ -64,6 +64,7 @@ interface ActiveRequest {
   readonly key: (key: string) => void
   readonly back: () => void
   readonly cancel: (close: boolean) => void
+  readonly abort: () => void
 }
 
 export interface FlowDialog {
@@ -100,6 +101,7 @@ export interface FlowDialog {
   table(spec: { readonly title: string; readonly lines: readonly string[] }): Promise<undefined>
   render(props?: { readonly data?: unknown }): UiNode | null
   dismiss(): void
+  begin(): void
   reset(): void
   finish(): void
 }
@@ -150,7 +152,7 @@ const TABLE_TEXT = Object.freeze({
 })
 
 /** Unwinds the controller after Cancel so no screen can apply a delayed side effect. */
-const FLOW_CANCELLED = new Error("flow cancelled")
+export const FLOW_CANCELLED = new Error("flow cancelled")
 
 export function isFlowCancelled(error: unknown): boolean {
   return error === FLOW_CANCELLED
@@ -337,6 +339,7 @@ export function createFlowDialog(
   let screen: FlowScreen | undefined
   let active: ActiveRequest | undefined
   let dialogOpen = false
+  let opening = false
   let cancelled = false
   let resettingEditor = false
 
@@ -352,7 +355,7 @@ export function createFlowDialog(
 
   const request = <R>(next: FlowScreen, result: RequestResult<R>): Promise<R> => {
     if (cancelled) return Promise.reject(FLOW_CANCELLED)
-    return new Promise<R>((resolve) => {
+    return new Promise<R>((resolve, reject) => {
       active = {
         key: (key) => {
           resolve(result.key(key))
@@ -368,8 +371,12 @@ export function createFlowDialog(
           else dialogOpen = false
           resolve(result.cancel())
         },
+        abort: () => {
+          reject(FLOW_CANCELLED)
+        },
       }
       screen = next
+      opening = false
       if (next.kind === "select" && next.placeholder !== undefined) {
         resettingEditor = true
         editor.SetText("")
@@ -380,11 +387,9 @@ export function createFlowDialog(
         editor.SetText(next.value ?? "")
         resettingEditor = false
       }
+      dialogOpen = true
       rerender.Fire()
-      if (!dialogOpen) {
-        dialogOpen = true
-        host.dialog.Open("flow", next)
-      }
+      host.dialog.Open("flow", next)
     })
   }
 
@@ -497,7 +502,13 @@ export function createFlowDialog(
     render() {
       const current = screen
       const requestState = active
-      if (current === undefined || requestState === undefined) return null
+      if (current === undefined || requestState === undefined) {
+        if (!opening) return null
+        return ui.col({ key: "adaptive-flow-loading", w: "full", shrink: true, minH: 0 }, [
+          ui.dialogHeader({ key: "adaptive-flow-header", title: "Adaptive" }),
+          ui.text("Loading…", { key: "adaptive-flow-loading-text", size: 13, color: "text-muted" }),
+        ])
+      }
       let body: UiChild[]
       if (current.kind === "select") {
         body = selectBody(ui, current, editor, requestState)
@@ -579,11 +590,25 @@ export function createFlowDialog(
       if (!dialogOpen || active === undefined) return
       active.cancel(false)
     },
-    reset() {
+    begin() {
       screen = undefined
       active = undefined
+      opening = true
+      cancelled = false
+      if (!dialogOpen) {
+        dialogOpen = true
+        rerender.Fire()
+        host.dialog.Open("flow")
+      }
+    },
+    reset() {
+      const pending = active
+      screen = undefined
+      active = undefined
+      opening = false
       closeDialog()
       cancelled = false
+      pending?.abort()
     },
     finish() {
       const pending = active

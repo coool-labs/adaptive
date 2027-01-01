@@ -274,6 +274,7 @@ export class StandIn {
     }
   >()
   private openDialog: { id: string; data: unknown } | undefined
+  private inFlightRequests = 0
   private openFlow: FlowHolder | undefined
   private readonly memoCache = new Map<
     string,
@@ -437,6 +438,33 @@ export class StandIn {
     })
     // The rejection is consumed by whichever next() races it; unhandled otherwise.
     this.flowEnded.catch(() => undefined)
+  }
+
+  /** True while the flow modal is open (used for settings-page entry points). */
+  isFlowOpen(): boolean {
+    return this.openDialog?.id === "flow"
+  }
+
+  /**
+   * Wait until no host request is in flight and no dialog is open. Settings
+   * page buttons launch the flow directly (not through `open()`), so this is
+   * how tests confirm the previous flow finished unwinding before the next
+   * button press.
+   */
+  private isQuiet(): boolean {
+    return this.inFlightRequests === 0 && this.openDialog === undefined
+  }
+
+  async quiet(timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      await new Promise((resolve) => setImmediate(resolve))
+      if (this.isQuiet()) {
+        await new Promise((resolve) => setImmediate(resolve))
+        if (this.isQuiet()) return
+      }
+      if (Date.now() >= deadline) throw new Error("GUI host did not become quiet")
+    }
   }
 
   /** The flow's next dialog, asserted by title. */
@@ -638,6 +666,10 @@ export class StandIn {
     const rendered = spec?.render?.(this.memoView() as never, { data: open.data })
     const nodes =
       typeof rendered === "object" && rendered !== null ? walk(rendered as UiNodeRecord) : []
+    if (nodes.some((node) => node.props["key"] === "adaptive-flow-loading")) {
+      holder.consumed = true
+      return
+    }
     holder.state = this.flowStateFrom(nodes)
     if (holder.consumed) {
       holder.consumed = false
@@ -654,6 +686,11 @@ export class StandIn {
     const dialog: DialogServiceLike = {
       Open: (id, data) => {
         if (id === "flow" && this.options.selectFails === true) throw new Error("dialog broke")
+        if (id === "flow" && this.openDialog?.id === "flow" && this.openFlow !== undefined) {
+          this.openDialog = { id, data }
+          this.refreshFlow(this.openFlow)
+          return
+        }
         if (this.openDialog !== undefined) this.closeOpenDialog()
         this.openDialog = { id, data }
         this.dialogOpens.push(id)
@@ -667,9 +704,23 @@ export class StandIn {
           typeof rendered === "object" && rendered !== null ? walk(rendered as UiNodeRecord) : []
         if (id === "flow" && spec?.render !== undefined) {
           this.flowSignal = this.capturedSignal
-          const holder: FlowHolder = { state: this.flowStateFrom(nodes), consumed: false }
+          const loading = nodes.some((node) => node.props["key"] === "adaptive-flow-loading")
+          const holder: FlowHolder = {
+            state: loading
+              ? {
+                  nodes,
+                  kind: "confirm",
+                  title: "Adaptive",
+                  description: undefined,
+                  placeholder: undefined,
+                  optionNodes: [],
+                  options: [],
+                }
+              : this.flowStateFrom(nodes),
+            consumed: loading,
+          }
           this.openFlow = holder
-          this.push(this.makeFlowShown(holder))
+          if (!loading) this.push(this.makeFlowShown(holder))
           return
         }
         const invoke = (node: UiNodeRecord | undefined): void => {
@@ -719,24 +770,34 @@ export class StandIn {
         this.closeOpenDialog()
       },
     }
+    const track = async <T>(run: () => Promise<T>): Promise<T> => {
+      this.inFlightRequests += 1
+      try {
+        return await run()
+      } finally {
+        this.inFlightRequests -= 1
+      }
+    }
     const server: ServerServiceLike = {
-      RequestAsync: async (method, path, body) => this.request(method, path, body),
-      RpcAsync: async (rpcId, method, input, options) => {
+      RequestAsync: (method, path, body) => track(() => this.request(method, path, body)),
+      RpcAsync: (rpcId, method, input, options) => {
         const query =
           options?.directory === undefined
             ? ""
             : `?location%5Bdirectory%5D=${encodeURIComponent(options.directory)}`
-        return this.request(
-          "POST",
-          `/api/rpc/${rpcId}/${method}${query}`,
-          input === undefined ? {} : { input },
+        return track(() =>
+          this.request(
+            "POST",
+            `/api/rpc/${rpcId}/${method}${query}`,
+            input === undefined ? {} : { input },
+          ),
         )
       },
       EncodeUri: (text) => encodeURIComponent(text),
       OnEvent: (prefix) => {
         const eventSignal = signal<[unknown]>()
         const rpc = this.client.rpc(adaptiveRpc)
-        const names = ["settings-changed", "session-mode-changed", "route-request-changed"] as const
+        const names = ["settings-changed", "session-mode-changed", "session-pin-changed"] as const
         for (const name of names) {
           if (`rpc.coool.adaptive.${name}`.startsWith(prefix)) {
             const off = rpc.events.on(name, () => {
@@ -1102,6 +1163,36 @@ export class PageMount {
           node.props["key"] !== "adaptive-receipt-empty",
       )
       .map((node) => (typeof node.props["title"] === "string" ? node.props["title"] : ""))
+  }
+
+  buttons(): UiNodeRecord[] {
+    const root = this.refresh()
+    if (root === undefined) return []
+    return walk(root).filter((node) => node.kind === "button")
+  }
+
+  /** Press a settings-page button by its visible text ("Edit…", "Open…"). */
+  pressButton(text: string): void {
+    const node = this.buttons().find((entry) => entry.props["text"] === text)
+    if (node === undefined) {
+      throw new Error(`no page button "${text}"`)
+    }
+    const onPress = node.props["onPress"]
+    if (typeof onPress !== "function") throw new Error(`page button "${text}" has no handler`)
+    ;(onPress as () => void)()
+  }
+
+  /** Press a settings-page button by its stable key. */
+  pressButtonKey(key: string): void {
+    const node = this.buttons().find((entry) => entry.props["key"] === key)
+    if (node === undefined) throw new Error(`no page button key "${key}"`)
+    const onPress = node.props["onPress"]
+    if (typeof onPress !== "function") throw new Error(`page button "${key}" has no handler`)
+    ;(onPress as () => void)()
+  }
+
+  rowByKey(key: string): UiNodeRecord | undefined {
+    return this.rows().find((node) => node.props["key"] === key)
   }
 
   dispose(): void {

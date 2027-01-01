@@ -4,10 +4,11 @@ import type {
   ModelChangeEntry,
 } from "@earendil-works/pi-coding-agent"
 import type { AdaptiveEnv } from "@coool/adaptive-core/flow/controller"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
+import { configuredModels } from "@coool/adaptive-core/flow/tiers"
+import type { RouteRef } from "@coool/adaptive-core/routing/set-policy/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import { resetResourceHealth } from "../health-actions.js"
-import { effectiveMode } from "../session.js"
+import { effectiveMode, effectiveSessionPin } from "../session.js"
 import { readSettings, updateSettings } from "../settings.js"
 import type { JsonFile } from "../store.js"
 import { PI_COPY } from "../ui/copy.js"
@@ -16,8 +17,8 @@ import { registerCommands } from "./commands.js"
 import { controlApi } from "./control.js"
 import { doctorChecks } from "./doctor.js"
 import type { AdaptiveSources } from "./extension.js"
-import { availablePhysicalModels, modelSummaries, proposalModels } from "./inventory.js"
-import { editTierProposal, runOnboarding } from "./onboarding.js"
+import { availablePhysicalModels, modelSummaries } from "./inventory.js"
+import { editSetProposal, runOnboarding } from "./onboarding.js"
 import type { parkingHandlers } from "./parking.js"
 import { readStatus } from "./status.js"
 import { piView } from "./view.js"
@@ -54,6 +55,10 @@ export function adaptiveSurface(
     }
     const view = piView(ctx)
     const branch = () => ctx.sessionManager.getBranch()
+    const requestedRoutes = (): RouteRef[] => {
+      const pin = effectiveSessionPin(branch(), ctx.model)
+      return pin.kind === "set" ? [{ kind: "set", id: pin.setId }] : []
+    }
     const control = controlApi({
       settings: host.settings,
       receipts: sources.receipts,
@@ -82,6 +87,7 @@ export function adaptiveSurface(
           receipts: sources.receipts,
           parked: sources.parking.file,
           effectiveMode: (global) => effectiveMode(ctx.model, global, branch()),
+          requestedRoutes,
         }),
     })
     const api = {
@@ -96,16 +102,17 @@ export function adaptiveSurface(
         if (result.ok) await refresh()
         return result
       },
+      async setSessionPin(...args: Parameters<typeof control.setSessionPin>) {
+        const result = await control.setSessionPin(...args)
+        if (result.ok) await refresh()
+        return result
+      },
     }
-    const configured = async () => {
-      const settings = await readSettings(host.settings)
-      return TIERS.flatMap((tier) => [...settings.tiers[tier]])
-    }
+    const configured = async () => configuredModels(await readSettings(host.settings))
     return Promise.resolve({
       copy: PI_COPY,
       api,
       view,
-      modelSets: false,
       models: () => modelSummaries(availablePhysicalModels(ctx.modelRegistry)),
       sessionID: ctx.sessionManager.getSessionId(),
       clock: sources.parking.clock,
@@ -150,8 +157,7 @@ export function adaptiveSurface(
           setSettings: (patch) => updateSettings(host.settings, patch),
         },
         view: env.view,
-        models: () => proposalModels(availablePhysicalModels(ctx.modelRegistry)),
-        edit: (draft) => editTierProposal(env, draft),
+        edit: (draft) => editSetProposal(env, draft),
         activate: () => select(ctx, { providerID: "adaptive", id: "auto" }),
       })
     },

@@ -5,7 +5,8 @@
  * never leaving the machine. Retention is bounded (oldest evicted).
  */
 import type { Decision } from "../../routing/scheduler/types.js"
-import type { RouteRef } from "../../routing/tier-policy/types.js"
+import type { RouteRef } from "../../routing/set-policy/types.js"
+import type { ModelRef } from "../../routing/work-unit/types.js"
 import type { InterruptReason } from "../../routing/work-unit/interruption.js"
 import type { FailureCategory } from "../../health/classifier/types.js"
 
@@ -21,13 +22,66 @@ export const MAX_RECEIPTS = 200
  */
 export const MAX_RECEIPT_TEXT = 128
 
+/**
+ * Historical pre-model-set receipts are retained verbatim as legacy records:
+ * tier routes and escalation decisions are never remapped to model sets, so a
+ * receipt always explains what actually happened at the time.
+ */
+export type LegacyTierName = "quick" | "standard" | "advanced"
+export interface LegacyTierRoute {
+  readonly kind: "tier"
+  readonly tier: LegacyTierName
+}
+export type ReceiptRoute = RouteRef | LegacyTierRoute
+
+export type LegacyEscalationEvidenceKind =
+  | "agent-request"
+  | "reviewer-rejection"
+  | "verification-failure"
+  | "repeated-failure"
+  | "explicit-blocker"
+export interface LegacyEscalationEvidence {
+  readonly kind: LegacyEscalationEvidenceKind
+  readonly detail?: string | undefined
+}
+export interface LegacyEscalateDecision {
+  readonly kind: "escalate"
+  readonly target: ModelRef
+  readonly step: "variant" | "tier"
+  readonly tier: LegacyTierName
+  readonly evidence: readonly LegacyEscalationEvidence[]
+  readonly budgetRemaining: number
+}
+export type LegacyDeferReason =
+  | "escalation-not-justified"
+  | "escalation-budget-exhausted"
+  | "escalation-ceiling"
+  | "escalation-no-candidate"
+export interface LegacyDeferDecision {
+  readonly kind: "defer"
+  readonly reason: LegacyDeferReason
+  readonly detail?: string | undefined
+}
+export interface LegacyParkDecision {
+  readonly kind: "park"
+  readonly reason: "pin-blocked"
+  readonly detail?: string | undefined
+}
+export type LegacyReceiptDecision =
+  LegacyEscalateDecision | LegacyDeferDecision | LegacyParkDecision
+export interface ReceiptObserveOnly {
+  readonly kind: "observe-only"
+  readonly would: ReceiptDecision
+}
+export type ReceiptDecision = Decision | LegacyReceiptDecision | ReceiptObserveOnly
+
 export interface ReceiptMeta {
   /** Decision timestamp (adapter clock, ms epoch). */
   readonly at: number
   readonly sessionID: string
   readonly unitID?: string | undefined
-  /** Required tier when routing named one (pins carry no tier). */
-  readonly route?: RouteRef | undefined
+  /** Route the decision applied to, if any (pins carry no route). */
+  readonly route?: ReceiptRoute | undefined
 }
 
 export interface ReceiptInput extends ReceiptMeta {
@@ -47,7 +101,7 @@ export type ReceiptOutcome =
 export interface Receipt extends ReceiptMeta {
   /** Monotonic id assigned by the store; continues across restarts. */
   readonly id: number
-  readonly decision: Decision
+  readonly decision: ReceiptDecision
   readonly outcome?: ReceiptOutcome
 }
 

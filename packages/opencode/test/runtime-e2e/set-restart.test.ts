@@ -1,4 +1,4 @@
-// covers: ["ADP-024", "ADP-066", "ADP-067"]
+// covers: ["ADP-024", "ADP-066", "ADP-067", "ADP-069", "ADP-072", "ADP-074"]
 /**
  * Runtime E2E on a real OpenCode host: a session parked on a manual model set
  * survives a host restart. The restarted process has no event for the session;
@@ -25,7 +25,7 @@ import {
   poll,
   receipts,
   recovered,
-  routeSession,
+  pinSession,
   setOf,
   status,
   succeededFor,
@@ -49,13 +49,15 @@ const modelOf = (call: { body: string }): string | undefined => {
   }
 }
 
-/** Install the set, route a fresh session to it, run both models out of quota, and wait for the park. */
+/** Install the sets, pin a fresh session to the manual set, exhaust it, and wait for the park. */
 const parkOnSet = async (host: StartedHost): Promise<string> => {
-  await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_A])], {
-    tiers: { standard: [MODEL_B] },
-  })
+  await configureSets(
+    host,
+    [setOf("standard", "Standard", [MODEL_B]), setOf("opus-only", "Opus only", [MODEL_A])],
+    { defaultSetId: "standard" },
+  )
   const session = await host.client.session.create()
-  await routeSession(host, session.id, { kind: "set", id: "opus-only" })
+  await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
   host.provider.setModelScripts({ "fake-model": exhausted, "fake-model-2": exhausted })
   await host.client.session.prompt({ sessionID: session.id, text: "set-check: finish this" })
   await poll(

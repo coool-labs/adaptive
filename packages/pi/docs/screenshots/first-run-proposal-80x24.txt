@@ -1,5 +1,3 @@
- ▀▀█  v1.5.0                                                                    
- █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash ·       
  ctrl+o more                                                                    
  Press ctrl+o to show full startup help and loaded resources.                   
                                                                                 
@@ -10,15 +8,17 @@
  Warning: fd not found. Offline mode enabled, skipping download.                
 
 Adaptive is installed
-quick: adaptive-faux/advanced · adaptive-faux/manual-physical
-standard: adaptive-faux/quick · adaptive-faux/standard
-advanced: adaptive-faux/standard-b
+quick: no models yet
+standard: no models yet
+advanced: no models yet
+Adaptive starts with empty model sets; add models in /adaptive → Model sets.
 Tool support must be confirmed separately; /adaptive doctor checks it.
 Search: 
-> Save tiers and use Adaptive this session
-  Save tiers, keep my current model
-  Edit suggested tiers…
+> Save defaults and use Adaptive this session
+  Save defaults, keep my current model
+  Edit model sets…
   Not now
 4 choices · Enter select · Esc back
 ~ (main)
 0.0%/0                                                                      auto
+Adaptive: set up model sets | /adaptive

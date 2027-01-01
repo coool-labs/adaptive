@@ -1,4 +1,4 @@
-// covers: ["ADP-034", "ADP-066"]
+// covers: ["ADP-034", "ADP-066", "ADP-070", "ADP-073"]
 import { describe, expect, it } from "vitest"
 import fc from "fast-check"
 
@@ -20,7 +20,7 @@ function ref(providerID: string, id: string): ModelRef {
   return { providerID, id }
 }
 
-function tierResource(
+function setResource(
   providerID: string,
   id: string,
   overrides: Partial<ResourceStatus> = {},
@@ -37,11 +37,29 @@ function tierResource(
   }
 }
 
+function setStatus(
+  id: string,
+  label: string,
+  resources: readonly ResourceStatus[],
+  overrides: Partial<StatusSnapshot["sets"][number]> = {},
+): StatusSnapshot["sets"][number] {
+  return {
+    id,
+    label,
+    description: "",
+    exists: true,
+    isDefault: false,
+    agentSelectable: true,
+    resources,
+    ...overrides,
+  }
+}
+
 function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
   return {
     mode: "observe",
-    pin: null,
-    tiers: { quick: [], standard: [], advanced: [] },
+    pin: { kind: "off" },
+    defaultSetId: null,
     sets: [],
     parked: 0,
     waiting: [],
@@ -73,12 +91,18 @@ describe("statusRows", () => {
     ])
   })
 
-  it("renders mode, pin, tiers, parked and receipts", () => {
+  it("renders mode, pin, default set, sets, parked and receipts", () => {
     const rows = statusRows(
       snapshot({
         mode: "active",
-        pin: ref("prov", "p"),
-        tiers: { ...snapshot().tiers, standard: [tierResource("prov", "a")] },
+        pin: { kind: "model", model: ref("prov", "p") },
+        defaultSetId: "standard",
+        sets: [
+          setStatus("standard", "Standard", [setResource("prov", "a")], {
+            isDefault: true,
+            agentSelectable: true,
+          }),
+        ],
         parked: 2,
         waiting: [],
         held: [],
@@ -88,57 +112,93 @@ describe("statusRows", () => {
     expect(rows.map((row) => row.id)).toEqual([
       "mode",
       "pin",
-      "tier-quick",
-      "tier-standard",
-      "tier-advanced",
+      "default",
+      "set-standard",
       "parked",
       "receipts",
     ])
     expect(rows.find((row) => row.id === "mode")?.value).toBe("active")
-    expect(rows.find((row) => row.id === "pin")?.value).toBe("prov/p")
-    expect(rows.find((row) => row.id === "tier-quick")?.value).toBe("empty")
-    expect(rows.find((row) => row.id === "tier-standard")?.value).toBe("prov/a")
+    expect(rows.find((row) => row.id === "pin")?.value).toBe("Model: prov/p")
+    expect(rows.find((row) => row.id === "default")?.value).toBe("Standard")
+    expect(rows.find((row) => row.id === "set-standard")?.value).toBe(
+      "default · agent can choose · prov/a",
+    )
     expect(rows.find((row) => row.id === "parked")?.value).toBe("2")
     expect(rows.find((row) => row.id === "receipts")?.value).toBe("7")
   })
 
-  it("renders manual set health and marks a deleted set as missing", () => {
-    const setResources = [{ ...tierResource("prov", "x"), ref: { providerID: "prov", id: "x" } }]
+  it("renders set badges, empty and missing sets, and set pin labels", () => {
     const rows = statusRows(
       snapshot({
+        pin: { kind: "set", setId: "opus" },
         sets: [
-          { id: "opus", label: "Opus only", resources: setResources, exists: true },
-          { id: "gone", label: "gone", resources: [], exists: false },
+          setStatus("opus", "Opus only", [], { agentSelectable: false }),
+          setStatus("standard", "Standard", [setResource("prov", "a")], { isDefault: true }),
+          setStatus("gone", "gone", [], { exists: false }),
         ],
       }),
     )
+    expect(rows.find((row) => row.id === "pin")?.value).toBe("Model set: Opus only")
     expect(rows.find((row) => row.id === "set-opus")).toEqual({
       id: "set-opus",
       label: "Set Opus only",
-      value: "prov/x",
+      value: "pin only · no models — add models to use this set",
     })
-    expect(rows.find((row) => row.id === "set-gone")?.value).toBe(
-      "missing — parked work or a session route references it",
+    expect(rows.find((row) => row.id === "set-standard")?.value).toBe(
+      "default · agent can choose · prov/a",
     )
+    expect(rows.find((row) => row.id === "set-gone")).toEqual({
+      id: "set-gone",
+      label: "Missing set gone",
+      value: "missing — a pin or parked work references it",
+    })
   })
 
-  it("keeps the health tag on tier resources", () => {
+  it("explains the default set when none, missing, or empty", () => {
+    expect(statusRows(snapshot()).find((row) => row.id === "default")?.value).toBe(
+      "none — agent may choose or OpenCode handles routing",
+    )
+    expect(
+      statusRows(snapshot({ defaultSetId: "deleted" })).find((row) => row.id === "default")?.value,
+    ).toBe("deleted (missing) — OpenCode handles routing")
+    expect(
+      statusRows(
+        snapshot({
+          defaultSetId: "standard",
+          sets: [setStatus("standard", "Standard", [], { isDefault: true })],
+        }),
+      ).find((row) => row.id === "default")?.value,
+    ).toBe("Standard (no models) — setup needed")
+    // A set pin naming a deleted set still shows the missing marker.
+    expect(
+      statusRows(snapshot({ pin: { kind: "set", setId: "deleted" } })).find(
+        (row) => row.id === "pin",
+      )?.value,
+    ).toBe("Model set: deleted (missing)")
+  })
+
+  it("keeps the health tag on set resources and lists multiple resources", () => {
     const rows = statusRows(
       snapshot({
-        tiers: {
-          ...snapshot().tiers,
-          quick: [tierResource("prov", "a", { health: "rate_limited", windowed: true })],
-        },
+        sets: [
+          setStatus("standard", "Standard", [
+            setResource("prov", "a", { health: "rate_limited", windowed: true }),
+            setResource("prov", "b", { breaker: "open" }),
+          ]),
+        ],
       }),
     )
-    expect(rows.find((row) => row.id === "tier-quick")?.value).toBe(
-      "prov/a [rate_limited, windowed]",
+    expect(rows.find((row) => row.id === "set-standard")?.value).toBe(
+      "agent can choose · prov/a [rate_limited, windowed], prov/b [breaker-open]",
     )
   })
 
-  it("shows pin none when unset", () => {
-    const rows = statusRows(snapshot({ pin: null }))
-    expect(rows.find((row) => row.id === "pin")?.value).toBe("none")
+  it("shows pin off when unset and an exact model pin label", () => {
+    expect(statusRows(snapshot()).find((row) => row.id === "pin")?.value).toBe("Off")
+    const pinned = statusRows(
+      snapshot({ pin: { kind: "model", model: { providerID: "prov", id: "a", variant: "high" } } }),
+    )
+    expect(pinned.find((row) => row.id === "pin")?.value).toBe("Model: prov/a@high")
   })
 })
 
@@ -190,19 +250,22 @@ describe("properties", () => {
     })
     const setArb = fc.record({
       id: fc.string({ minLength: 1 }),
-      label: fc.string(),
+      label: fc.string({ minLength: 1 }),
+      description: fc.constant(""),
       resources: fc.array(resourceArb, { maxLength: 3 }),
       exists: fc.boolean(),
-      configured: fc.boolean(),
+      isDefault: fc.boolean(),
+      agentSelectable: fc.boolean(),
     })
+    const pinArb = fc.oneof(
+      fc.constant({ kind: "off" as const }),
+      fc.record({ kind: fc.constant("model" as const), model: refArb }),
+      fc.record({ kind: fc.constant("set" as const), setId: fc.string({ minLength: 1 }) }),
+    )
     const snapArb = fc.record({
       mode: modeArb,
-      pin: fc.option(refArb, { nil: null }),
-      tiers: fc.record({
-        quick: fc.array(resourceArb, { maxLength: 3 }),
-        standard: fc.array(resourceArb, { maxLength: 3 }),
-        advanced: fc.array(resourceArb, { maxLength: 3 }),
-      }),
+      pin: pinArb,
+      defaultSetId: fc.option(fc.string({ minLength: 1 }), { nil: null }),
       sets: fc.array(setArb, { maxLength: 2 }),
       parked: fc.nat(),
       waiting: fc.constant([]),
@@ -217,7 +280,7 @@ describe("properties", () => {
         if (value === undefined) {
           expect(first).toHaveLength(1)
         } else {
-          expect(first.length).toBeGreaterThanOrEqual(7)
+          expect(first.length).toBeGreaterThanOrEqual(5)
           expect(first.every((row) => row.label.length > 0 && row.value.length > 0)).toBe(true)
         }
       }),

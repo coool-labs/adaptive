@@ -12,31 +12,15 @@ export async function preferencesAction(view: AdaptiveView, file: JsonFile): Pro
   const current = await readPreferences(file)
   const choice = await view.select({
     title: "Preferences",
-    options: [
-      { title: `Transcript notes: ${current.verbosity}`, value: "notes" },
-      {
-        title: `Escalate from a pinned tier: ${current.escalateFromPinned ? "on" : "off"}`,
-        value: "escalate",
-      },
-    ],
+    options: [{ title: `Transcript notes: ${current.verbosity}`, value: "notes" }],
   })
-  if (choice === "notes") {
-    const verbosity = await view.select({
-      title: "Transcript notes",
-      options: NOTE_VERBOSITIES.map((value) => ({ title: value, value })),
-    })
-    if (verbosity === undefined) return
-    await updatePreferences(file, { verbosity })
-  } else if (choice === "escalate") {
-    const confirmed = await view.confirm({
-      title: "Change pinned-tier escalation?",
-      message: current.escalateFromPinned
-        ? "Stop automatic capability escalation from pinned tiers?"
-        : "Allow a failed task to move one tier above your pin, only with capability evidence and within the task budget?",
-    })
-    if (confirmed !== true) return
-    await updatePreferences(file, { escalateFromPinned: !current.escalateFromPinned })
-  } else return
+  if (choice !== "notes") return
+  const verbosity = await view.select({
+    title: "Transcript notes",
+    options: NOTE_VERBOSITIES.map((value) => ({ title: value, value })),
+  })
+  if (verbosity === undefined) return
+  await updatePreferences(file, { verbosity })
   view.toast("Preferences saved", "success")
 }
 

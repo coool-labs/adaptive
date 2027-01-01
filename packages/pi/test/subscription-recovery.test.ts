@@ -35,17 +35,18 @@ const refOf = (r: ModelRef) => ({
   variantAvailable: true,
 })
 
-function routeInput(overrides: Partial<RouteInput> = {}): RouteInput {
-  const settings = {
+function settingsWithStandard(models: readonly ModelRef[]) {
+  return {
     ...defaultSettings(),
     mode: "active" as const,
-    tiers: { quick: [], standard: TIER, advanced: [] },
+    sets: defaultSettings().sets.map((set) => (set.id === "standard" ? { ...set, models } : set)),
   }
+}
+
+function routeInput(overrides: Partial<RouteInput> = {}): RouteInput {
   return {
-    tier: "standard",
-    sticky: false,
-    previous: undefined,
-    settings,
+    routing: { kind: "set", id: "standard", source: "default" },
+    settings: settingsWithStandard(TIER),
     inventory: TIER.map(refOf),
     demand: {},
     health: {},
@@ -190,33 +191,20 @@ describe("routeAdmission — same-tier recovery excludes the models this unit al
   })
 })
 
-describe("routeAdmission — in-unit stickiness", () => {
-  it("keeps a request on the paid rung it started on, even though subscriptions recovered", () => {
-    // No mid-unit pull-away: the goal began on glm when both subs were out;
-    // a tool continuation afterwards must not be repriced onto claude.
-    expect(routeAdmission(routeInput({ sticky: true, previous: glm }))).toMatchObject({
-      kind: "apply",
-      model: glm,
-      reason: "pin",
-    })
-  })
-
-  it("keeps a request on its subscription through later rung failures", () => {
-    expect(routeAdmission(routeInput({ sticky: true, previous: claude }))).toMatchObject({
-      kind: "apply",
-      model: claude,
-      reason: "pin",
-    })
-  })
-
-  it("parks an in-unit request whose physical model just went out", () => {
+describe("routeAdmission — exact model pins", () => {
+  it("keeps an exact model pin through failures without failover or parking", () => {
     expect(
-      routeAdmission(routeInput({ sticky: true, previous: claude, health: quota(claude) })),
-    ).toMatchObject({ kind: "park", reason: "pin-blocked", detail: "quota-exhausted" })
+      routeAdmission(
+        routeInput({
+          routing: { kind: "pin", model: claude },
+          health: quota(claude),
+        }),
+      ),
+    ).toMatchObject({ kind: "apply", model: claude, reason: "pin" })
   })
 
-  it("stays on tier routing when the unit has no previous model yet", () => {
-    expect(routeAdmission(routeInput({ sticky: true }))).toMatchObject({
+  it("admits a set's preferred model when no exact model is pinned", () => {
+    expect(routeAdmission(routeInput())).toMatchObject({
       kind: "apply",
       model: claude,
       reason: "preferred",
@@ -397,11 +385,18 @@ describe("shared health across Pi processes — one session's limit steers anoth
     const settings = {
       ...defaultSettings(),
       mode: "active" as const,
-      tiers: { quick: [], standard: [], advanced: openAiFirst },
+      sets: defaultSettings().sets.map((set) =>
+        set.id === "advanced" ? { ...set, models: openAiFirst } : set,
+      ),
     }
     expect(
       routeAdmission(
-        routeInput({ tier: "advanced", settings, inventory: openAiFirst.map(refOf), health }),
+        routeInput({
+          routing: { kind: "set", id: "advanced", source: "default" },
+          settings,
+          inventory: openAiFirst.map(refOf),
+          health,
+        }),
       ),
     ).toMatchObject({ kind: "apply", model: claude, reason: "fallback" })
   })

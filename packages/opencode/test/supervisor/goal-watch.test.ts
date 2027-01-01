@@ -198,7 +198,7 @@ describe("goal watch", () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "standard" },
+          route: { kind: "set", id: "standard" },
           reason: "all-blocked",
           parkedAt: 5,
         },
@@ -229,7 +229,7 @@ describe("goal watch", () => {
         {
           id: "s1#1",
           sessionID: "s1",
-          route: { kind: "tier", tier: "advanced" },
+          route: { kind: "set", id: "advanced" },
           reason: "all-blocked",
           parkedAt: 5,
         },

@@ -1,14 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/continuation/prompts"
-import { ESCALATION_TOOL_NAME } from "@coool/adaptive-core/execution/escalation/index"
 import { logFailOpen } from "@coool/adaptive-core/log"
+import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
+import { resolveRouting } from "@coool/adaptive-core/routing/set-policy/resolve"
+import type { RouteRef } from "@coool/adaptive-core/routing/set-policy/types"
 import type { Decision } from "@coool/adaptive-core/routing/scheduler/types"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
 import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import type { ReceiptOutcome } from "@coool/adaptive-core/state/receipts/types"
 import { readPreferences } from "../preferences.js"
 import { attachReceiptOutcome, recordReceipt } from "../receipts.js"
-import { effectiveMode, requestedTier } from "../session.js"
+import { effectiveMode, effectiveSessionPin } from "../session.js"
 import type { JsonFile, JsonTransactionFile } from "../store.js"
 import { decisionNote, pausedNote, shouldWriteNote, type AdaptiveNote } from "../ui/notes.js"
 import { observeOutcome, withHealth, type SharedHealth } from "../health.js"
@@ -20,15 +21,23 @@ import { appendNote, registerEntries } from "./entries.js"
 import { observeInput, type NoteTracker } from "./observe.js"
 import {
   CONTINUATION_TYPE,
-  escalationAfterRun,
-  restartAfterRun,
+  SELECT_SET_TOOL,
+  pendingAgentSelection,
   parkingAfterRun,
+  restartAfterRun,
   servedTask,
   type BranchEntry,
   type Recovery,
+  type TaskState,
 } from "../task.js"
-import { escalationTool, selectedVirtual, tierTool } from "./tools.js"
-import { physical, virtualModels, type RouteContext } from "./routing.js"
+import {
+  ADAPTIVE_SETS_TOOL,
+  AGENT_PROMPT,
+  selectSetTool,
+  selectedVirtual,
+  setsTool,
+} from "./tools.js"
+import { virtualModels, type RouteContext } from "./routing.js"
 import { parkingHandlers } from "./parking.js"
 import { adaptiveSurface, type HostSources } from "./adaptive.js"
 import { createStatusChip } from "./status-chip.js"
@@ -65,6 +74,35 @@ export interface SettleContext extends Omit<RouteContext, "ui"> {
   readonly ui: { notify(message: string, type?: "info" | "warning" | "error"): void }
 }
 
+function previewSet(
+  settings: Settings,
+  branch: readonly BranchEntry[],
+  model: { readonly provider: string; readonly id: string } | undefined,
+): string | undefined {
+  const routing = resolveRouting({
+    globalPin: settings.pin,
+    sessionPin: effectiveSessionPin(branch, model),
+    ...(selectedVirtual(model) === undefined
+      ? {}
+      : (() => {
+          const pending = pendingAgentSelection(branch)
+          return pending === undefined ? {} : { agentSelection: { setId: pending } }
+        })()),
+    sets: settings.sets,
+    defaultSetId: settings.defaultSetId,
+  })
+  switch (routing.kind) {
+    case "set":
+      return routing.id
+    case "pin":
+      return resourceLabel(routing.model)
+    case "broken-pin":
+      return undefined
+    case "defer":
+      return undefined
+  }
+}
+
 export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostSources): void {
   const capacity = dispatchCapacity(sources.capacity)
   const status = createStatusChip()
@@ -77,10 +115,17 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
         const branch = ctx.sessionManager.getBranch()
         const id = selectedVirtual(ctx.model)
         const mode = effectiveMode(ctx.model, current.mode, branch)
-        const tier = id === undefined || id === "auto" ? (requestedTier(branch) ?? "standard") : id
-        if (ctx.model === undefined || mode === "off") feedback.clear()
-        else if (id === undefined && mode === "observe") feedback.show({ kind: "observing", tier })
-        else if (current.tiers[tier].length === 0) feedback.show({ kind: "setup" })
+        if (ctx.model === undefined || mode === "off") {
+          feedback.clear()
+          return
+        }
+        const set = previewSet(current, branch, ctx.model)
+        if (id === undefined && mode === "observe") {
+          if (set === undefined) feedback.show({ kind: "setup" })
+          else feedback.show({ kind: "observing", set })
+        } else if (id !== undefined && set === undefined) {
+          feedback.show({ kind: "setup" })
+        }
       } catch (error) {
         feedback.show({ kind: "degraded" })
         logFailOpen("status", error)
@@ -94,7 +139,7 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
     info: {
       decision: Decision
       unit: string | undefined
-      tier: TierName
+      route: RouteRef | undefined
       session: string | undefined
       retry: boolean
     },
@@ -105,7 +150,7 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
       at: sources.health.clock(),
       sessionID: info.session,
       unitID: info.unit,
-      route: { kind: "tier", tier: info.tier },
+      ...(info.route === undefined ? {} : { route: info.route }),
       decision: info.decision,
     })
     if (info.decision.kind === "apply")
@@ -119,7 +164,7 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
     if (!shouldWriteNote(verbosity, info.decision, tracker.last)) return
     const note: AdaptiveNote = {
       version: 1,
-      text: decisionNote(info.decision, info.tier, info.retry),
+      text: decisionNote(info.decision, info.route?.id ?? "pinned", info.retry),
       receiptID: receipt.id,
     }
     appendNote(pi, note)
@@ -207,13 +252,12 @@ export function registerAdaptive(pi: Host, sources: AdaptiveSources, host: HostS
     (ctx) => status.connect(ctx),
   ))
     pi.registerVirtualModel(definition)
-  pi.registerTool(tierTool(sources.settings))
-  pi.registerTool(
-    escalationTool(
-      sources.settings,
-      async () => (await readPreferences(sources.preferences)).escalateFromPinned,
-    ),
-  )
+  pi.registerTool(setsTool(sources.settings))
+  pi.registerTool(selectSetTool(sources.settings))
+  pi.on("before_agent_start", (event, ctx) => {
+    if (selectedVirtual(ctx.model) === undefined) return undefined
+    return { systemPrompt: `${event.systemPrompt}\n\n${AGENT_PROMPT}` }
+  })
   pi.on("message_end", async (event, ctx) => {
     if (event.message.role === "assistant") capacity.clear()
     await pending
@@ -312,12 +356,11 @@ interface ContinuationMessage {
   readonly details: unknown
 }
 
-function recoveryNotice(recovery: Recovery, escalated: boolean): string {
-  if (escalated) return `Adaptive: the task needs more capability; continuing on ${recovery.tier}.`
+function recoveryNotice(recovery: Recovery): string {
   const failed = recovery.tried.map((ref) => ref.id).join(", ")
   return failed === ""
-    ? `Adaptive: the request failed; continuing on ${recovery.tier}.`
-    : `Adaptive: ${failed} failed; continuing on another ${recovery.tier} model.`
+    ? `Adaptive: the request failed; continuing in set ${recovery.route.id}.`
+    : `Adaptive: ${failed} failed; continuing in set ${recovery.route.id}.`
 }
 
 /** Terminal recovery is owned by this handler, never a replay of user input. */
@@ -337,18 +380,11 @@ export async function afterRun(
     const branch = ctx.sessionManager.getBranch()
     const input = {
       id,
-      escalateFromPinned: (await readPreferences(sources.preferences)).escalateFromPinned,
       settings: { ...settings, mode: effectiveMode(ctx.model, settings.mode, branch) },
       branch,
-      available: physical(ctx.modelRegistry).map((model) => ({
-        providerID: model.provider,
-        id: model.id,
-      })),
-      tool: ESCALATION_TOOL_NAME,
       newId: sources.newId,
     }
-    const escalation = escalationAfterRun(input)
-    const recovery = escalation ?? restartAfterRun(input)
+    const recovery = restartAfterRun(input)
     if (recovery === undefined) {
       const waiting = parkingAfterRun(input)
       if (waiting !== undefined) {
@@ -364,7 +400,7 @@ export async function afterRun(
       return
     }
     if (await park?.(recovery)) return
-    if (ctx.hasUI) ctx.ui.notify(recoveryNotice(recovery, escalation !== undefined))
+    if (ctx.hasUI) ctx.ui.notify(recoveryNotice(recovery))
     send({
       customType: CONTINUATION_TYPE,
       content: CONTINUATION_PROMPT,
@@ -372,6 +408,9 @@ export async function afterRun(
       details: recovery,
     })
   } catch (error) {
-    logFailOpen("escalation", error)
+    logFailOpen("recovery", error)
   }
 }
+
+export { ADAPTIVE_SETS_TOOL, SELECT_SET_TOOL }
+export type { TaskState }

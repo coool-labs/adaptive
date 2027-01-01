@@ -72,9 +72,9 @@ describe("steering converges across duplicate instances", () => {
     const { first, second, secondSession } = twoInstances()
     await Promise.all([first.settings(), second.settings()])
 
-    await first.setRouteRequest("s1", { kind: "tier", tier: "advanced" })
+    await first.setSessionPin("s1", { kind: "set", setId: "advanced" })
     // The sticky record is persisted before the other instance admits.
-    await first.getRouteRequest("s1")
+    await first.getSessionPin("s1")
 
     await start(second)
     expect(secondSession.log).toContain("switch:s1:prov/c")
@@ -105,9 +105,9 @@ describe("steering converges across duplicate instances", () => {
     const { first, second } = twoInstances()
     await Promise.all([first.settings(), second.settings()])
 
-    await first.setRouteRequest("s1", { kind: "tier", tier: "advanced" })
-    await first.getRouteRequest("s1")
-    expect(await second.getRouteRequest("s1")).toEqual({ kind: "tier", tier: "advanced" })
+    await first.setSessionPin("s1", { kind: "set", setId: "advanced" })
+    await first.getSessionPin("s1")
+    expect(await second.getSessionPin("s1")).toEqual({ kind: "set", setId: "advanced" })
 
     await first.setSessionMode("s1", "observe")
     expect(await second.getSessionMode("s1")).toBe("observe")

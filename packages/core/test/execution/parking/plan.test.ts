@@ -1,10 +1,10 @@
 /**
  * Parked-work resume selection (ADP-024, ADP-066): at a safe boundary the
  * parked list is partitioned into fresh routing attempts (oldest parked
- * first), holds (route no longer configured — tier or manual set), and drops
- * (session gone, attempt budget spent). Includes a store integration:
- * select → resume pops the record for clean continuation. A deleted manual
- * set holds its work like an unconfigured tier; it is never dropped.
+ * first), holds (route no longer configured), and drops (session gone,
+ * attempt budget spent). Includes a store integration: select → resume pops
+ * the record for clean continuation. A deleted set holds its work; it is
+ * never dropped.
  */
 // covers: ["ADP-022", "ADP-024", "ADP-066"]
 import fc from "fast-check"
@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest"
 import { MAX_PARKED_ATTEMPTS, selectResumable } from "../../../src/execution/parking/plan.js"
 import { DEFAULT_HEALTH_CONFIG } from "../../../src/health/resource-health/types.js"
 import type { ResumeContext } from "../../../src/execution/parking/plan.js"
-import type { RouteRef } from "../../../src/routing/tier-policy/types.js"
+import type { RouteRef } from "../../../src/routing/set-policy/types.js"
 import { ParkedWorkStore } from "../../../src/state/parked-work/store.js"
 import type {
   ParkedPayload,
@@ -35,13 +35,13 @@ class FakeParkedStorage implements ParkedStorage {
   }
 }
 
-const TIER_ROUTE: RouteRef = { kind: "tier", tier: "standard" }
+const SET_ROUTE: RouteRef = { kind: "set", id: "standard" }
 
 function record(id: string, parkedAt: number, overrides: Partial<ParkedRecord> = {}): ParkedRecord {
   return {
     id,
     sessionID: id.split("#")[0] ?? id,
-    route: TIER_ROUTE,
+    route: SET_ROUTE,
     reason: "all-blocked",
     parkedAt,
     ...overrides,
@@ -49,7 +49,7 @@ function record(id: string, parkedAt: number, overrides: Partial<ParkedRecord> =
 }
 
 function routeKeyOf(route: RouteRef): string {
-  return route.kind === "tier" ? `tier:${route.tier}` : `set:${route.id}`
+  return `set:${route.id}`
 }
 
 function allAlive(): ResumeContext {
@@ -81,13 +81,13 @@ describe("selectResumable", () => {
     expect(plan.attempt.map((r) => r.id)).toEqual(["a#1", "a#2", "a#3"])
   })
 
-  it("holds records whose tier is no longer configured", () => {
+  it("holds records whose set is no longer configured", () => {
     const records = [
-      record("s#1", 10, { route: { kind: "tier", tier: "advanced" } }),
+      record("s#1", 10, { route: { kind: "set", id: "advanced" } }),
       record("s#2", 20),
     ]
     const plan = selectResumable(records, {
-      routeConfigured: (route) => route.kind !== "tier" || route.tier !== "advanced",
+      routeConfigured: (route) => route.id !== "advanced",
       sessionAlive: () => true,
     })
     expect(plan.attempt.map((r) => r.id)).toEqual(["s#2"])
@@ -95,11 +95,11 @@ describe("selectResumable", () => {
     expect(plan.drop).toEqual([])
   })
 
-  it("holds records whose manual set was deleted, never drops them", () => {
+  it("holds records whose set was deleted, never drops them", () => {
     const deleted = record("gone-set#1", 10, { route: { kind: "set", id: "retired" } })
     const kept = record("live-set#1", 20, { route: { kind: "set", id: "review-depth" } })
     const plan = selectResumable([deleted, kept], {
-      routeConfigured: (route) => route.kind === "tier" || route.id === "review-depth",
+      routeConfigured: (route) => route.id === "review-depth",
       sessionAlive: () => true,
     })
     expect(plan.hold.map((r) => r.id)).toEqual(["gone-set#1"])
@@ -107,7 +107,7 @@ describe("selectResumable", () => {
     expect(plan.drop).toEqual([])
   })
 
-  it("attempts a configured manual set like any other route", () => {
+  it("attempts a configured set like any other route", () => {
     const records = [record("set#1", 10, { route: { kind: "set", id: "review-depth" } })]
     const plan = selectResumable(records, allAlive())
     expect(plan.attempt).toEqual(records)
@@ -190,11 +190,11 @@ describe("selectResumable", () => {
   it("is deterministic", () => {
     const records = [
       record("s#3", 30),
-      record("s#1", 10, { route: { kind: "tier", tier: "quick" } }),
+      record("s#1", 10, { route: { kind: "set", id: "quick" } }),
       record("gone#2", 20),
     ]
     const context = {
-      routeConfigured: (route: RouteRef) => route.kind !== "tier" || route.tier !== "quick",
+      routeConfigured: (route: RouteRef) => route.id !== "quick",
       sessionAlive: (s: string) => s !== "gone",
     }
     expect(selectResumable(records, context)).toEqual(selectResumable(records, context))
@@ -223,7 +223,7 @@ describe("selectResumable + ParkedWorkStore integration", () => {
     const setRecord = record("s#1", 10, { route: { kind: "set", id: "review-depth" } })
     await store.park(setRecord)
     const plan = selectResumable(store.list(), {
-      routeConfigured: (route) => route.kind === "set" && route.id === "review-depth",
+      routeConfigured: (route) => route.id === "review-depth",
       sessionAlive: () => true,
     })
     expect(plan.attempt.map((r) => r.id)).toEqual(["s#1"])
@@ -244,23 +244,15 @@ describe("selectResumable + ParkedWorkStore integration", () => {
 })
 
 describe("selectResumable properties", () => {
-  const routeArb: fc.Arbitrary<RouteRef> = fc.oneof(
-    fc
-      .constantFrom("quick", "standard", "advanced")
-      .map((tier): RouteRef => ({ kind: "tier", tier })),
-    fc.constantFrom("fast-draft", "review-depth").map((id): RouteRef => ({ kind: "set", id })),
-  )
+  const routeArb: fc.Arbitrary<RouteRef> = fc
+    .constantFrom("fast-draft", "review-depth", "quick")
+    .map((id): RouteRef => ({ kind: "set", id }))
 
   const recordArb = fc.record({
     id: fc.string({ minLength: 1, maxLength: 8 }).chain((s) => fc.constant(`${s}#1`)),
     sessionID: fc.string({ minLength: 1, maxLength: 8 }),
     route: routeArb,
-    reason: fc.constantFrom(
-      "all-blocked",
-      "no-candidates",
-      "no-compatible-resource",
-      "pin-blocked",
-    ),
+    reason: fc.constantFrom("all-blocked", "no-candidates", "no-compatible-resource", "broken-pin"),
     parkedAt: fc.integer({ min: 0, max: 1_000_000 }),
   }) as fc.Arbitrary<ParkedRecord>
 

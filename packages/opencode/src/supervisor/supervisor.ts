@@ -1,7 +1,7 @@
 /**
  * The supervisor (ADP-025..ADP-032): owns all state stores and glues the pure
  * core to the host reports. It contains no policy of its own — every decision
- * comes from the pure scheduler/retry/tier modules — and it applies the two
+ * comes from the pure scheduler/retry modules — and it applies the two
  * wiring contracts: fail-open (ADP-031, internal failures log and defer) and
  * Observe ≡ Control (the same admission path, only the mode wrapper differs).
  *
@@ -17,41 +17,36 @@
  *   decisions); admission receipts plus outcome attachment cover ADP-030.
  * - interruption reasons outside the known vocabulary leave the unit open
  *   (a later episode supersedes it); no outcome is ever fabricated.
- * - escalation (ADP-015..017) triggers only on capability-classified unit
- *   failures (context overflow, content policy); infrastructure failures
- *   never escalate, and the per-task budget is finite.
  */
 import { WorkUnitTracker } from "./tracker.js"
-import {
-  sameModelRef,
-  type ActiveUnit,
-  type ApplyResult,
-  type ModelRef,
+import type {
+  ActiveUnit,
+  ApplyResult,
+  ModelRef,
 } from "@coool/adaptive-core/routing/work-unit/types"
 import { INTERRUPT_REASONS } from "@coool/adaptive-core/routing/work-unit/interruption"
 import type { InterruptReason } from "@coool/adaptive-core/routing/work-unit/interruption"
-import { resolveRouting } from "@coool/adaptive-core/routing/tier-policy/resolve"
-import { isTierName, nextTier } from "@coool/adaptive-core/routing/tier-policy/types"
+import { resolveRouting } from "@coool/adaptive-core/routing/set-policy/resolve"
+import { PIN_OFF } from "@coool/adaptive-core/routing/set-policy/types"
 import type {
-  RouteRequest,
+  Pin,
+  RequestKind,
+  RouteRef,
   RoutingDecision,
-  TierName,
-} from "@coool/adaptive-core/routing/tier-policy/types"
+} from "@coool/adaptive-core/routing/set-policy/types"
 import {
   admit,
   forMode as schedulerForMode,
-  planEscalation,
   schedulerHealthKey,
 } from "@coool/adaptive-core/routing/scheduler/index"
 import type {
   ApplyDecision,
-  EscalationEvidence,
+  Decision,
   OperatingMode,
+  ParkReason,
   SchedulerInput,
 } from "@coool/adaptive-core/routing/scheduler/types"
-import { MAX_ESCALATION_EVIDENCE } from "@coool/adaptive-core/routing/scheduler/types"
-import type { CandidateModel, Demand } from "@coool/adaptive-core/routing/compatibility/types"
-import { checkCompatibility } from "@coool/adaptive-core/routing/compatibility/gate"
+import type { Demand } from "@coool/adaptive-core/routing/compatibility/types"
 import { goalResumeTokens, shouldResumeGoal } from "@coool/adaptive-core/execution/index"
 import type { GoalResumeBudget } from "@coool/adaptive-core/execution/index"
 import {
@@ -76,7 +71,6 @@ import type {
   CapacityReading,
   CapacitySignals,
   FailureCategory,
-  FailureClassification,
   HealthEvent,
   ProbeOutcome,
   ProbeTicket,
@@ -86,10 +80,7 @@ import { SettingsStore, SETTINGS_KEY } from "@coool/adaptive-core/state/settings
 import type { Settings } from "@coool/adaptive-core/state/settings/index"
 import type { PatchResult, SettingsPatch } from "@coool/adaptive-core/state/settings/types"
 import { SessionModeStore, SESSION_MODES_KEY } from "@coool/adaptive-core/state/session-modes/index"
-import {
-  ROUTE_REQUESTS_KEY,
-  RouteRequestStore,
-} from "@coool/adaptive-core/state/route-requests/index"
+import { SESSION_PINS_KEY, SessionPinStore } from "@coool/adaptive-core/state/session-pins/index"
 import { ReceiptStore, RECEIPTS_KEY } from "@coool/adaptive-core/state/receipts/index"
 import type {
   Receipt,
@@ -100,7 +91,7 @@ import { buildStatus } from "@coool/adaptive-core/status"
 import type { StatusSnapshot } from "@coool/adaptive-core/status"
 import type { ResumeOutcome, CancelOutcome } from "@coool/adaptive-core/flow/actions"
 import { statusChecks, type DoctorCheck } from "@coool/adaptive-core/flow/doctor"
-import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
+import { resourceLabel, type ModelSummary } from "@coool/adaptive-core/flow/tiers"
 import { RECEIPTS_VIEW_LIMIT } from "./view.js"
 import { ParkedWorkStore, PARKED_KEY } from "@coool/adaptive-core/state/parked-work/index"
 import type { ParkedRecord } from "@coool/adaptive-core/state/parked-work/types"
@@ -117,15 +108,11 @@ import {
   resumeBackoffMs,
   selectResumable,
 } from "@coool/adaptive-core/execution/index"
-import {
-  CAPABILITY_FAILURE_CATEGORIES,
-  escalationDetail,
-  MAX_ESCALATIONS_PER_TASK,
-} from "@coool/adaptive-core/execution/escalation/index"
 import type { RecoveryOption } from "@coool/adaptive-core/execution/index"
 import {
   credentialsExpired,
   listCandidates,
+  listModelSummaries,
   sessionOps,
   storageSeam,
 } from "../adapters/opencode/index.js"
@@ -133,6 +120,9 @@ import type { EventReport } from "../adapters/opencode/index.js"
 import { CodexCapacitySensor } from "@coool/adaptive-core/sensors/codex-capacity/index"
 import { logFailOpen } from "@coool/adaptive-core/log"
 import type {
+  AgentCatalog,
+  AgentCatalogSet,
+  AgentSelectionResult,
   GoalSurface,
   RetryHookInput,
   SupervisedSessionInfo,
@@ -140,30 +130,36 @@ import type {
 } from "./types.js"
 import { CODEX_PROVIDER_ID } from "./types.js"
 
-import {
-  TIERS,
-  type RequestKind,
-  type RouteRef,
-} from "@coool/adaptive-core/routing/tier-policy/types"
+type AgentSelectionTarget = "self" | "nextChild"
 
-/** Which tiers currently have configured resources (ADP-005). */
-function configuredTiers(settings: Settings): TierName[] {
-  return TIERS.filter((tier) => settings.tiers[tier].length > 0)
+interface PendingAgentSelection {
+  readonly sessionID: string
+  readonly target: AgentSelectionTarget
+  readonly setId: string
 }
 
-/** Which manual model sets currently have configured resources (ADP-066). */
-function configuredSets(settings: Settings): string[] {
-  return settings.sets.filter((set) => set.resources.length > 0).map((set) => set.id)
+/** Bounded per-owner map insert: replaces in place, evicts the oldest past the cap. */
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, cap: number): void {
+  if (!map.has(key) && map.size >= cap) {
+    for (const oldest of map.keys()) {
+      map.delete(oldest)
+      break
+    }
+  }
+  map.set(key, value)
+}
+
+function agentSelectionKey(sessionID: string, target: AgentSelectionTarget): string {
+  return `${sessionID}\u0000${target}`
 }
 
 /**
  * The ordered resources a route names. A deleted set yields none — the route
- * then behaves exactly like an unconfigured tier: admission defers and parked
- * work is held, never rerouted to another tier or set (ADP-066/068).
+ * then behaves exactly like an unconfigured set: admission defers/parks and
+ * parked work is held, never rerouted to another set (ADP-066/069).
  */
 function routeResources(settings: Settings, route: RouteRef): readonly ModelRef[] {
-  if (route.kind === "tier") return settings.tiers[route.tier]
-  return settings.sets.find((set) => set.id === route.id)?.resources ?? []
+  return settings.sets.find((set) => set.id === route.id)?.models ?? []
 }
 
 /** Whether a route still has anything to route to. */
@@ -238,22 +234,8 @@ export class Supervisor {
   readonly #capacity: CapacityRegistry
   readonly #codex: CodexCapacitySensor
   readonly #vetoes = new Map<string, number>()
-  /**
-   * Escalations spent per session on the current task (one user prompt and
-   * the owned continuations it spawns). Keyed by session, not unit: every
-   * escalation continues on a NEW unit, so a per-unit count would restart
-   * the budget at each step. A fresh user prompt starts a new task.
-   */
-  readonly #escalations = new Map<string, number>()
   readonly #admissionRoutes = new Map<string, RouteRef>()
-  /** Recorded escalation-tool requests per unit (ADP-015 agent self-reports). */
-  readonly #escalationEvidence = new Map<string, EscalationEvidence[]>()
-  /** Last agent observed per session (role-hint routing evidence, ADP-002). */
-  // Bounded like every other per-session map: long-lived hosts meet many
-  // short-lived subagent sessions, and agent hints for long-gone sessions
-  // are worthless. Insertion order gives the eviction (oldest hint first).
   static readonly MAX_AGENT_HINTS = 1024
-  readonly #agents = new Map<string, string>()
   /** Child session → spawning session, bounded like the agent hints. */
   readonly #parents = new Map<string, string>()
   /**
@@ -273,28 +255,29 @@ export class Supervisor {
   static readonly MAX_PARENT_DEPTH = 8
   /** Orchestrators that already carry the standing subagent note. */
   readonly #instructedParents = new Set<string>()
+  /** Sessions that already carry the standing model-set note (ADP-055). */
+  readonly #instructedModelSets = new Set<string>()
   /**
-   * The user's sticky per-session route request (control surface): it steers
-   * the session's next and following admissions until cleared or the session
-   * dies. A request names a capability tier or a manual model set (ADP-067).
-   * Persisted like the session-mode overrides: the host's double plugin
-   * instance (hooks vs RPC) must not strand a request on the instance that
-   * never routes.
+   * The user's sticky per-session pin (control surface): it steers the
+   * session's next and following admissions until cleared or the session
+   * dies. Persisted like the session-mode overrides: the host's double plugin
+   * instance (hooks vs RPC) must not strand a pin on the instance that never
+   * routes.
    */
-  readonly #routeRequests: RouteRequestStore
+  readonly #sessionPins: SessionPinStore
   /**
-   * Agent-declared tier requests (the adaptive_tier tool): one-shot, in
-   * memory only. A declaration applies to the session's next new-unit
-   * admission and is consumed there — it must never become the pin the agent
-   * cannot set. Bounded like the other per-session maps; a restart drops it.
+   * Agent-declared one-shot set selections (the adaptive_select_set tool):
+   * in memory only, bounded like the other per-session maps. A selection
+   * applies once at the target's next safe boundary and is consumed there —
+   * it must never become the pin the agent cannot set. A restart drops it.
    */
-  static readonly MAX_AGENT_TIER_REQUESTS = 256
-  readonly #agentTierRequests = new Map<string, TierName>()
+  static readonly MAX_AGENT_SELECTIONS = 256
+  readonly #agentSelections = new Map<string, PendingAgentSelection>()
   /**
    * Sessions whose last model change was the user's own pick
    * (`selected-external`): prompt admission does not re-route them —
    * switching would undo the user's `/model` choice (ADP-028). Cleared by an
-   * adaptive switch, a tier request, or a mode change; a standing settings
+   * adaptive switch, an agent set selection, or a mode change; a standing settings
    * pin overrides the suppression (the pin is manual intent too).
    */
   static readonly MAX_MANUAL_SELECTIONS = 1024
@@ -388,24 +371,24 @@ export class Supervisor {
     }
   >()
   /**
-   * Session → tier admitted by the prompt hook for the unit that is about to
+   * Session → route admitted by the prompt hook for the unit that is about to
    * open. Consumed by execution-started, which then skips re-routing (the
    * model is already applied to the very turn that triggered admission).
    */
   readonly #promptAdmission = new Map<string, { route?: RouteRef; continuation?: true }>()
   /**
-   * Route intent for an owned continuation (retry recovery, escalation,
-   * parked resume) set before its prompt is delivered. The continuation's
-   * prompt hook re-arms the prompt-admission marker from this so the
-   * continuation's execution-started skips re-routing — a fresh admission
-   * would flip an escalated episode back to the preferred model mid-unit
-   * (a switch only lands on the next turn). Cleared when the continuation
-   * unit opens, its prompt is rejected, or the session dies.
+   * Route intent for an owned continuation (retry recovery, parked resume)
+   * set before its prompt is delivered. The continuation's prompt hook
+   * re-arms the prompt-admission marker from this so the continuation's
+   * execution-started skips re-routing — a fresh admission would re-route
+   * the continuation mid-unit (a switch only lands on the next turn). Cleared
+   * when the continuation unit opens, its prompt is rejected, or the session
+   * dies.
    */
   readonly #continuationRoutes = new Map<string, RouteRef>()
   /**
    * Parked-work wake (ADP-024): idle only follows successful work, so when a
-   * whole tier is blocked one timer stands in for the safe boundary at the
+   * whole route is blocked one timer stands in for the safe boundary at the
    * earliest moment a candidate resource recovers. `dueAt` may lie past the
    * timer when the delay was capped — an early fire only re-arms.
    */
@@ -424,7 +407,7 @@ export class Supervisor {
    * reported as the session's execution failure; the routed unit model may
    * not have called the provider at all, so its health must not carry the
    * evidence (observed in the field: OpenAI's quota errors quarantined
-   * DeepSeek and GLM, parking a tier whose models were never asked).
+   * DeepSeek and GLM, parking a set whose models were never asked).
    */
   readonly #lastRequests = new Map<string, { kind: RequestKind; model: ModelRef }>()
   /** The due the scheduled timer serves for parked work (status reads it). */
@@ -472,8 +455,8 @@ export class Supervisor {
       storageSeam(SESSION_MODES_KEY, options.storage),
       options.clock,
     )
-    this.#routeRequests = new RouteRequestStore(
-      storageSeam(ROUTE_REQUESTS_KEY, options.storage),
+    this.#sessionPins = new SessionPinStore(
+      storageSeam(SESSION_PINS_KEY, options.storage),
       options.clock,
     )
     this.#ops = sessionOps(options.session, {
@@ -515,7 +498,7 @@ export class Supervisor {
             // The last in-flight owned prompt never reached the host's hook:
             // its ownership mark would swallow the next user prompt's
             // admission, so it is dropped here (the hook can no longer fire).
-            // The continuation's tier intent dies with it — no episode will
+            // The continuation's route intent dies with it — no episode will
             // open to carry it. The other instance's view of it goes too.
             this.#continuationPending.delete(sessionID)
             this.#continuationRoutes.delete(sessionID)
@@ -567,10 +550,10 @@ export class Supervisor {
       // host's double-instance reconciliation) must keep steering sessions
       // under the modes the user set for them.
       await this.#sessionModes.load()
-      // Tier requests hydrate the same way: a tier request recorded through
-      // the host's other plugin instance (or before a restart) must still
-      // steer this instance's admissions.
-      await this.#routeRequests.load()
+      // Session pins hydrate the same way: a pin recorded through the host's
+      // other plugin instance (or before a restart) must still steer this
+      // instance's admissions.
+      await this.#sessionPins.load()
       await this.#capacityStore.load()
       const loaded = await this.#settings.load()
       this.#steeringRevision = options.ledger.steeringRevision()
@@ -607,7 +590,7 @@ export class Supervisor {
 
   /**
    * Duplicate instances share the durable steering keys but not their
-   * in-memory stores: a mode, pin or tier request written through the
+   * in-memory stores: a mode, pin or session pin written through the
    * instance that serves the control surface must steer the instance that
    * routes the session's reports too (ADP-056). Reload only when the shared
    * revision moved; callers have already awaited `#ready`. The captured
@@ -621,11 +604,7 @@ export class Supervisor {
     await this.#options.ledger.steeringFlush()
     const revision = this.#options.ledger.steeringRevision()
     if (revision === this.#steeringRevision) return
-    await Promise.all([
-      this.#settings.load(),
-      this.#sessionModes.load(),
-      this.#routeRequests.load(),
-    ])
+    await Promise.all([this.#settings.load(), this.#sessionModes.load(), this.#sessionPins.load()])
     this.#steeringRevision = revision
   }
 
@@ -647,19 +626,48 @@ export class Supervisor {
   }
 
   /**
-   * The session's effective route request (ADP-067/068): its own sticky
-   * request when it has one, else the nearest ancestor's. Resolution happens
-   * at each admission, so clearing the parent's request takes effect at the
-   * child's next safe boundary.
+   * The session's effective session pin: its own pin when non-off, else the
+   * nearest ancestor's, else off. Resolution happens at each admission, so
+   * clearing the parent's pin takes effect at the child's next safe boundary.
    */
-  #routeRequestFor(sessionID: string): RouteRef | null {
-    const own = this.#routeRequests.get(sessionID)
-    if (own !== null) return own
+  #sessionPinFor(sessionID: string): Pin {
+    const own = this.#sessionPins.get(sessionID)
+    if (own.kind !== "off") return own
     for (const parent of this.#parentChain(sessionID)) {
-      const inherited = this.#routeRequests.get(parent)
-      if (inherited !== null) return inherited
+      const inherited = this.#sessionPins.get(parent)
+      if (inherited.kind !== "off") return inherited
     }
-    return null
+    return PIN_OFF
+  }
+
+  #clearAgentSelectionsFor(sessionID: string): void {
+    this.#agentSelections.delete(agentSelectionKey(sessionID, "self"))
+    this.#agentSelections.delete(agentSelectionKey(sessionID, "nextChild"))
+  }
+
+  #clearAllAgentSelections(): void {
+    this.#agentSelections.clear()
+  }
+
+  /**
+   * Consume the target session's pending one-shot selection at a boundary:
+   * its own self selection first, else its direct parent's nextChild. The
+   * entry is removed whether or not it survives validation.
+   */
+  #takeAgentSelectionCandidate(sessionID: string): string | undefined {
+    const ownKey = agentSelectionKey(sessionID, "self")
+    const own = this.#agentSelections.get(ownKey)
+    if (own !== undefined) {
+      this.#agentSelections.delete(ownKey)
+      return own.setId
+    }
+    const parentID = this.#parents.get(sessionID)
+    if (parentID === undefined) return undefined
+    const childKey = agentSelectionKey(parentID, "nextChild")
+    const pending = this.#agentSelections.get(childKey)
+    if (pending === undefined) return undefined
+    this.#agentSelections.delete(childKey)
+    return pending.setId
   }
 
   /**
@@ -761,6 +769,7 @@ export class Supervisor {
         this.#modeFor(report.sessionID, settings) === "off"
       )
         return
+      if (report.kind === "prompt") this.#noteModelSetInstructions(report.sessionID, settings)
       await this.#dispatch(report, settings)
     } catch (error) {
       logFailOpen("report", error)
@@ -789,7 +798,7 @@ export class Supervisor {
    * honoring it does not fight the pick, so suppression is skipped there.
    */
   #manuallySelected(sessionID: string, settings: Settings): boolean {
-    return settings.pin === null && this.#manualSelections.has(sessionID)
+    return settings.pin.kind === "off" && this.#manualSelections.has(sessionID)
   }
 
   /**
@@ -825,72 +834,147 @@ export class Supervisor {
     }
   }
 
-  /**
-   * Record an escalation-tool request (ADP-015 agent self-report) against the
-   * session's current work unit. Returns false when no unit is active — the
-   * request is then discarded (escalation is a per-unit signal).
-   */
-  noteEscalationRequest(sessionID: string, reason: string, evidence: string): boolean {
-    const unit = this.#tracker.active(sessionID)
-    if (unit === undefined) return false
-    const recorded = this.#escalationEvidence.get(unit.id) ?? []
-    recorded.push({
-      kind: "agent-request",
-      detail: escalationDetail({ reason, evidence }),
-    })
-    this.#escalationEvidence.set(unit.id, recorded.slice(-MAX_ESCALATION_EVIDENCE))
-    return true
-  }
-
-  /**
-   * Record an agent-declared tier request for the session (the adaptive_tier
-   * tool). ONE-SHOT: it applies to the session's next new-unit admission and
-   * is consumed there; it is never persisted, so it cannot act as a pin and a
-   * restart drops it. Returns false on an unknown tier (the tool re-validates
-   * before calling).
-   */
-  noteTierRequest(sessionID: string, tier: string): boolean {
-    if (!isTierName(tier)) return false
-    if (
-      !this.#agentTierRequests.has(sessionID) &&
-      this.#agentTierRequests.size >= Supervisor.MAX_AGENT_TIER_REQUESTS
-    ) {
-      // Non-empty by the size check; the assertion avoids a branch the
-      // coverage gate would reject as unreachable.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      this.#agentTierRequests.delete(this.#agentTierRequests.keys().next().value!)
+  /** Human description of a non-off pin, for catalog copy and lock reasons. */
+  #pinLockReason(pin: Pin, settings: Settings): string | null {
+    switch (pin.kind) {
+      case "off":
+        return null
+      case "model":
+        return `model ${resourceLabel(pin.model)}`
+      case "set": {
+        const set = settings.sets.find((entry) => entry.id === pin.setId)
+        return set === undefined ? `missing model set "${pin.setId}"` : `model set "${set.label}"`
+      }
     }
-    this.#agentTierRequests.set(sessionID, tier)
-    return true
   }
 
-  /** Consume the session's pending agent tier request, if any. */
-  #takeAgentTierRequest(sessionID: string): TierName | undefined {
-    const tier = this.#agentTierRequests.get(sessionID)
-    this.#agentTierRequests.delete(sessionID)
-    return tier
+  /**
+   * Read-only catalog the agent-facing tool renders: every usable,
+   * agent-selectable set plus whether a global or session pin locks choice.
+   * Off and observe still return the catalog with the effective mode; the
+   * tool surface decides how to present a non-active session.
+   */
+  async agentCatalog(sessionID: string): Promise<AgentCatalog> {
+    const settings = await this.#ensureSettings()
+    await this.#sessionPins.flush()
+    const mode = this.#modeFor(sessionID, settings)
+    let lockReason: string | null = null
+    const globalReason = this.#pinLockReason(settings.pin, settings)
+    if (globalReason !== null) {
+      lockReason = `Global pin: ${globalReason}`
+    } else {
+      const sessionReason = this.#pinLockReason(this.#sessionPinFor(sessionID), settings)
+      if (sessionReason !== null) lockReason = `Session pin: ${sessionReason}`
+    }
+    const sets: AgentCatalogSet[] = settings.sets
+      .filter((set) => set.agentSelectable && set.models.length > 0)
+      .map((set) => ({
+        id: set.id,
+        label: set.label,
+        description: set.description,
+        models: set.models,
+        isDefault: settings.defaultSetId === set.id,
+        usable: true,
+      }))
+    return { mode, locked: lockReason !== null, lockReason, sets }
   }
 
-  /** The session's route request, or `null` when it follows the routing ladder. */
-  async getRouteRequest(sessionID: string): Promise<RouteRef | null> {
+  /**
+   * Record one agent-chosen model set for the next safe boundary. One-shot
+   * and in-memory only; a later valid call for the same owner and target
+   * replaces the earlier one. Active mode only, unlocked only, usable
+   * agent-selectable set only. Never throws.
+   */
+  async noteAgentSelection(
+    sessionID: string,
+    setId: string,
+    target: AgentSelectionTarget = "self",
+  ): Promise<AgentSelectionResult> {
+    try {
+      const settings = await this.#ensureSettings()
+      await this.#sessionPins.flush()
+      const mode = this.#modeFor(sessionID, settings)
+      if (mode !== "active") {
+        return {
+          accepted: false,
+          message:
+            mode === "off"
+              ? "Adaptive is off for this session; no set was recorded."
+              : "Adaptive is observing this session; no set was recorded.",
+        }
+      }
+      const globalReason = this.#pinLockReason(settings.pin, settings)
+      if (globalReason !== null) {
+        return {
+          accepted: false,
+          message: `Global pin locks the set choice (${globalReason}); no set was recorded.`,
+        }
+      }
+      const sessionReason = this.#pinLockReason(this.#sessionPinFor(sessionID), settings)
+      if (sessionReason !== null) {
+        return {
+          accepted: false,
+          message: `This session is pinned (${sessionReason}); no set was recorded.`,
+        }
+      }
+      const set = settings.sets.find((entry) => entry.id === setId)
+      if (set === undefined) {
+        return {
+          accepted: false,
+          message: `Model set ${JSON.stringify(setId)} does not exist; no set was recorded.`,
+        }
+      }
+      if (!set.agentSelectable) {
+        return {
+          accepted: false,
+          message: `Model set "${set.label}" is pin-only; the agent cannot choose it.`,
+        }
+      }
+      if (set.models.length === 0) {
+        return {
+          accepted: false,
+          message: `Model set "${set.label}" has no models; add one before choosing it.`,
+        }
+      }
+      setBounded(
+        this.#agentSelections,
+        agentSelectionKey(sessionID, target),
+        { sessionID, target, setId: set.id },
+        Supervisor.MAX_AGENT_SELECTIONS,
+      )
+      return {
+        accepted: true,
+        message:
+          target === "self"
+            ? `Recorded one-shot selection of set "${set.label}" for your next work unit.`
+            : `Recorded one-shot selection of set "${set.label}" for your next child session.`,
+      }
+    } catch (error) {
+      logFailOpen("agent-selection", error)
+      return { accepted: false, message: "The model set selection could not be recorded." }
+    }
+  }
+
+  /** The session's own sticky pin, or off when it follows ancestors/global. */
+  async getSessionPin(sessionID: string): Promise<Pin> {
     await this.#ready
     await this.#refreshSteering()
     // A fire-and-forget note may still be in the queue: flush before reading.
-    await this.#routeRequests.flush()
-    return this.#routeRequests.get(sessionID)
+    await this.#sessionPins.flush()
+    return this.#sessionPins.get(sessionID)
   }
 
   /**
-   * Set or clear the session's sticky route request (the user control
-   * surface). A non-null route persists like a session-mode override; `null`
-   * clears it. Either way the user's explicit steering clears a pending agent
-   * one-shot.
+   * Set or clear the session's sticky pin (the user control surface). A
+   * non-off pin persists like a session-mode override; `off` clears it.
+   * Either way explicit user steering clears pending agent one-shots and
+   * manual-pick suppression.
    */
-  async setRouteRequest(sessionID: string, route: RouteRef | null): Promise<void> {
+  async setSessionPin(sessionID: string, pin: Pin): Promise<void> {
     await this.#ready
-    await this.#options.ledger.steeringOperation(() => this.#routeRequests.set(sessionID, route))
+    await this.#options.ledger.steeringOperation(() => this.#sessionPins.set(sessionID, pin))
     this.#options.ledger.noteSteeringWrite()
-    this.#agentTierRequests.delete(sessionID)
+    this.#clearAgentSelectionsFor(sessionID)
     // Steering through the control surface is the user asking Adaptive back.
     this.#manualSelections.delete(sessionID)
   }
@@ -898,6 +982,11 @@ export class Supervisor {
   // ---------- state API for the control surfaces (ADP-033/034/036) ----------
 
   /** Current settings (awaits the constructor load). */
+  /** Dynamic model catalog for control surfaces (GUI add-model search). */
+  async models(): Promise<readonly ModelSummary[]> {
+    return listModelSummaries(this.#options.model)
+  }
+
   async settings(): Promise<Settings> {
     return this.#ensureSettings()
   }
@@ -962,10 +1051,9 @@ export class Supervisor {
     try {
       const settings = await this.#ensureSettings()
       const inventory = await listCandidates(this.#options.model)
-      const configured = [
-        ...TIERS.flatMap((tier) => settings.tiers[tier].map((ref) => ({ ref, scope: tier }))),
-        ...settings.sets.flatMap((set) => set.resources.map((ref) => ({ ref, scope: set.label }))),
-      ]
+      const configured = settings.sets.flatMap((set) =>
+        set.models.map((ref) => ({ ref, scope: set.label })),
+      )
       for (const { ref, scope } of configured) {
         const candidate = inventory.find(
           (model) =>
@@ -978,7 +1066,7 @@ export class Supervisor {
           checks.push({
             state: "error",
             message: `${label}: model unavailable`,
-            action: "Connect its provider or replace it in /adaptive → Models.",
+            action: "Connect its provider or replace it in /adaptive → Model sets.",
           })
         } else if (candidate.capabilities?.tools !== true) {
           checks.push({
@@ -1006,9 +1094,16 @@ export class Supervisor {
       // (ADP-028): manual-selection suppression and pending agent one-shots
       // lift for every session.
       this.#manualSelections.clear()
-      this.#agentTierRequests.clear()
+      this.#clearAllAgentSelections()
     }
-    // Mode and tier changes move which parked work is due and when.
+    if (
+      result.ok &&
+      (patch.pin !== undefined || patch.defaultSetId !== undefined || patch.sets !== undefined)
+    ) {
+      // Pin/set/default changes invalidate choices made against the old sets.
+      this.#clearAllAgentSelections()
+    }
+    // Mode and set changes move which parked work is due and when.
     if (result.ok) await this.#rearmWake()
     return result
   }
@@ -1031,7 +1126,7 @@ export class Supervisor {
     this.#options.ledger.noteSteeringWrite()
     // A mode change is the user steering Adaptive explicitly (ADP-028).
     this.#manualSelections.delete(sessionID)
-    this.#agentTierRequests.delete(sessionID)
+    this.#clearAgentSelectionsFor(sessionID)
     await this.#rearmWake()
   }
 
@@ -1076,9 +1171,15 @@ export class Supervisor {
       held: parked
         .filter((record) => !this.#wakeable(record, settings))
         .map((record) => ({ sessionID: record.sessionID, route: record.route })),
-      // A request naming a deleted set keeps steering its session, so the
-      // status table and doctor must show the set as missing too.
-      requestedRoutes: this.#routeRequests.snapshot().map((record) => record.route),
+      // A pin naming a deleted set keeps steering its session, so the status
+      // table and doctor must show the set as missing too.
+      requestedRoutes: [
+        ...(settings.pin.kind === "set" ? [{ kind: "set" as const, id: settings.pin.setId }] : []),
+        ...this.#sessionPins.snapshot().flatMap((record) => {
+          const pin = record.pin
+          return pin.kind === "set" ? [{ kind: "set" as const, id: pin.setId }] : []
+        }),
+      ],
       receipts: this.#receipts.snapshot().length,
     })
   }
@@ -1102,14 +1203,11 @@ export class Supervisor {
     const records = this.#healthRecords.snapshot().map((record) => sweepRecord(record, now))
     const recordsByID = new Map(records.map((record) => [resourceKeyID(record.key), record]))
     // Capacity readings are gathered per configured ref (mirroring the health
-    // input shape) so buildStatus stays a pure function of its inputs. Manual
-    // sets are configured routes too: without their readings a parked set
-    // could not show `resumeAt` or used percentage (ADP-066).
+    // input shape) so buildStatus stays a pure function of its inputs. Every
+    // model set is a configured route too: without readings a parked set could
+    // not show `resumeAt` or used percentage (ADP-066/069).
     const capacity: Record<string, CapacityReading | null> = {}
-    const configuredRefs = [
-      ...TIERS.flatMap((tier) => settings.tiers[tier]),
-      ...settings.sets.flatMap((set) => set.resources),
-    ]
+    const configuredRefs = settings.sets.flatMap((set) => set.models)
     for (const ref of configuredRefs) {
       const chainIDs = new Set(resourceChain(refKey(ref)).map(resourceKeyID))
       const candidates = this.#capacityStore
@@ -1136,25 +1234,6 @@ export class Supervisor {
   }
 
   // ---------- dispatch ----------
-
-  /**
-   * Records the agent a session runs under (ADP-002 role-hint routing). A
-   * child session's agent is selected before its first unit starts, so the
-   * `agent-selected` report must land ahead of the execution-started
-   * admission — otherwise the child's first unit is admitted on the default
-   * tier instead of its role's tier.
-   */
-  #noteAgent(sessionID: string, agent: string): void {
-    if (!this.#agents.has(sessionID) && this.#agents.size >= Supervisor.MAX_AGENT_HINTS) {
-      // The guard above ensures the map is at its cap (>= 1 entries),
-      // so the first key always exists; the assertion avoids a branch
-      // the coverage gate would reject as unreachable.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      const oldest = this.#agents.keys().next().value!
-      this.#agents.delete(oldest)
-    }
-    this.#agents.set(sessionID, agent)
-  }
 
   /**
    * Remember which orchestrator owns a child session, and install the standing
@@ -1189,6 +1268,22 @@ export class Supervisor {
     }
     void narration.instruct(parentID).catch((error: unknown) => {
       logFailOpen("parent-narration", error)
+    })
+  }
+
+  /**
+   * Install the standing model-set note once per session (ADP-055). OFF is
+   * inert; failures are logged and never block the prompt.
+   */
+  #noteModelSetInstructions(sessionID: string, settings: Settings): void {
+    const instructions = this.#options.instructions
+    if (instructions === undefined) return
+    if (this.#modeFor(sessionID, settings) === "off") return
+    if (this.#instructedModelSets.has(sessionID)) return
+    if (this.#instructedModelSets.size >= Supervisor.MAX_AGENT_HINTS) return
+    this.#instructedModelSets.add(sessionID)
+    void instructions.modelSets(sessionID).catch((error: unknown) => {
+      logFailOpen("model-set-instructions", error)
     })
   }
 
@@ -1243,7 +1338,6 @@ export class Supervisor {
     switch (report.kind) {
       case "agent-selected":
         this.#noteParent(report.sessionID, report.parentID)
-        this.#noteAgent(report.sessionID, report.agent)
         return
       case "execution-started":
         await this.#onExecutionStarted(report, settings)
@@ -1282,9 +1376,6 @@ export class Supervisor {
         return
       }
       case "model-request":
-        if (report.agent !== undefined) {
-          this.#noteAgent(report.sessionID, report.agent)
-        }
         // Every request kind is kept: a compaction failure must be laid at
         // the compaction model's door, not the routed unit's (see
         // #failedModel).
@@ -1363,9 +1454,9 @@ export class Supervisor {
       return
     }
     if (own || foreign !== undefined) {
-      // An owned continuation (retry recovery, escalation, parked resume)
-      // already owns this unit's routing: re-arm the admission marker from
-      // the continuation's route intent so execution-started skips a fresh
+      // An owned continuation (retry recovery, parked resume) already owns
+      // this unit's routing: re-arm the admission marker from the
+      // continuation's route intent so execution-started skips a fresh
       // (continuation-unaware) admission.
       const route = own ? this.#continuationRoutes.get(sessionID) : foreign?.route
       if (foreign?.cycles !== undefined) this.#resumeCycles.set(sessionID, foreign.cycles)
@@ -1385,11 +1476,10 @@ export class Supervisor {
     // this admission re-routes from scratch.
     this.#continuationRoutes.delete(sessionID)
     this.#promptAdmission.delete(sessionID)
-    this.#escalations.delete(sessionID)
     this.#terminalRecoveriesRemaining.delete(sessionID)
-    // Consume the agent's one-shot declaration before takeover clears it: this
+    // Consume the agent's one-shot selection before takeover clears it: this
     // fresh prompt is the boundary it was recorded for.
-    const agentTier = this.#takeAgentTierRequest(sessionID)
+    const selection = this.#takeAgentSelectionCandidate(sessionID)
     await this.#takeOver(sessionID)
     // A pending probe ticket from an earlier prompt admission (or a failed
     // recovery) can only be carried by the unit the ORIGINAL prompt opens;
@@ -1414,7 +1504,7 @@ export class Supervisor {
     }
     let probeTicket: ProbeTicket | undefined
     try {
-      const admission = await this.#admit(settings, sessionID, undefined, agentTier)
+      const admission = await this.#admit(settings, sessionID, undefined, selection ?? null)
       probeTicket = admission.probeTicket
       const wrapped = schedulerForMode(admission.decision, mode)
       if (wrapped.kind === "apply") {
@@ -1481,7 +1571,7 @@ export class Supervisor {
     // per-unit bookkeeping (veto budget) too.
     this.#afterUnitClose(opened)
     // The prompt hook already admitted and applied for this unit — carry the
-    // route into escalation context and skip re-routing.
+    // route into recovery context and skip re-routing.
     if (localAdmission !== undefined) {
       this.#promptAdmission.delete(report.sessionID)
       this.#continuationRoutes.delete(report.sessionID)
@@ -1534,41 +1624,54 @@ export class Supervisor {
     settings: Settings,
     sessionID: string,
     requiredRoute?: RouteRef,
-    agentTier?: TierName,
+    preselectedSetId?: string | null,
   ): Promise<{
     routing: RoutingDecision
     decision: ReturnType<typeof admit>
     probeTicket?: ProbeTicket
   }> {
-    // The user's sticky route request outranks the agent's one-shot request
-    // and the role hints but stays below the pin (ADP-002 ladder). A recovery
-    // or continuation outranks both: it re-admits the route it was parked on.
-    await this.#routeRequests.flush()
-    let request: RouteRequest | undefined
-    if (requiredRoute !== undefined) {
-      request = { route: requiredRoute, via: "recovery" }
-    } else {
-      const sticky = this.#routeRequestFor(sessionID)
-      if (sticky !== null) {
-        request = { route: sticky, via: "session-setting" }
-      } else if (agentTier !== undefined) {
-        request = { route: { kind: "tier", tier: agentTier }, via: "agent-tool" }
+    // Explicit pins win over everything; a pending agent one-shot sits below
+    // them and above the default set. A recovery/continuation route re-admits
+    // the set it was parked on unless a pin overrides it.
+    await this.#sessionPins.flush()
+    const picked =
+      preselectedSetId === undefined
+        ? this.#takeAgentSelectionCandidate(sessionID)
+        : preselectedSetId
+    const globalPin = settings.pin
+    const sessionPin = this.#sessionPinFor(sessionID)
+    let agentSelection: { readonly setId: string } | undefined
+    if (
+      picked !== null &&
+      picked !== undefined &&
+      globalPin.kind === "off" &&
+      sessionPin.kind === "off"
+    ) {
+      const chosen = settings.sets.find((set) => set.id === picked)
+      if (chosen?.agentSelectable && chosen.models.length > 0) {
+        agentSelection = { setId: chosen.id }
       }
     }
-    const routing = resolveRouting({
-      ...(settings.pin !== null ? { pin: settings.pin } : {}),
-      ...(request !== undefined ? { routeRequest: request } : {}),
-      // The agent-role hint is the session's last observed agent — the host
-      // reports it on every model request (ADP-002 level 3).
-      ...(this.#agents.has(sessionID) ? { agent: this.#agents.get(sessionID) } : {}),
-      agentTiers: settings.agentTiers,
-      configuredTiers: configuredTiers(settings),
-      configuredSets: configuredSets(settings),
-    })
+    let routing: RoutingDecision
+    if (
+      agentSelection === undefined &&
+      requiredRoute !== undefined &&
+      globalPin.kind === "off" &&
+      sessionPin.kind === "off"
+    ) {
+      routing = { kind: "set", id: requiredRoute.id, source: "default" }
+    } else {
+      routing = resolveRouting({
+        globalPin,
+        ...(sessionPin.kind === "off" ? {} : { sessionPin }),
+        ...(agentSelection !== undefined ? { agentSelection } : {}),
+        sets: settings.sets,
+        defaultSetId: settings.defaultSetId,
+      })
+    }
     // Only a routed decision has resources to walk; a defer keeps OpenCode's
     // choice and assesses nothing.
-    const candidates =
-      routing.kind === "tier" || routing.kind === "set" ? routeResources(settings, routing) : []
+    const candidates = routing.kind === "set" ? routeResources(settings, routing) : []
     const inventory = await listCandidates(this.#options.model)
     // Capacity sensors are pull-based: refresh before assessing so the
     // admission decision sees current readings.
@@ -1578,8 +1681,8 @@ export class Supervisor {
     // Tickets issued by this assessment sweep (see the release below).
     const issued: ProbeTicket[] = []
     // Only the routed candidates are assessed: assess flips a due breaker to
-    // half_open, and admitting a quick unit has no business touching an
-    // advanced-tier resource's breaker.
+    // half_open, and admitting one set's unit has no business touching
+    // another set's resource breaker.
     const routed = routing.kind === "pin" ? [routing.model] : candidates
     for (const ref of routed) {
       const mapKey = schedulerHealthKey(ref)
@@ -1628,10 +1731,10 @@ export class Supervisor {
     if (!this.#options.ledger.claimUnitAdmission(unit.sessionID, unit.id, this.#options.clock())) {
       return
     }
-    // A pending agent request belongs to this boundary even when the user's
+    // A pending agent selection belongs to this boundary even when the user's
     // own steering suppresses the re-route: consume it either way so it cannot
     // surface later against an unrelated unit.
-    const agentTier = this.#takeAgentTierRequest(unit.sessionID)
+    const selection = this.#takeAgentSelectionCandidate(unit.sessionID)
     if (this.#manualSuppressionHolds(unit.sessionID, settings)) {
       // ADP-028: the session runs on the user's own pick (yielded to health
       // if the picked resource is quarantined) — no re-route.
@@ -1646,11 +1749,11 @@ export class Supervisor {
       settings,
       unit.sessionID,
       undefined,
-      agentTier,
+      selection ?? null,
     )
-    // The route the unit was admitted under is escalation context (ADP-015);
-    // recorded for every routed outcome (including a defer, which still names
-    // the route it could not honor).
+    // The route the unit was admitted under is recovery context; recorded
+    // for every routed outcome (including a defer, which still names the
+    // route it could not honor).
     const admittedRoute = routingRoute(routing)
     if (admittedRoute !== undefined) this.#admissionRoutes.set(unit.id, admittedRoute)
     const wrapped = schedulerForMode(decision, mode)
@@ -1761,12 +1864,6 @@ export class Supervisor {
     const unitID = unit?.id
     // The route is read before the close clears the per-unit maps.
     const admissionRoute = unitID !== undefined ? this.#admissionRoutes.get(unitID) : undefined
-    // Escalation is a capability ladder move; a manual set has no rung, so a
-    // unit admitted on a set never escalates (ADP-066).
-    const admissionTier = admissionRoute?.kind === "tier" ? admissionRoute.tier : undefined
-    const escalationUsed = this.#escalations.get(report.sessionID) ?? 0
-    // Tool evidence is captured pre-close like the other per-unit maps.
-    const toolEvidence = unitID !== undefined ? (this.#escalationEvidence.get(unitID) ?? []) : []
     const probeTicket = this.#takeProbeTicket(unitID)
     // A vetoed continuation unit's failure is an echo: its own veto owns the
     // next continuation.
@@ -1825,11 +1922,13 @@ export class Supervisor {
     }
     // Quota, rate-limit and definitive auth evidence quarantines the failing
     // resource, so a terminal failure the host will not retry (billing limits
-    // and expired credentials never are) can continue on another rung of the
-    // same tier. Transient failures stay with the host's native retry: they do
+    // and expired credentials never are) can continue on another model of the
+    // same set. Transient failures stay with the host's native retry: they do
     // not quarantine the resource, so admission could hand back the model that
     // just failed. Non-definitive auth text only feeds the breaker, which does
-    // not exclude the resource either.
+    // not exclude the resource either. Capability failures never escalate:
+    // they simply attach their outcome and leave same-set recovery to the
+    // retry hook.
     if (
       unit !== undefined &&
       model !== undefined &&
@@ -1838,26 +1937,13 @@ export class Supervisor {
         (classification.category === "auth_failure" && classification.definitive))
     ) {
       await this.#recoverTerminalAvailability(unit, admissionRoute, continuation, settings)
-      return
     }
-    await this.#escalateOnFailure(
-      report,
-      unitID,
-      model,
-      classification,
-      admissionRoute,
-      admissionTier,
-      escalationUsed,
-      toolEvidence,
-      continuation,
-      settings,
-    )
   }
 
   /**
    * Continue a unit whose resource was quarantined by availability evidence
    * the host does not retry itself (ADP-061 parity with the Pi host): admit
-   * the next usable rung of the SAME tier, then continue from durable session
+   * the next usable model of the SAME set, then continue from durable session
    * state. OBSERVE computes the identical admission; the per-task budget is
    * finite so a quarantined ladder cannot loop.
    */
@@ -1937,13 +2023,11 @@ export class Supervisor {
       }
       await this.#recordReceipt({ sessionID, route, decision })
       if (decision.kind !== "apply") {
-        // A set that was deleted while its unit was still active resolves to
-        // defer, not park. The unit's work is still durable, so hold it on the
-        // old route like any deleted set instead of dropping the continuation
-        // (ADP-066: never lose durable work).
-        const missingSet = decision.kind === "defer" && route?.kind === "set"
-        if ((decision.kind === "park" || missingSet) && route !== undefined) {
-          await this.#parkUnit(unit.id, sessionID, route, "availability exhausted")
+        // A set deleted while its unit was active has no candidates, so the
+        // admission parks on the old route: hold the durable work instead of
+        // dropping the continuation (ADP-066: never lose durable work).
+        if (decision.kind === "park" && route !== undefined) {
+          await this.#parkUnit(unit.id, sessionID, route, "availability exhausted", decision.reason)
         }
         return
       }
@@ -1976,176 +2060,6 @@ export class Supervisor {
     } finally {
       if (!handedOff) this.#releaseRecovery(sessionID, claim)
     }
-  }
-
-  /**
-   * Escalation targets must be usable: the scheduler contract hands
-   * planEscalation "already gated" resources, so the wiring filters the next
-   * tier's configured refs to candidates that exist in the inventory, pass
-   * the compatibility gate, are not health-blocked, and differ from the
-   * model that just failed. Evaluated WITHOUT probe admission (evaluate,
-   * not assess) — gating an escalation must never flip a breaker or strand
-   * an unowned ticket.
-   */
-  async #eligibleEscalationTargets(
-    refs: readonly ModelRef[],
-    failed: ModelRef,
-  ): Promise<ModelRef[]> {
-    let inventory: readonly CandidateModel[]
-    try {
-      inventory = await listCandidates(this.#options.model)
-    } catch (error) {
-      // No inventory means no verifiable target: escalating would switch
-      // blind, so the budget is kept instead of burned.
-      logFailOpen("escalation", error)
-      return []
-    }
-    const eligible: ModelRef[] = []
-    // Compared by resource key: the host reports base-model calls as variant
-    // "default", which is the same resource as the bare tier entry.
-    const failedID = resourceKeyID(refKey(failed))
-    for (const ref of refs) {
-      if (resourceKeyID(refKey(ref)) === failedID) continue
-      const candidate = inventory.find((entry) => sameModelRef(candidateRef(entry), ref))
-      if (candidate === undefined) continue
-      if (!checkCompatibility(candidate, {} satisfies Demand).compatible) continue
-      if (this.#health.evaluate(refKey(ref)).kind !== "available") continue
-      eligible.push(ref)
-    }
-    return eligible
-  }
-
-  /**
-   * Escalation on a terminally failed unit (ADP-015..017): structured
-   * capability evidence only, same-model variant first then next tier,
-   * finite budget. Control continues the interrupted work on the escalated
-   * resource; Observe records the identical decision; defer receipts stand.
-   */
-  async #escalateOnFailure(
-    report: EventReport & { kind: "execution-failed" },
-    unitID: string | undefined,
-    model: ModelRef | undefined,
-    classification: FailureClassification,
-    admissionRoute: RouteRef | undefined,
-    admissionTier: TierName | undefined,
-    escalationUsed: number,
-    toolEvidence: readonly EscalationEvidence[],
-    continuation: boolean,
-    settings: Settings,
-  ): Promise<void> {
-    if (
-      unitID === undefined ||
-      model === undefined ||
-      admissionTier === undefined ||
-      !CAPABILITY_FAILURE_CATEGORIES.includes(classification.category)
-    ) {
-      return
-    }
-    const mode = this.#modeFor(report.sessionID, settings)
-    if (mode === "active") {
-      // Claim before the target scan awaits, for the same reason the retry
-      // path does: a concurrent veto/quota recovery or another plugin instance
-      // could otherwise start its own continuation before the pending marker
-      // exists. A pending chain owns the session: record nothing and start
-      // nothing. The continuation carries the next outcome, and a persistent
-      // capability failure re-escalates at the next safe boundary within
-      // budget — the budget must not be spent on a skipped escalation.
-      const claim = this.#claimRecovery(report.sessionID, continuation)
-      if (claim === undefined) return
-      let handedOff = false
-      try {
-        const { wrapped } = await this.#planEscalationFailure(
-          model,
-          classification,
-          admissionTier,
-          escalationUsed,
-          toolEvidence,
-          settings,
-          mode,
-        )
-        if (wrapped.kind === "escalate") {
-          this.#escalations.set(report.sessionID, escalationUsed + 1)
-          // Recorded unit-less on purpose: the receipt describes the
-          // CONTINUATION decision, so the continuation unit adopts it and its
-          // outcome attaches here (the failed unit's own outcome attaches to
-          // its apply receipt).
-          // Escalation always lands on a capability tier (a set has no rung),
-          // so the receipt and the continuation carry a tier route.
-          const escalated: RouteRef = { kind: "tier", tier: wrapped.tier }
-          await this.#recordReceipt({
-            sessionID: report.sessionID,
-            route: escalated,
-            decision: wrapped,
-          })
-          handedOff = true
-          // Continue the interrupted work on the escalated resource; the unit
-          // is terminally failed, so an ops failure is only logged (never
-          // parked).
-          try {
-            await this.#ownRecovery(
-              report.sessionID,
-              wrapped.target,
-              escalated,
-              () => this.#modeFor(report.sessionID, settings) !== "off",
-              claim,
-            )
-          } catch (error) {
-            if (!(error instanceof RecoveryAbortedError)) logFailOpen("escalation-ops", error)
-          }
-          return
-        }
-        await this.#recordReceipt({
-          sessionID: report.sessionID,
-          route: admissionRoute,
-          decision: wrapped,
-        })
-      } finally {
-        if (!handedOff) this.#releaseRecovery(report.sessionID, claim)
-      }
-      return
-    }
-    // OBSERVE records the identical decision; OFF records its defer. Neither
-    // may continue the work.
-    const { plan, wrapped } = await this.#planEscalationFailure(
-      model,
-      classification,
-      admissionTier,
-      escalationUsed,
-      toolEvidence,
-      settings,
-      mode,
-    )
-    await this.#recordReceipt({
-      sessionID: report.sessionID,
-      route: plan.kind === "escalate" ? { kind: "tier", tier: plan.tier } : admissionRoute,
-      decision: wrapped,
-    })
-  }
-
-  async #planEscalationFailure(
-    model: ModelRef,
-    classification: FailureClassification,
-    admissionTier: TierName,
-    escalationUsed: number,
-    toolEvidence: readonly EscalationEvidence[],
-    settings: Settings,
-    mode: OperatingMode,
-  ) {
-    const next = nextTier(admissionTier)
-    const evidence: EscalationEvidence[] = [
-      ...toolEvidence,
-      { kind: "repeated-failure", detail: classification.category },
-    ]
-    const nextResources = next !== undefined ? settings.tiers[next] : []
-    const eligible = await this.#eligibleEscalationTargets(nextResources, model)
-    const plan = planEscalation({
-      currentModel: model,
-      currentTier: admissionTier,
-      nextTierResources: eligible,
-      evidence,
-      budget: { used: escalationUsed, max: MAX_ESCALATIONS_PER_TASK },
-    })
-    return { plan, wrapped: schedulerForMode(plan, mode) }
   }
 
   async #onExecutionInterrupted(
@@ -2272,7 +2186,6 @@ export class Supervisor {
       this.#vetoes.delete(unitID)
       this.#continuationUnits.delete(unitID)
       this.#admissionRoutes.delete(unitID)
-      this.#escalationEvidence.delete(unitID)
       const leftover = this.#probeTickets.get(unitID)
       if (leftover !== undefined) {
         // The explicit outcome reporters take their ticket before this
@@ -2293,7 +2206,7 @@ export class Supervisor {
       // keeps the wipe out of an in-flight continuation's mark window (its
       // own close events are pumped concurrently with the mark).
       const sid = closed.unit.sessionID
-      // A continuation tier intent pins the marker: the failed unit's close
+      // A continuation route intent pins the marker: the failed unit's close
       // event can arrive after the continuation's prompt hook set it, and
       // wiping then would re-route the continuation unit.
       if ((this.#continuationsInFlight.get(sid) ?? 0) === 0 && !this.#continuationRoutes.has(sid)) {
@@ -2408,11 +2321,12 @@ export class Supervisor {
       let probeTicket: ProbeTicket | undefined
       let admission: ReturnType<typeof admit> | undefined
       try {
+        const admittedRoute = unitID === undefined ? undefined : this.#admissionRoutes.get(unitID)
         const {
           routing,
           decision,
           probeTicket: ticket,
-        } = await this.#admit(settings, input.sessionID)
+        } = await this.#admit(settings, input.sessionID, admittedRoute)
         recoveryRoute = routingRoute(routing)
         if (decision.kind === "apply") {
           admission = decision
@@ -2525,7 +2439,7 @@ export class Supervisor {
    * Owned horizontal recovery: settle → switch → continue from session
    * state. `route` is the continuation unit's route — recorded so the
    * continuation's prompt hook re-arms the admission marker (the unit must
-   * not be re-routed: that would discard the recovery/escalation decision).
+   * not be re-routed: that would discard the recovery decision).
    */
   #ownRecovery(
     sessionID: string,
@@ -2828,13 +2742,15 @@ export class Supervisor {
     // pruned here (its per-session steering is worthless once the session is
     // gone), in the same sweep that clears the other per-session maps.
     const overrideIDs = this.#sessionModes.snapshot().map((record) => record.sessionID)
-    const routeRequestIDs = this.#routeRequests.snapshot().map((record) => record.sessionID)
-    const agentTierIDs = [...this.#agentTierRequests.keys()]
+    const sessionPinIDs = this.#sessionPins.snapshot().map((record) => record.sessionID)
+    const agentSelectionIDs = [
+      ...new Set([...this.#agentSelections.values()].map((entry) => entry.sessionID)),
+    ]
     if (
       records.length === 0 &&
       overrideIDs.length === 0 &&
-      routeRequestIDs.length === 0 &&
-      agentTierIDs.length === 0
+      sessionPinIDs.length === 0 &&
+      agentSelectionIDs.length === 0
     ) {
       return false
     }
@@ -2846,13 +2762,13 @@ export class Supervisor {
         .filter((sessionID) => this.#modeFor(sessionID, settings) !== "off"),
     )
     const alive = new Map<string, boolean>()
-    for (const sessionID of new Set([...supervised, ...overrideIDs, ...agentTierIDs])) {
+    for (const sessionID of new Set([
+      ...supervised,
+      ...overrideIDs,
+      ...sessionPinIDs,
+      ...agentSelectionIDs,
+    ])) {
       alive.set(sessionID, await this.#isSessionAlive(sessionID))
-    }
-    // Tier-request holders join the alive sweep too: a dead session's sticky
-    // tier request dies with its session, like the other per-session maps.
-    for (const sessionID of routeRequestIDs) {
-      if (!alive.has(sessionID)) alive.set(sessionID, await this.#isSessionAlive(sessionID))
     }
     const plan = selectResumable(records, {
       routeConfigured: (route) => routeResources(settings, route).length > 0,
@@ -2862,26 +2778,21 @@ export class Supervisor {
       if (this.#modeFor(dropped.sessionID, settings) === "off") continue
       await this.#dropParked(dropped)
     }
-    // Tier requests die with their session, like the other per-session maps.
+    // Session pins die with their session, like the other per-session maps.
     // The fire-and-forget note means the queue may still hold writes; the
     // serialized set applies after them. A write failure just leaves the
     // record (fail-open — it will die with the session on the next sweep).
-    for (const sessionID of routeRequestIDs) {
+    for (const sessionID of sessionPinIDs) {
       if (alive.get(sessionID) === false) {
         try {
           await this.#options.ledger.steeringOperation(() =>
-            this.#routeRequests.set(sessionID, null),
+            this.#sessionPins.set(sessionID, PIN_OFF),
           )
           this.#options.ledger.noteSteeringWrite()
         } catch (error) {
-          logFailOpen("route-requests", error)
+          logFailOpen("session-pins", error)
         }
       }
-    }
-    // Pending agent one-shots are in-memory only; a dead session's request is
-    // simply dropped here.
-    for (const sessionID of agentTierIDs) {
-      if (alive.get(sessionID) === false) this.#agentTierRequests.delete(sessionID)
     }
     // At most ONE continuation per session per sweep: prompting a session
     // with an active unit would supersede the user's in-flight episode (not
@@ -2910,9 +2821,9 @@ export class Supervisor {
         this.#promptAdmission.delete(sessionID)
         this.#lastRequests.delete(sessionID)
         this.#continuationPending.delete(sessionID)
-        this.#escalations.delete(sessionID)
         this.#terminalRecoveriesRemaining.delete(sessionID)
         this.#resumeCycles.delete(sessionID)
+        this.#clearAgentSelectionsFor(sessionID)
         this.#options.ledger.clearParked(sessionID)
         if (this.#sessionModes.get(sessionID) !== null) {
           try {
@@ -2954,7 +2865,7 @@ export class Supervisor {
     this.#resumeCycles.delete(sessionID)
     this.#goalResumePending.delete(sessionID)
     this.#lastRequests.delete(sessionID)
-    this.#agentTierRequests.delete(sessionID)
+    this.#clearAgentSelectionsFor(sessionID)
     const parkedHere = (): ParkedRecord[] =>
       this.#parked.list().filter((record) => record.sessionID === sessionID)
     // A session that never parked costs no storage read (OFF stays free).
@@ -2968,18 +2879,24 @@ export class Supervisor {
   }
 
   /**
-   * Parks a unit whose tier has no usable resource. A unit that was itself
+   * Parks a unit whose route has no usable resource. A unit that was itself
    * a resume carries the session's resume cycles, so repeated park → wake →
    * fail rounds exhaust MAX_PARKED_ATTEMPTS instead of looping.
    */
-  async #parkUnit(id: string, sessionID: string, route: RouteRef, detail: string): Promise<void> {
+  async #parkUnit(
+    id: string,
+    sessionID: string,
+    route: RouteRef,
+    detail: string,
+    reason: ParkReason = "all-blocked",
+  ): Promise<void> {
     const attempts = this.#resumeCycles.get(sessionID)
     if (
       await this.#storeParked({
         id,
         sessionID,
         route,
-        reason: "all-blocked",
+        reason,
         detail,
         parkedAt: this.#options.clock(),
         ...(attempts !== undefined ? { attempts } : {}),
@@ -3031,11 +2948,13 @@ export class Supervisor {
     // report's session's mode.
     const mode = this.#modeFor(record.sessionID, settings)
     let decision: ReturnType<typeof admit>
+    let receiptRoute: RouteRef | undefined
     let probeTicket: ProbeTicket | undefined
     try {
       const admission = await this.#admit(settings, record.sessionID, record.route)
       decision = admission.decision
       probeTicket = admission.probeTicket
+      receiptRoute = routingRoute(admission.routing)
     } catch (error) {
       logFailOpen("resume", error)
       return false
@@ -3078,7 +2997,7 @@ export class Supervisor {
       // The resume continuation is not re-admitted (owned continuation), so
       // the freshly routed admission is recorded here, unit-less; the unit
       // that opens next adopts it and carries the outcome.
-      await this.#recordReceipt({ sessionID: record.sessionID, route: record.route, decision })
+      await this.#recordReceipt({ sessionID: record.sessionID, route: receiptRoute, decision })
       // The wait is over from here on: if this delivery fails the record is
       // re-parked and the note is sent again (ADP-069).
       this.#settleParked(record.sessionID)
@@ -3102,10 +3021,10 @@ export class Supervisor {
 
   /**
    * Records why parked work stays parked. A wake that finds nothing changed
-   * adds no receipt: a tier with no stated recovery would otherwise log the
+   * adds no receipt: a route with no stated recovery would otherwise log the
    * same decision every few minutes.
    */
-  async #noteStillParked(record: ParkedRecord, decision: Receipt["decision"]): Promise<void> {
+  async #noteStillParked(record: ParkedRecord, decision: Decision): Promise<void> {
     // Read and write under the same process-wide lock: the duplicate-instance
     // copy is what the last sweep's "already recorded" check must see.
     await this.#mutateReceipts(async () => {
@@ -3200,8 +3119,8 @@ export class Supervisor {
       // error and exposes no typed status; only a definitive not-found
       // counts as dead. Anything else is treated as alive (fail open toward
       // keeping durable user state, ADP-031): a transient storage or host
-      // error must never prune parked work, mode overrides, or tier
-      // requests — the next sweep re-probes instead.
+      // error must never prune parked work, mode overrides, or session
+      // pins — the next sweep re-probes instead.
       return !/not found/i.test(String(error))
     }
   }
@@ -3318,12 +3237,12 @@ function routingRoute(routing: RoutingDecision): RouteRef | undefined {
   switch (routing.kind) {
     case "pin":
       return undefined
-    case "tier":
-      return { kind: "tier", tier: routing.tier }
     case "set":
       return { kind: "set", id: routing.id }
+    case "broken-pin":
+      return { kind: "set", id: routing.setId }
     case "defer":
-      return routing.route
+      return undefined
   }
 }
 
@@ -3339,30 +3258,21 @@ function closedUnitID(result: ApplyResult): string | undefined {
   }
 }
 
-/** ModelRef for a normalized candidate. */
-function candidateRef(candidate: {
-  providerID: string
-  modelID: string
-  variant?: string | undefined
-}): ModelRef {
-  return {
-    providerID: candidate.providerID,
-    id: candidate.modelID,
-    ...(candidate.variant !== undefined ? { variant: candidate.variant } : {}),
-  }
-}
-
 /**
- * When a parked record can resume: the earliest usable candidate its
- * resume admission would route to (a standing pin wins over the route).
+ * When a parked record can resume: the earliest usable model its resume
+ * admission would route to (an active global pin wins over the route).
  */
 function parkedResumeAt(
   record: ParkedRecord,
   settings: Settings,
   usableAt: (ref: ModelRef) => number | undefined,
 ): number | undefined {
-  const candidates = settings.pin !== null ? [settings.pin] : routeResources(settings, record.route)
-  return earliestUsable(candidates.map(usableAt))
+  const pin = settings.pin
+  let candidates: readonly ModelRef[]
+  if (pin.kind === "model") candidates = [pin.model]
+  else if (pin.kind === "set") candidates = routeResources(settings, { kind: "set", id: pin.setId })
+  else candidates = routeResources(settings, record.route)
+  return earliestUsable(candidates.map((ref) => usableAt(ref)))
 }
 
 /** ResourceKey for a model ref (no account level is observable in v1). */

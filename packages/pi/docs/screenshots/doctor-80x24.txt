@@ -1,24 +1,24 @@
- Warning: fd not found. Offline mode enabled, skipping download.                
+ Error: Adaptive unavailable: all-blocked. Check your model sets in /adaptive.  
+ If this looks like a pi bug, use /bug to send a report to the developers.      
 
-Adaptive · standard waiting · all models unavailable
-
- Parked: no available standard model                                            
- Resumes 02:03 PM · /adaptive resume tries now                                  
+ Parked: no available model in set standard                                     
+ Resumes 05:09 PM · /adaptive resume tries now                                  
  Send a message or pick a model to cancel.                                      
 Adaptive doctor
-0 to fix · 1 to check · 7 OK
+0 to fix · 2 to check · 6 OK
+CHECK Pi 1.12.0 is newer than last tested 1.5.0
+  If routing misbehaves, pick a normal model and report it.
 CHECK Custom request handler: adaptive-faux
   If this handler routes requests too, use one router. No conflict is assumed
   from a handler alone.
-OK Pi 1.5.0 (supported: ≥1.5.0 <2)
-OK Packed hosts tested up to 1.5.0
-OK All four Adaptive models registered
-OK Credentials configured for 4 tier models
+OK Pi 1.12.0 (supported: ≥1.5.0 <2)
+OK All Adaptive models registered
+OK Credentials configured for 4 models
 OK Shared storage writable; exclusive lock works
-OK Health: no resources limited
+OK Health: no models limited
 OK 1 parked task
-  Use /adaptive resume or /adaptive cancel in the waiting session.
+  Use /adaptive → Diagnostics → Parked work in the waiting session.
 ↑/↓ scroll · Enter or Esc back
 ~ (main)
 0.0%/0                                                           (adaptive) auto
-standard parked · resumes 02:03 PM
+standard parked · resumes 05:09 PM

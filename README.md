@@ -13,15 +13,20 @@ Completed tool calls are never repeated.
 
 ## Why it's different
 
-- **No classifier, no prompt sniffing.** Routing follows fixed rules over tier lists you
+- **No classifier, no prompt sniffing.** Routing follows fixed rules over model sets you
   own — not an extra LLM call that may misread the prompt.
-- **Pin a whole model set, not just one model.** Name an ordered list (for example
-  "Opus only") and give it to one session. It never auto-routes, never escalates, and
-  waits out quota on its own models; deleting it holds that work instead of rerouting it.
-- **Availability is not capability.** A 429 or a dead provider never silently moves work
-  to a stronger or weaker tier. Moving up requires real evidence, and it is budgeted.
+- **Model sets are the unit.** Each set has a name, description, ordered models and one
+  visibility choice: `Agent can choose` or `Pin only`. Empty sets are valid while setting
+  up but are not routable or pinnable.
+- **Pins always win.** Pin off, one exact model (no failover), or one model set (failover
+  and park/resume inside it) — globally or per session. A global pin overrides a session
+  pin without deleting it, and session pins inherit to descendants.
+- **Availability is not capability.** A 429, outage or exhausted set never silently moves
+  work to another set, and there is no automatic capability ladder. If output is poor,
+  you or the agent can explicitly choose another set for the next task.
 - **Fail-open by design.** If Adaptive itself malfunctions, your agent keeps working as it
-  would without it. No daemon, no telemetry: receipts and health stay on your machine.
+  would without it; an explicit broken set pin waits visibly instead of guessing. No
+  daemon, no telemetry: receipts and health stay on your machine.
 - **Observe before you trust.** New installs watch only: they record every decision they
   would have made, with the reason, and change nothing until you switch to `active`.
 
@@ -58,7 +63,7 @@ the plugin, and `/web-adaptive` works in its composer too. See the
 pi install npm:@coool/pi-adaptive
 ```
 
-Tier routing, durable park-and-resume, and evidence-backed escalation for
+Model-set routing, pins, and durable park-and-resume for
 [Pi](https://github.com/earendil-works/pi). See the [Pi guide](packages/pi/README.md).
 Needs Pi ≥ 1.5.0 < 2.
 
@@ -81,8 +86,10 @@ npm run release -- --dry-run      # safe version/changelog preview; no publicati
 ```
 
 Checks print a short verdict and retain full logs under `test-artifacts/run/`.
-`--skip e2e:tui` permits a partial verification, but its verdict explicitly records
-the skip; it is not a release-ready result.
+`npm run verify -- --all` includes the real OpenCode Desktop E2E gate (`e2e:desktop`);
+on macOS a missing Desktop app/bundle fails the release gate rather than silently
+skipping. `--skip <step>` permits a partial run, but its verdict explicitly records the
+skip; it is not a release-ready result.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), the [architecture](docs/ARCHITECTURE.md), the
 [monorepo migration plan](docs/plans/monorepo.md), and the

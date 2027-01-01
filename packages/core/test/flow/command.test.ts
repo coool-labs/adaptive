@@ -39,7 +39,7 @@ describe("adaptiveSubcommands", () => {
     expect(adaptiveSubcommands(undefined)).toEqual([
       "status",
       "why",
-      "tiers",
+      "sets",
       "observe on",
       "observe off",
     ])
@@ -51,7 +51,7 @@ describe("runAdaptiveCommand", () => {
     for (const [input, title] of [
       ["", "Adaptive (observe)"],
       ["  status ", "Adaptive (observe)"],
-      ["tiers", "Models"],
+      ["sets", "Model sets"],
     ] as const) {
       const host = scripted()
       await runAdaptiveCommand(host.env, input)
@@ -82,7 +82,7 @@ describe("runAdaptiveCommand", () => {
     const host = scripted()
     for (const input of ["resume", "cancel", "doctor", "health", "tools", "bogus"])
       await runAdaptiveCommand(host.env, input)
-    const hint = "Unknown adaptive command. Use: status, why, tiers, observe on, observe off."
+    const hint = "Unknown adaptive command. Use: status, why, sets, observe on, observe off."
     expect(host.toasts).toEqual(
       Array.from({ length: 6 }, () => ({ message: hint, variant: "error" })),
     )

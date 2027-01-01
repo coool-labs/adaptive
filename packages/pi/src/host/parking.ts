@@ -2,6 +2,8 @@ import type { ExtensionAPI, InputEvent, InputEventResult } from "@earendil-works
 import type { Api, Model } from "@earendil-works/pi-ai"
 import { CONTINUATION_PROMPT } from "@coool/adaptive-core/execution/continuation/prompts"
 import { logFailOpen } from "@coool/adaptive-core/log"
+import type { SetRoute } from "@coool/adaptive-core/routing/set-policy/types"
+import type { ParkReason } from "@coool/adaptive-core/routing/scheduler/types"
 import {
   cancelPark,
   claimPark,
@@ -96,11 +98,11 @@ export function parkingHandlers(
       cancelPark(sources.parking.file, session)
     )
   }
-  const noteResume = async (owned: number, tier: RoutePlan["tier"]): Promise<void> => {
+  const noteResume = async (owned: number, route: SetRoute): Promise<void> => {
     try {
       const { verbosity } = await readPreferences(sources.preferences)
       if (owned !== generation || verbosity === "quiet") return
-      appendNote(pi, { version: 1, text: `${tier} resumed · retrying parked work` })
+      appendNote(pi, { version: 1, text: `set ${route.id} resumed · retrying parked work` })
     } catch (error) {
       logFailOpen("notes", error)
     }
@@ -136,8 +138,7 @@ export function parkingHandlers(
           details: {
             task: saved.state.task,
             token: record.token,
-            tier: record.tier,
-            escalations: saved.state.escalations,
+            route: record.route,
             restarts: saved.state.restarts,
             wakes: record.wakes,
             wakeToken: record.token,
@@ -147,12 +148,12 @@ export function parkingHandlers(
         { triggerTurn: true },
       )
     }
-    await noteResume(owned, record.tier)
+    await noteResume(owned, record.route)
     return true
   }
   const arm = (ctx: RouteContext, record: Parked, saved: Payload) => {
     card(ctx, record)
-    if (record.wakes >= MAX_WAKES) return
+    if (record.reason === "broken-pin" || record.wakes >= MAX_WAKES) return
     const owned = generation
     disarm = sources.parking.timer(
       () => {
@@ -168,13 +169,21 @@ export function parkingHandlers(
       Math.max(0, Math.min(1_800_000, record.due - sources.parking.clock())),
     )
   }
-  const persist = async (ctx: RouteContext, state: TaskState, due: number, input?: Input) => {
+  const persist = async (
+    ctx: RouteContext,
+    state: TaskState,
+    route: SetRoute,
+    due: number,
+    reason: ParkReason,
+    input?: Input,
+  ) => {
     const session = ctx.sessionManager.getSessionId?.()
     if (session === undefined) throw new Error("Adaptive parked: session id missing")
     const record: Parked = {
       session,
       token: sources.newId(),
-      tier: state.tier,
+      route,
+      reason,
       due,
       wakes: state.wakes ?? 0,
       claimed: false,
@@ -185,7 +194,7 @@ export function parkingHandlers(
     await savePark(sources.parking.file, record)
     card(ctx, record)
     // Give-up is a terminal event: no auto wake will fire again, so say so once.
-    if (record.wakes >= MAX_WAKES) {
+    if (reason !== "broken-pin" && record.wakes >= MAX_WAKES) {
       try {
         appendNote(pi, {
           version: 1,
@@ -220,7 +229,7 @@ export function parkingHandlers(
   /** Parks are receipted and noted like every other routing decision (ADP-030/058). */
   const parkNote = async (
     session: string,
-    tier: RoutePlan["tier"],
+    route: SetRoute,
     decision: AdmissionDecision,
     unit: string,
   ): Promise<void> => {
@@ -229,14 +238,14 @@ export function parkingHandlers(
         at: sources.parking.clock(),
         sessionID: session,
         unitID: unit,
-        route: { kind: "tier", tier },
+        route,
         decision,
       })
       const { verbosity } = await readPreferences(sources.preferences)
       if (!shouldWriteNote(verbosity, decision, tracker.last)) return
       const note: AdaptiveNote = {
         version: 1,
-        text: decisionNote(decision, tier),
+        text: decisionNote(decision, route.id),
         receiptID: receipt.id,
       }
       appendNote(pi, note)
@@ -282,6 +291,7 @@ export function parkingHandlers(
       if (
         admission.decision.kind !== "park" ||
         admission.decision.reason === "no-candidates" ||
+        admission.decision.reason === "broken-pin" ||
         admission.due - sources.parking.clock() <= SHORT_WAIT_MS
       )
         return { action: "continue" }
@@ -297,15 +307,24 @@ export function parkingHandlers(
           )
       )
         return { action: "continue" }
-      const state = startTask(prepared.plan.tier, sources.newId)
-      const { record, saved } = await persist(ctx, state, admission.due, {
-        text: event.text,
-        ...(event.images === undefined ? {} : { images: event.images }),
-      })
-      await parkNote(record.session, prepared.plan.tier, admission.decision, state.unit)
+      const state = prepared.plan.state ?? startTask(prepared.plan.route, sources.newId)
+      const route = prepared.plan.route ?? state.route
+      if (route === undefined) return { action: "continue" }
+      const { record, saved } = await persist(
+        ctx,
+        state,
+        route,
+        admission.due,
+        admission.decision.reason,
+        {
+          text: event.text,
+          ...(event.images === undefined ? {} : { images: event.images }),
+        },
+      )
+      await parkNote(record.session, route, admission.decision, state.unit)
       parked = true
       if (owned !== generation) return { action: "handled" }
-      if (ctx.mode === "tui") arm(ctx, record, saved)
+      if (ctx.mode === "tui" || record.wakes >= MAX_WAKES) arm(ctx, record, saved)
       else {
         await wait(ctx, record.due, ctx.signal)
         await wake(ctx, record, saved)
@@ -339,6 +358,14 @@ export function parkingHandlers(
       if (record === undefined) return
       const saved = payload(ctx, record.token)
       if (saved === undefined) return
+      const settings = await sources.settings()
+      const usable = settings.sets.some(
+        (set) => set.id === record.route.id && set.models.length > 0,
+      )
+      if (record.reason === "broken-pin" || !usable) {
+        card(ctx, record, true)
+        return
+      }
       if (record.due <= sources.parking.clock() && record.wakes < MAX_WAKES) {
         if (await ctx.ui?.confirm("Parked task", "Resume the parked task now?")) {
           // A person pressing Enter is a manual resume: it bypasses the give-up
@@ -356,8 +383,8 @@ export function parkingHandlers(
     const saved = record === undefined ? undefined : payload(ctx, record.token)
     if (record === undefined || saved === undefined) return "not-parked"
     stop()
-    // Resuming early is a request to try again now; routing parks again if the tier is still
-    // blocked. Manual resume bypasses the automatic give-up budget — the person decided.
+    // Resuming early is a request to try again now; routing parks again if the set
+    // is still blocked. Manual resume bypasses the automatic give-up budget — the person decided.
     return (await wake(ctx, record, saved, record.due, true)) ? "resumed" : "not-parked"
   }
   const clearServed = async (
@@ -395,11 +422,10 @@ export function parkingHandlers(
       const owned = generation
       try {
         const state: TaskState = {
-          version: 1,
+          version: 2,
           task: recovery.task,
           unit: sources.newId(),
-          tier: recovery.tier,
-          escalations: recovery.escalations,
+          route: recovery.route,
           restarts: recovery.restarts,
           wakes: recovery.wakes ?? 0,
           ...(recovery.wakeToken === undefined ? {} : { wakeToken: recovery.wakeToken }),
@@ -419,13 +445,24 @@ export function parkingHandlers(
         if (
           admission.decision.kind !== "park" ||
           admission.decision.reason === "no-candidates" ||
-          admission.due - sources.parking.clock() <= SHORT_WAIT_MS
+          (admission.decision.reason !== "broken-pin" &&
+            admission.due - sources.parking.clock() <= SHORT_WAIT_MS)
         )
           return false
-        const { record, saved } = await persist(ctx, state, admission.due)
-        await parkNote(record.session, prepared.plan.tier, admission.decision, state.unit)
+        const { record, saved } = await persist(
+          ctx,
+          state,
+          recovery.route,
+          admission.due,
+          admission.decision.reason,
+        )
+        await parkNote(record.session, recovery.route, admission.decision, state.unit)
         parked = true
         if (owned !== generation) return true
+        if (record.reason === "broken-pin") {
+          card(ctx, record)
+          return true
+        }
         if (ctx.mode === "tui" || record.wakes >= MAX_WAKES) arm(ctx, record, saved)
         else {
           await wait(ctx, record.due, ctx.signal)
@@ -447,13 +484,41 @@ export function parkingHandlers(
     async blocked(plan, admission, request, ctx): Promise<RoutePlan | undefined> {
       const state = plan.state
       if (request.reason === "direct" || state === undefined) return undefined
+      if (admission.decision.kind !== "park") return undefined
       const owned = generation
       try {
+        if (admission.decision.reason === "broken-pin") {
+          const route = plan.route ?? state.route
+          if (route === undefined) return undefined
+          const { record } = await persist(
+            ctx,
+            state,
+            route,
+            admission.due,
+            admission.decision.reason,
+          )
+          if (owned !== generation) return undefined
+          pi.appendEntry("pi.virtual-model-state", {
+            provider: "adaptive",
+            modelId: request.model.id,
+            state,
+          })
+          await parkNote(record.session, route, admission.decision, state.unit)
+          return undefined
+        }
         if (admission.due - sources.parking.clock() <= SHORT_WAIT_MS) {
           await wait(ctx, admission.due, request.signal)
           return plan
         }
-        const { record, saved } = await persist(ctx, state, admission.due)
+        const route = plan.route ?? state.route
+        if (route === undefined) return undefined
+        const { record, saved } = await persist(
+          ctx,
+          state,
+          route,
+          admission.due,
+          admission.decision.reason,
+        )
         if (owned !== generation) return undefined
         // A throwing route never commits its returned state. Save it before parking
         // so an owned hidden continuation can consume the wake token after restart.
@@ -462,7 +527,7 @@ export function parkingHandlers(
           modelId: request.model.id,
           state,
         })
-        await parkNote(record.session, plan.tier, admission.decision, state.unit)
+        await parkNote(record.session, route, admission.decision, state.unit)
         if (ctx.mode === "tui" || record.wakes >= MAX_WAKES) {
           arm(ctx, record, saved)
           return undefined
@@ -470,7 +535,7 @@ export function parkingHandlers(
         await wait(ctx, record.due, request.signal)
         if (!(await claimPark(sources.parking.file, record, sources.parking.clock())))
           return undefined
-        await noteResume(owned, record.tier)
+        await noteResume(owned, route)
         if (owned !== generation) return undefined
         return {
           ...plan,

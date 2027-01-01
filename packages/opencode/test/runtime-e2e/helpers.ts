@@ -17,7 +17,7 @@ import {
   FAKE_SCENARIOS,
   type FakeProviderScript,
 } from "@coool/adaptive-testkit/fake-provider/scenarios"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import { ADAPTIVE_RPC_ID } from "../../src/rpc/definition.js"
 
 // import.meta.dirname/url are unreliable under vite-node (not file URLs), so
@@ -84,13 +84,16 @@ export interface HostRpc {
   receipts: {
     list(): Promise<unknown>
   }
+  doctor: {
+    run(): Promise<unknown>
+  }
   sessionMode: {
     get(sessionID: string): Promise<unknown>
     set(sessionID: string, mode: string | null): Promise<unknown>
   }
-  routeRequest: {
+  sessionPin: {
     get(sessionID: string): Promise<unknown>
-    set(sessionID: string, route: RouteRef | null): Promise<unknown>
+    set(sessionID: string, pin: Pin): Promise<unknown>
   }
 }
 
@@ -371,13 +374,14 @@ export const rpc = (host: StartedHost): HostRpc => {
     settings: { get: () => call("settings.get"), set: (patch) => call("settings.set", patch) },
     status: { get: () => call("status.get") },
     receipts: { list: () => call("receipts.list") },
+    doctor: { run: () => call("doctor.run") },
     sessionMode: {
       get: (sessionID) => call("session-mode.get", { sessionID }),
       set: (sessionID, mode) => call("session-mode.set", { sessionID, mode }),
     },
-    routeRequest: {
-      get: (sessionID) => call("route-request.get", { sessionID }),
-      set: (sessionID, route) => call("route-request.set", { sessionID, route }),
+    sessionPin: {
+      get: (sessionID) => call("session-pin.get", { sessionID }),
+      set: (sessionID, pin) => call("session-pin.set", { sessionID, pin }),
     },
   }
 }

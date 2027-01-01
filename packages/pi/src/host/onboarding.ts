@@ -7,26 +7,24 @@ import {
 } from "@coool/adaptive-core/flow/controller"
 import type { Settings } from "@coool/adaptive-core/state/settings/types"
 import { resourceLabel } from "@coool/adaptive-core/flow/tiers"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
-import { proposeTiers, type ProposalModel } from "../ui/proposal.js"
-import { migrateSettings } from "@coool/adaptive-core/state/settings/parse"
+import { applyPatch } from "@coool/adaptive-core/state/settings/parse"
 import { buildStatus } from "@coool/adaptive-core/status"
 
-/** The shared tier editor writes a local draft; only the wizard commits it. */
-export async function editTierProposal(env: AdaptiveEnv, initial: Settings): Promise<Settings> {
+/** The shared set editor writes a local draft; only the wizard commits it. */
+export async function editSetProposal(env: AdaptiveEnv, initial: Settings): Promise<Settings> {
   let draft = initial
   await runAdaptive(
     {
       copy: env.copy,
       view: env.view,
       models: env.models,
-      modelSets: false,
       api: {
         ...env.api,
         settings: () => Promise.resolve(draft),
         setSettings: (patch) => {
-          draft = migrateSettings({ ...draft, ...patch })
-          return Promise.resolve({ ok: true, settings: draft })
+          const result = applyPatch(draft, patch)
+          if (result.ok) draft = result.settings
+          return Promise.resolve(result)
         },
         status: () =>
           Promise.resolve(
@@ -52,7 +50,6 @@ export interface OnboardingOptions {
   readonly hasUI: boolean
   readonly api: Pick<AdaptiveApi, "settings" | "setSettings">
   readonly view: AdaptiveView
-  readonly models: () => readonly ProposalModel[]
   readonly edit: (draft: Settings) => Promise<Settings>
   readonly activate: () => Promise<boolean>
 }
@@ -62,30 +59,27 @@ export async function runOnboarding(options: OnboardingOptions): Promise<void> {
   if (current.inviteDismissed) return
   // Print and JSON runs keep stdout/stderr machine-clean; they observe by default.
   if (!options.hasUI) return
-  let draft = {
+  let draft: Settings = {
     ...current,
-    mode: "observe" as const,
+    mode: "observe",
     inviteDismissed: true,
-    tiers: TIERS.some((tier) => current.tiers[tier].length > 0)
-      ? current.tiers
-      : proposeTiers(options.models()),
   }
   for (;;) {
-    const summary = TIERS.map(
-      (tier) =>
-        `${tier}: ${draft.tiers[tier].map(resourceLabel).join(" · ") || "no models available"}`,
-    ).join("\n")
+    const summary = draft.sets
+      .map((set) => `${set.id}: ${set.models.map(resourceLabel).join(" · ") || "no models yet"}`)
+      .join("\n")
     const choice = await options.view.select({
-      title: `Adaptive is installed\n${summary}\nTool support must be confirmed separately; /adaptive doctor checks it.`,
+      title: `Adaptive is installed\n${summary}\nAdaptive starts with empty model sets; add models in /adaptive → Model sets. Tool support must be confirmed separately; /adaptive doctor checks it.`,
       options: [
-        { title: "Save tiers and use Adaptive this session", value: "use" },
-        { title: "Save tiers, keep my current model", value: "save" },
-        { title: "Edit suggested tiers…", value: "edit" },
+        { title: "Save defaults and use Adaptive this session", value: "use" },
+        { title: "Save defaults, keep my current model", value: "save" },
+        { title: "Edit model sets…", value: "edit" },
         { title: "Not now", value: "later" },
       ],
     })
     if (choice === "edit") {
-      draft = { ...(await options.edit(draft)), mode: "observe", inviteDismissed: true }
+      const edited = await options.edit(draft)
+      draft = { ...edited, mode: "observe", inviteDismissed: true }
       continue
     }
     if (choice !== "save" && choice !== "use") {
@@ -93,23 +87,26 @@ export async function runOnboarding(options: OnboardingOptions): Promise<void> {
       return
     }
     const confirmed = await options.view.confirm({
-      title: "Save these tiers?",
+      title: "Save these model sets?",
       message: `${summary}\nGlobal mode stays Observe. Nothing changes until you confirm.`,
     })
     if (confirmed !== true) continue
     const saved = await options.api.setSettings({
-      tiers: draft.tiers,
+      sets: draft.sets,
       mode: "observe",
       inviteDismissed: true,
     })
     if (!saved.ok) {
-      await options.view.alert({ title: "Could not save tiers", message: saved.errors.join("; ") })
+      await options.view.alert({
+        title: "Could not save model sets",
+        message: saved.errors.join("; "),
+      })
       return
     }
-    options.view.toast("Tiers saved", "success")
+    options.view.toast("Defaults saved", "success")
     if (choice === "use" && !(await options.activate()))
       options.view.toast(
-        "Tiers saved, but Adaptive could not be selected. Open Pi's model picker.",
+        "Defaults saved, but Adaptive could not be selected. Open Pi's model picker.",
         "error",
       )
     return

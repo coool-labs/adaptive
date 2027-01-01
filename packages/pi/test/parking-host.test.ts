@@ -29,18 +29,26 @@ const model = { ...physical, provider: "adaptive", id: "auto" }
 const settings = {
   ...defaultSettings(),
   mode: "active" as const,
-  tiers: { quick: [], standard: [{ providerID: "local", id: "a" }], advanced: [] },
+  sets: defaultSettings().sets.map((set) =>
+    set.id === "standard" ? { ...set, models: [{ providerID: "local", id: "a" }] } : set,
+  ),
 }
+const setRoute = { kind: "set" as const, id: "standard" }
 const state: TaskState = {
-  version: 1,
+  version: 2,
   task: "t",
   unit: "u",
-  tier: "standard",
-  escalations: 0,
+  route: setRoute,
   restarts: 0,
   tried: [],
 }
-const plan = { tier: "standard" as const, state, sticky: false, exclude: [] }
+const plan = {
+  routing: { kind: "set" as const, id: "standard", source: "default" as const },
+  route: setRoute,
+  state,
+  sticky: false,
+  exclude: [],
+}
 const request = { model, reason: "user" as const, thinkingLevel: "off" as const, messages: [] }
 /** Park tokens come from the fixture's sequential id source. */
 const tokenPattern = /^\d+$/
@@ -86,8 +94,7 @@ function gateRead(file: JsonFile): () => void {
 const recovery = {
   task: "t",
   token: "recovery",
-  tier: "standard" as const,
-  escalations: 0,
+  route: setRoute,
   restarts: 1,
   tried: [],
 }
@@ -179,13 +186,112 @@ it("lets Pi persist the first conversation before parking at the route boundary"
   f.handlers.shutdown()
 })
 
-it("does not turn an unconfigured tier into an availability wait", async () => {
+it("holds a recovery whose set became empty as an explicit broken pin, never an availability wait", async () => {
   const f = fixture()
   vi.spyOn(f.sources, "settings").mockResolvedValue(defaultSettings())
   expect(await f.handlers.input(event, f.ctx)).toEqual({ action: "continue" })
-  expect(await f.handlers.recover(recovery, f.ctx)).toBe(false)
-  expect(await findPark(f.file, "session")).toBeUndefined()
-  expect(f.ctx.ui.setStatus).not.toHaveBeenCalledWith("adaptive", expect.stringContaining("parked"))
+  expect(await f.handlers.recover(recovery, f.ctx)).toBe(true)
+  expect(await findPark(f.file, "session")).toMatchObject({
+    route: { kind: "set", id: "standard" },
+    reason: "broken-pin",
+  })
+  expect(f.ctx.ui.setStatus).toHaveBeenCalledWith("adaptive", "standard held · broken pin")
+  expect(f.ctx.ui.setWidget).toHaveBeenCalledWith(
+    "adaptive",
+    expect.arrayContaining([expect.stringContaining("Held: broken pin")]),
+  )
+})
+
+it("shows held cards on reopen for broken pins and deleted sets without arming timers", async () => {
+  for (const mode of ["broken", "unusable"] as const) {
+    vi.setSystemTime(1_000)
+    const f = fixture()
+    if (mode === "unusable") vi.spyOn(f.sources, "settings").mockResolvedValue(defaultSettings())
+    const record: Parked = {
+      session: "session",
+      token: "held",
+      route: setRoute,
+      reason: mode === "broken" ? "broken-pin" : "all-blocked",
+      due: 2_000,
+      wakes: 0,
+      claimed: false,
+    }
+    await savePark(f.file, record)
+    f.branch.push({
+      type: "custom",
+      customType: PARK_ENTRY,
+      data: { token: "held", state },
+    })
+    await f.handlers.sessionStart(f.ctx)
+    expect(f.host.sendMessage).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(f.ctx.ui.setStatus).toHaveBeenCalledWith(
+      "adaptive",
+      mode === "broken" ? "standard held · broken pin" : "standard held · set unavailable",
+    )
+  }
+})
+
+it("ignores non-park blocked calls and guards missing set routes", async () => {
+  const f = fixture()
+  const broken = {
+    decision: { kind: "park" as const, reason: "broken-pin" as const },
+    due: 901_000,
+  }
+  const noRoute = { ...state, route: undefined }
+  expect(
+    await f.handlers.blocked(
+      plan,
+      {
+        decision: {
+          kind: "apply",
+          model: { providerID: "local", id: "a" },
+          reason: "preferred",
+          evidence: { skipped: [] },
+        },
+        due: 1_000,
+      },
+      request,
+      f.ctx,
+    ),
+  ).toBeUndefined()
+  expect(
+    await f.handlers.blocked({ ...plan, route: undefined, state: noRoute }, broken, request, f.ctx),
+  ).toBeUndefined()
+  expect(
+    await f.handlers.blocked({ ...plan, route: undefined }, broken, request, f.ctx),
+  ).toBeUndefined()
+  expect(await findPark(f.file, "session")).toMatchObject({
+    route: setRoute,
+    reason: "broken-pin",
+  })
+  await cancelPark(f.file, "session")
+  expect(
+    await f.handlers.blocked(
+      { ...plan, route: undefined, state: noRoute },
+      admission,
+      request,
+      f.ctx,
+    ),
+  ).toBeUndefined()
+})
+
+it("does not append state or note a broken pin when the owner changed during persist", async () => {
+  const f = fixture()
+  const release = gateUpdate(f.file)
+  const pending = f.handlers.blocked(
+    plan,
+    { decision: { kind: "park", reason: "broken-pin" }, due: 901_000 },
+    request,
+    f.ctx,
+  )
+  await vi.advanceTimersByTimeAsync(0)
+  f.handlers.shutdown()
+  release()
+  expect(await pending).toBeUndefined()
+  expect(f.branch).not.toContainEqual(
+    expect.objectContaining({ customType: "pi.virtual-model-state" }),
+  )
 })
 
 it("parks later input before dispatch, keeps it only in the session, and wakes it once", async () => {
@@ -252,7 +358,7 @@ it("re-arms a future park on restart, then sends only a hidden continuation", as
     display: false,
     details: {
       task: "t",
-      tier: "standard",
+      route: { kind: "set", id: "standard" },
       wakes: 0,
       wakeToken: expect.stringMatching(tokenPattern) as unknown,
     },
@@ -373,7 +479,9 @@ it("enforces a per-unit hop budget even if Pi keeps retrying after successes", a
     f.ctx,
   )
   await expect(result).rejects.toThrow("all-blocked")
-  expect(await findPark(f.file, "session")).toMatchObject({ tier: "standard" })
+  expect(await findPark(f.file, "session")).toMatchObject({
+    route: { kind: "set", id: "standard" },
+  })
   f.handlers.shutdown()
 })
 
@@ -438,7 +546,8 @@ it("does not resurrect a cancelled or already claimed entry on restart", async (
   const record: Parked = {
     session: "session",
     token: "orphan",
-    tier: "standard",
+    route: setRoute,
+    reason: "all-blocked",
     due: 1_000,
     wakes: 0,
     claimed: false,
@@ -495,7 +604,8 @@ it("preserves corrupt session payloads and reports the offending fields", async 
     await savePark(f.file, {
       session: "session",
       token: "t",
-      tier: "standard",
+      route: setRoute,
+      reason: "all-blocked",
       due: 901_000,
       wakes: 0,
       claimed: false,
@@ -619,7 +729,12 @@ it("parks terminal quota failures before adding a continuation, then wakes with 
   expect(f.host.sendMessage).toHaveBeenCalledTimes(1)
   expect(f.host.sendMessage.mock.calls[0]?.[0]).toMatchObject({
     display: false,
-    details: { restarts: 1, wakes: 0, wakeToken: expect.stringMatching(tokenPattern) as unknown },
+    details: {
+      route: { kind: "set", id: "standard" },
+      restarts: 1,
+      wakes: 0,
+      wakeToken: expect.stringMatching(tokenPattern) as unknown,
+    },
   })
   expect(f.host.sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: true })
 })
@@ -834,10 +949,11 @@ it("manual resume still dispatches a given-up park", async () => {
 })
 
 it("receipts a park without a transcript note when quiet, and still parks if the receipt fails", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   const quiet = fixture()
   await quiet.limited()
   await quiet.sources.preferences.update(() => ({
-    next: { version: 1, verbosity: "quiet", escalateFromPinned: false },
+    next: { version: 1, verbosity: "quiet" },
     result: undefined,
   }))
   expect(await quiet.handlers.input(event, quiet.ctx)).toEqual({ action: "handled" })
@@ -849,6 +965,7 @@ it("receipts a park without a transcript note when quiet, and still parks if the
   expect(await broken.handlers.input(event, broken.ctx)).toEqual({ action: "handled" })
   expect(broken.branch.map((entry) => entry.customType)).toEqual([PARK_ENTRY])
   expect(await findPark(broken.file, "session")).toBeDefined()
+  log.mockRestore()
 })
 
 it("resumes a parked task on request, and reports when nothing is parked", async () => {
@@ -864,7 +981,12 @@ it("resumes a parked task on request, and reports when nothing is parked", async
   expect(f.host.sendMessage).toHaveBeenCalledTimes(1)
   expect(f.host.sendMessage.mock.calls[0]?.[0]).toMatchObject({
     customType: "adaptive.continuation",
-    details: { task: "t", wakes: 0, wakeToken: expect.stringMatching(tokenPattern) as unknown },
+    details: {
+      task: "t",
+      route: { kind: "set", id: "standard" },
+      wakes: 0,
+      wakeToken: expect.stringMatching(tokenPattern) as unknown,
+    },
   })
   expect(await findPark(f.file, "session")).toBeUndefined()
   await vi.runAllTimersAsync()
@@ -908,7 +1030,7 @@ it("cancels a parked task on request without waking it", async () => {
   expect(resumedNotes(f.branch)).toEqual([])
 })
 
-const resumedNote = { version: 1, text: "standard resumed · retrying parked work" }
+const resumedNote = { version: 1, text: "set standard resumed · retrying parked work" }
 
 function resumedNotes(branch: readonly BranchEntry[]): unknown[] {
   return branch
@@ -948,7 +1070,7 @@ it("keeps owned wakes quiet when the saved verbosity is quiet", async () => {
   const f = fixture()
   await f.blocked()
   await f.sources.preferences.update(() => ({
-    next: { version: 1, verbosity: "quiet", escalateFromPinned: false },
+    next: { version: 1, verbosity: "quiet" },
     result: undefined,
   }))
   await vi.advanceTimersByTimeAsync(900_000)
@@ -1030,7 +1152,8 @@ it("drops the parked record when the woken lineage finishes, and only that recor
   const record: Parked = {
     session: "session",
     token: "7",
-    tier: "standard",
+    route: setRoute,
+    reason: "all-blocked",
     due: Date.now() + 60_000,
     wakes: 1,
     claimed: false,
@@ -1064,7 +1187,8 @@ it("keeps a park whose payload is missing instead of guessing", async () => {
   await savePark(f.file, {
     session: "session",
     token: "7",
-    tier: "standard",
+    route: setRoute,
+    reason: "all-blocked",
     due: Date.now() + 60_000,
     wakes: 0,
     claimed: false,
@@ -1080,7 +1204,8 @@ it("fails open when reading a served park's payload throws", async () => {
   await savePark(f.file, {
     session: "session",
     token: "7",
-    tier: "standard",
+    route: setRoute,
+    reason: "all-blocked",
     due: Date.now() + 60_000,
     wakes: 0,
     claimed: false,

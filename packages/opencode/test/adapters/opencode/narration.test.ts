@@ -1,9 +1,12 @@
-// covers: ["ADP-031", "ADP-052"]
+// covers: ["ADP-031", "ADP-052", "ADP-055"]
 import { describe, expect, it } from "vitest"
 import {
+  MODEL_SETS_NOTE,
+  MODEL_SETS_NOTE_KEY,
   SUBAGENT_NOTE,
   SUBAGENT_NOTE_KEY,
   modelLabel,
+  modelSetInstructions,
   parentNarration,
 } from "../../../src/adapters/opencode/narration.js"
 
@@ -54,6 +57,20 @@ describe("modelLabel", () => {
 
   it("omits the variant when the model has none", () => {
     expect(modelLabel({ providerID: "prov", id: "a" })).toBe("prov/a")
+  })
+})
+
+describe("modelSetInstructions", () => {
+  it("installs the standing model-set note without waking the session", async () => {
+    const fake = fakeSession()
+    await modelSetInstructions(fake.session).modelSets("s1")
+    expect(fake.puts).toEqual([
+      { sessionID: "s1", key: MODEL_SETS_NOTE_KEY, value: MODEL_SETS_NOTE },
+    ])
+    expect(MODEL_SETS_NOTE).toContain(
+      "You may choose any available model set for a task unless the user pinned a model or model set.",
+    )
+    expect(fake.said).toEqual([])
   })
 })
 

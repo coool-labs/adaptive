@@ -8,17 +8,22 @@ import { registerAdaptive, type AdaptiveSources } from "../src/host/extension.js
 import { timer } from "../src/host/timer.js"
 import { readReceipts } from "../src/receipts.js"
 import { withHealth } from "../src/health.js"
+import { AGENT_PROMPT, ADAPTIVE_SETS_TOOL, SELECT_SET_TOOL } from "../src/host/tools.js"
 import type { BranchEntry } from "../src/task.js"
 import { memoryFile } from "./memory-file.js"
 
 const faux = fauxProvider({ provider: "local", models: [{ id: "a" }, { id: "b" }] })
 const [a] = faux.models
+const baseSets = defaultSettings().sets.map((set) =>
+  set.id === "standard" ? { ...set, models: [{ providerID: "local", id: "b" }] } : set,
+)
 const settings: Settings = {
   ...defaultSettings(),
+  inviteDismissed: true,
   mode: "observe",
-  tiers: { quick: [], standard: [{ providerID: "local", id: "b" }], advanced: [] },
+  sets: baseSets,
 }
-const quiet = { version: 1, verbosity: "quiet", escalateFromPinned: false }
+const quiet = { version: 1, verbosity: "quiet" }
 
 function fixture(options: { settings?: Settings; preferences?: unknown } = {}) {
   let next = 0
@@ -39,15 +44,18 @@ function fixture(options: { settings?: Settings; preferences?: unknown } = {}) {
   const on = vi.fn()
   const registerVirtualModel = vi.fn()
   const registerEntryRenderer = vi.fn()
+  const registerTool = vi.fn()
+  const sendMessage = vi.fn()
+  const sendUserMessage = vi.fn()
   // The fake implements exactly the host surface registerAdaptive consumes; the
   // overloaded `on` cannot be expressed by a plain function.
   const pi = {
     registerVirtualModel,
     getActiveTools: () => [],
-    registerTool: vi.fn(),
+    registerTool,
     on,
-    sendMessage: vi.fn(),
-    sendUserMessage: vi.fn(),
+    sendMessage,
+    sendUserMessage,
     registerCommand: vi.fn(),
     registerShortcut: vi.fn(),
     setModel: vi.fn(),
@@ -72,7 +80,17 @@ function fixture(options: { settings?: Settings; preferences?: unknown } = {}) {
     .map(([definition]) => definition as { id: string; route: (...args: unknown[]) => unknown })
     .find((definition) => definition.id === "auto")
   if (auto === undefined) throw new Error("auto model missing")
-  return { sources, entries, handler, auto, registerEntryRenderer, registerVirtualModel, pi }
+  return {
+    sources,
+    entries,
+    handler,
+    auto,
+    registerEntryRenderer,
+    registerVirtualModel,
+    registerTool,
+    sendMessage,
+    pi,
+  }
 }
 
 const ui = {
@@ -103,15 +121,39 @@ function context(
 const virtual = { provider: "adaptive", id: "auto" }
 const request = { model: a, reason: "user", thinkingLevel: "off", messages: [] }
 
+it("registers one virtual model and the catalog/select tools, and injects agent instructions", async () => {
+  const f = fixture()
+  expect(f.registerVirtualModel).toHaveBeenCalledTimes(1)
+  expect(f.registerVirtualModel.mock.calls[0]?.[0]).toMatchObject({
+    provider: "adaptive",
+    id: "auto",
+  })
+  expect(f.registerTool).toHaveBeenCalledTimes(2)
+  const registered = f.registerTool.mock.calls.map(([tool]) => (tool as { name: string }).name)
+  expect(registered).toEqual([ADAPTIVE_SETS_TOOL, SELECT_SET_TOOL])
+  const before = f.handler("before_agent_start")
+  expect(
+    await before({ systemPrompt: "BASE" }, context({ provider: "local", id: "a" })),
+  ).toBeUndefined()
+  const result = (await before({ systemPrompt: "BASE" }, context(virtual))) as {
+    systemPrompt: string
+  }
+  expect(result.systemPrompt).toContain("BASE")
+  expect(result.systemPrompt).toContain(AGENT_PROMPT)
+  await f.handler("session_shutdown")({}, context(virtual))
+})
+
 it("keeps a useful routing footer with quiet notes and failed receipt storage", async () => {
   const f = fixture({ preferences: quiet })
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
   vi.spyOn(f.sources.receipts, "transaction").mockRejectedValue(new Error("locked"))
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   await f.auto.route(request, ctx)
   await f.handler("message_end")({ message: { role: "user" } }, ctx)
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", "standard | b")
   expect(f.entries).toEqual([])
+  log.mockRestore()
 })
 
 it("shows observation before quiet-note filtering, then clears on a manual off selection", async () => {
@@ -126,12 +168,12 @@ it("shows observation before quiet-note filtering, then clears on a manual off s
   expect(f.entries).toEqual([])
 })
 
-it("shows setup rather than parking an unconfigured selected tier", async () => {
+it("shows setup rather than parking an unconfigured default set", async () => {
   const f = fixture({ settings: defaultSettings() })
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
-  await expect(f.auto.route(request, ctx)).rejects.toThrow("no-candidates")
-  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive: set up tiers | /adaptive")
+  await expect(f.auto.route(request, ctx)).rejects.toThrow("Adaptive is not set up")
+  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive: set up model sets | /adaptive")
   expect(await f.sources.parking.file.read()).toBeUndefined()
 })
 
@@ -140,9 +182,11 @@ it("shows degraded on internal health fallback, not on successful normal admissi
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
   vi.spyOn(f.sources.health.file, "update").mockRejectedValue(new Error("locked"))
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   expect(await f.auto.route(request, ctx)).toMatchObject({ model: { id: "b" } })
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive degraded | /adaptive doctor")
   await f.handler("session_shutdown")({}, ctx)
+  log.mockRestore()
 })
 
 it("keeps an observer's internal health fallback visible even with quiet notes", async () => {
@@ -150,10 +194,12 @@ it("keeps an observer's internal health fallback visible even with quiet notes",
   const setStatus = vi.fn()
   const ctx = { ...context(a), hasUI: true, ui: { ...ui, setStatus } }
   vi.spyOn(f.sources.health.file, "read").mockRejectedValue(new Error("locked"))
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   expect(await f.handler("input")({ source: "interactive", text: "hello" }, ctx)).toEqual({
     action: "continue",
   })
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive degraded | /adaptive doctor")
+  log.mockRestore()
 })
 
 it("cannot repaint a manual selection when a prior admission finishes late", async () => {
@@ -174,13 +220,13 @@ it("cannot repaint a manual selection when a prior admission finishes late", asy
   await f.handler("session_shutdown")({}, ctx)
 })
 
-it("refreshes configured and empty selected tiers, including branch and session resets", async () => {
-  const f = fixture()
+it("refreshes configured and empty/legacy selected sets, including branch and session resets", async () => {
+  const f = fixture({ settings: { ...settings, mode: "active" } })
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
   await f.auto.route(request, ctx)
   await f.handler("session_tree")({}, { ...ctx, model: { provider: "adaptive", id: "quick" } })
-  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive: set up tiers | /adaptive")
+  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive: set up model sets | /adaptive")
   await f.handler("model_select")({ model: virtual, previousModel: a }, ctx)
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", undefined)
   await f.handler("session_start")({}, { ...ctx, model: undefined })
@@ -188,39 +234,94 @@ it("refreshes configured and empty selected tiers, including branch and session 
   await f.handler("session_shutdown")({}, ctx)
 })
 
+it("shows observing for manual sessions with a pinned set or exact model", async () => {
+  for (const pin of [
+    { kind: "set" as const, setId: "standard" },
+    { kind: "model" as const, model: { providerID: "local", id: "b" } },
+  ]) {
+    const f = fixture({ settings: { ...settings, pin } })
+    const setStatus = vi.fn()
+    const ctx = { ...context(a), hasUI: true, ui: { ...ui, setStatus } }
+    await f.handler("session_start")({}, ctx)
+    expect(setStatus).toHaveBeenLastCalledWith(
+      "adaptive",
+      pin.kind === "set" ? "Observing | would use standard" : "Observing | would use local/b",
+    )
+  }
+})
+
+it("previews a pending agent set selection in the footer status route", async () => {
+  const f = fixture({
+    settings: { ...settings, mode: "active" },
+  })
+  const setStatus = vi.fn()
+  const branch: BranchEntry[] = [
+    { type: "message", message: { role: "user" } },
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolName: "adaptive_select_set",
+        details: { setId: "standard" },
+      },
+    },
+  ]
+  const ctx = { ...context(virtual, "session", branch), hasUI: true, ui: { ...ui, setStatus } }
+  await f.handler("session_start")({}, ctx)
+  expect(setStatus).not.toHaveBeenLastCalledWith(
+    "adaptive",
+    "Adaptive: set up model sets | /adaptive",
+  )
+})
+
 it("reports failed configuration refresh and failed route preparation as degraded", async () => {
   const f = fixture()
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
   vi.spyOn(f.sources, "settings").mockRejectedValue(new Error("broken configuration"))
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   await f.handler("model_select")({ model: virtual, previousModel: a }, ctx)
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive degraded | /adaptive doctor")
   await expect(f.auto.route(request, ctx)).rejects.toThrow("broken configuration")
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Adaptive degraded | /adaptive doctor")
+  log.mockRestore()
 })
 
-it("shows task escalation and recovery from admitted state, not capability inference", async () => {
-  const f = fixture({
-    settings: {
-      ...settings,
-      tiers: { ...settings.tiers, advanced: [{ providerID: "local", id: "b" }] },
-    },
-  })
+it("shows recovery status from admitted retry state", async () => {
+  const f = fixture({ settings: { ...settings, mode: "active" } })
   const setStatus = vi.fn()
   const ctx = { ...context(virtual), hasUI: true, ui: { ...ui, setStatus } }
   const state = {
-    version: 1,
+    version: 2,
     task: "task",
     unit: "unit",
-    tier: "advanced",
-    escalations: 1,
+    route: { kind: "set", id: "standard" },
     restarts: 0,
     tried: [],
   }
-  await f.auto.route({ ...request, reason: "continuation", state }, ctx)
-  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Escalated advanced | b")
-  await f.auto.route({ ...request, reason: "retry", state }, ctx)
-  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Recovering advanced | b")
+  await f.auto.route(
+    {
+      ...request,
+      reason: "continuation",
+      previous: { model: { provider: "local", id: "b" } },
+      state,
+    },
+    ctx,
+  )
+  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "standard | b")
+  await f.auto.route(
+    {
+      ...request,
+      reason: "retry",
+      state,
+      failed: {
+        model: { provider: "local", id: "b" },
+        message: { stopReason: "error", errorMessage: "503 status code (no body)" },
+      },
+    },
+    ctx,
+  )
+  expect(setStatus).toHaveBeenLastCalledWith("adaptive", "Recovering standard | b")
   await f.handler("session_shutdown")({}, ctx)
 })
 
@@ -302,7 +403,7 @@ it("clears status after a session-off command selects a manual model before savi
   })
   expect(f.entries).toContainEqual({
     customType: "adaptive.session",
-    data: { version: 1, mode: "off" },
+    data: { version: 2, mode: "off" },
   })
   expect(setStatus).toHaveBeenLastCalledWith("adaptive", undefined)
   await f.handler("session_shutdown")({}, ctx)
@@ -313,7 +414,7 @@ it("says when a dispatch is a retry after a failure", async () => {
   await f.auto.route({ ...request, reason: "retry" }, context(virtual))
   await f.handler("session_shutdown")({}, context(virtual))
   expect(f.entries).toMatchObject([
-    { customType: NOTE_ENTRY, data: { text: "standard → local/b · retry" } },
+    { customType: NOTE_ENTRY, data: { text: "set standard → local/b · retry" } },
   ])
 })
 
@@ -348,7 +449,10 @@ it("observes a manual model: one receipt and a note, never an intervention", asy
   const input = { type: "input", source: "interactive", text: "hello" }
   expect(await f.handler("input")(input, context(a))).toEqual({ action: "continue" })
   expect(await readReceipts(f.sources.receipts)).toMatchObject([
-    { decision: { kind: "observe-only", would: { kind: "apply", model: { id: "b" } } } },
+    {
+      route: { kind: "set", id: "standard" },
+      decision: { kind: "observe-only", would: { kind: "apply", model: { id: "b" } } },
+    },
   ])
   expect(f.entries).toMatchObject([
     { customType: NOTE_ENTRY, data: { text: expect.stringContaining("Observing") as unknown } },
@@ -371,7 +475,9 @@ it("does not observe an input already consumed by owned parking", async () => {
     expect(
       await f.handler("input")({ type: "input", source: "interactive", text: "hello" }, ctx),
     ).toEqual({ action: "handled" })
-    expect(await readReceipts(f.sources.receipts)).toMatchObject([{ decision: { kind: "park" } }])
+    expect(await readReceipts(f.sources.receipts)).toMatchObject([
+      { decision: { kind: "park" }, route: { kind: "set", id: "standard" } },
+    ])
   } finally {
     await f.handler("session_shutdown")({}, ctx)
   }
@@ -391,8 +497,10 @@ it("notes leaving Adaptive for a physical model, and only then", async () => {
   await quietly.handler("model_select")({ model: a, previousModel: virtual }, context(a))
   expect(quietly.entries).toEqual([])
   const broken = fixture({ preferences: { verbosity: "loud" } })
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   await broken.handler("model_select")({ model: a, previousModel: virtual }, context(a))
   expect(broken.entries).toEqual([])
+  log.mockRestore()
 })
 
 it("leaves a manual model alone when Adaptive is off or an input is extension-made", async () => {
@@ -408,10 +516,12 @@ it("leaves a manual model alone when Adaptive is off or an input is extension-ma
 
 it("fails open when observation cannot be recorded", async () => {
   const f = fixture()
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   vi.spyOn(f.sources.receipts, "transaction").mockRejectedValue(new Error("locked"))
   const input = { type: "input", source: "interactive", text: "hello" }
   expect(await f.handler("input")(input, context(a))).toEqual({ action: "continue" })
   expect(f.entries).toEqual([])
+  log.mockRestore()
 })
 
 it("notes only changes in what Adaptive would do, and routes on when a receipt fails", async () => {
@@ -422,30 +532,25 @@ it("notes only changes in what Adaptive would do, and routes on when a receipt f
   expect(await readReceipts(f.sources.receipts)).toHaveLength(2)
   expect(f.entries.filter((entry) => entry.customType === NOTE_ENTRY)).toHaveLength(1)
   vi.spyOn(f.sources.receipts, "transaction").mockRejectedValue(new Error("locked"))
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   expect(await f.auto.route(request, context(virtual))).toMatchObject({ model: { id: "b" } })
   await f.handler("session_shutdown")({}, context(virtual))
+  log.mockRestore()
 })
 
-it("receipts a deferred pin as the host's choice and does not attach outcomes to it", async () => {
-  const f = fixture({ settings: { ...settings, pin: { providerID: "local", id: "ghost" } } })
-  expect(await f.auto.route(request, context(virtual))).toMatchObject({ model: { id: "b" } })
-  await f.handler("session_shutdown")({}, context(virtual))
-  expect(await readReceipts(f.sources.receipts)).toMatchObject([
-    { decision: { kind: "defer", reason: "pin-unverifiable" } },
-  ])
-  await f.handler("message_end")(
-    { message: { role: "assistant", provider: "local", model: "b", stopReason: "stop" } },
-    context(virtual),
-  )
-  expect((await readReceipts(f.sources.receipts))[0]?.outcome).toBeUndefined()
+it("rejects an exact model pin Pi does not have instead of falling back", async () => {
+  const f = fixture({
+    settings: { ...settings, pin: { kind: "model", model: { providerID: "local", id: "ghost" } } },
+  })
+  await expect(f.auto.route(request, context(virtual))).rejects.toThrow("pin-unverifiable")
 })
 
 it("fails open when the first-run offer cannot be made", async () => {
-  const f = fixture()
+  const f = fixture({ settings: { ...settings, inviteDismissed: false } })
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
   const start = f.handler("session_start")
   await start({}, { ...context(a), mode: "rpc", hasUI: true, sessionManager: {} })
-  expect(log).toHaveBeenCalledWith(expect.stringContaining("onboarding"))
+  expect(log).toHaveBeenCalled()
   log.mockRestore()
 })
 
@@ -457,4 +562,31 @@ it("attaches the outcome even when the turn ends before the receipt write settle
     context(virtual),
   )
   expect((await readReceipts(f.sources.receipts))[0]?.outcome).toEqual({ status: "succeeded" })
+})
+
+it("attaches aborted and failed outcomes to the matching routed dispatch", async () => {
+  for (const [stopReason, errorMessage, expected] of [
+    ["aborted", undefined, { status: "interrupted", reason: "user" }],
+    [
+      "error",
+      "429 Rate limit reached for requests per min",
+      { status: "failed", category: "rate_limited" },
+    ],
+  ] as const) {
+    const f = fixture()
+    await f.auto.route(request, context(virtual))
+    await f.handler("message_end")(
+      {
+        message: {
+          role: "assistant",
+          provider: "local",
+          model: "b",
+          stopReason,
+          ...(errorMessage === undefined ? {} : { errorMessage }),
+        },
+      },
+      context(virtual),
+    )
+    expect((await readReceipts(f.sources.receipts))[0]?.outcome).toEqual(expected)
+  }
 })

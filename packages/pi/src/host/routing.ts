@@ -6,7 +6,7 @@ import { planWake, resourceUsableAt } from "@coool/adaptive-core/execution/parki
 import { resourceChain } from "@coool/adaptive-core/health/resource-health/key"
 import { checkCompatibility } from "@coool/adaptive-core/routing/compatibility/gate"
 import { logFailOpen } from "@coool/adaptive-core/log"
-import type { TierName } from "@coool/adaptive-core/routing/tier-policy/types"
+import type { RouteRef } from "@coool/adaptive-core/routing/set-policy/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type {
   AdmissionDecision,
@@ -15,8 +15,8 @@ import type {
 import { schedulerHealthKey } from "@coool/adaptive-core/routing/scheduler/types"
 import { readCapacity } from "../capacity.js"
 import { assessCandidates, releaseUnselected, withHealth } from "../health.js"
-import { admissionCandidates, routeAdmission, VIRTUAL_IDS, type VirtualID } from "../router.js"
-import { requestedTier } from "../session.js"
+import { routeAdmission, routingCandidates, VIRTUAL_IDS, type VirtualID } from "../router.js"
+import { effectiveSessionPin } from "../session.js"
 import {
   parseTaskState,
   planRoute,
@@ -59,6 +59,10 @@ export interface Admission {
   readonly due: number
 }
 
+export function modelRefOf(model: { readonly provider: string; readonly id: string }): ModelRef {
+  return { providerID: model.provider, id: model.id }
+}
+
 /** One scheduler for preview, dispatch, and re-admission after a wait. */
 export async function prepareAdmission(
   id: VirtualID,
@@ -74,66 +78,50 @@ export async function prepareAdmission(
   const declarations = await sources.capabilities()
   const models = physical(ctx.modelRegistry)
   const state = parseTaskState(request.state)
-  const computed = planRoute({
+  const branch = ctx.sessionManager.getBranch()
+  const previous =
+    request.previous === undefined
+      ? undefined
+      : {
+          providerID: request.previous.model.provider,
+          id: request.previous.model.id,
+          ...(request.previous.thinkingLevel === undefined
+            ? {}
+            : { variant: request.previous.thinkingLevel }),
+        }
+  const plan = planRoute({
     id,
     reason: request.reason,
     state,
-    branch: ctx.sessionManager.getBranch(),
-    requestedTier: requestedTier(ctx.sessionManager.getBranch()),
+    branch,
+    settings: current,
+    sessionPin: effectiveSessionPin(branch, request.model),
+    ...(previous === undefined ? {} : { previous }),
     failed:
       request.failed === undefined
         ? undefined
         : {
-            model: { providerID: request.failed.model.provider, id: request.failed.model.id },
+            model: modelRefOf(request.failed.model),
             message: request.failed.message,
           },
+    resumed: request.reason === "user" ? resumedInput : undefined,
     newId: sources.newId,
   })
-  const plan =
-    resumedInput === undefined
-      ? computed
-      : { ...computed, tier: resumedInput.tier, state: resumedInput }
-  const previous = request.previous?.model
   const input = {
-    tier: plan.tier,
-    sticky: plan.sticky,
+    routing: plan.routing,
     settings: current,
-    previous:
-      previous === undefined
-        ? undefined
-        : {
-            providerID: previous.provider,
-            id: previous.id,
-            ...(request.previous?.thinkingLevel === undefined
-              ? {}
-              : { variant: request.previous.thinkingLevel }),
-          },
     inventory: modelInventory(models, declarations),
     demand: requestDemand(request.messages, activeTools()),
   }
+  const candidates = routingCandidates(current, plan.routing)
   const decide = (
     health: SchedulerInput["health"],
     capacity: SchedulerInput["capacity"],
   ): AdmissionDecision => routeAdmission({ ...input, health, capacity, exclude: plan.exclude })
-  /**
-   * ADP-003: a defer (an unusable pin) keeps ordinary behaviour — the tier's
-   * first resource that passes the compatibility gates, ignoring the pin.
-   */
-  const deferFallback = () =>
-    current.tiers[plan.tier].find((ref) =>
-      input.inventory.some(
-        (entry) =>
-          entry.providerID === ref.providerID &&
-          entry.modelID === ref.id &&
-          entry.variant === ref.variant &&
-          checkCompatibility(entry, input.demand).compatible,
-      ),
-    )
   const choose = async (ignoreHealth = false): Promise<Admission> => {
     const now = sources.health.clock()
     const fallback = () => ({ decision: decide({}, {}), due: now })
     if (ignoreHealth || plan.sticky) return fallback()
-    const candidates = admissionCandidates(current, plan.tier)
     const view = await readCapacity(sources.capacity, candidates)
     // A usage sample describes its old window. Keep it for status, but once
     // its stated reset passes it cannot block admission into the new window.
@@ -183,6 +171,24 @@ export async function prepareAdmission(
       return fallback()
     }
   }
+  const deferFallback = ():
+    | { readonly ref: ModelRef; readonly route: { readonly kind: "set"; readonly id: string } }
+    | undefined => {
+    if (plan.routing.kind !== "defer") return undefined
+    for (const set of current.sets) {
+      for (const ref of set.models) {
+        const entry = input.inventory.find(
+          (candidate) =>
+            candidate.providerID === ref.providerID &&
+            candidate.modelID === ref.id &&
+            candidate.variant === ref.variant,
+        )
+        if (entry !== undefined && checkCompatibility(entry, input.demand).compatible)
+          return { ref, route: { kind: "set", id: set.id } }
+      }
+    }
+    return undefined
+  }
   return { choose, plan, models, state, deferFallback }
 }
 
@@ -205,7 +211,7 @@ export function virtualModels(
     info: {
       decision: AdmissionDecision
       unit: string | undefined
-      tier: TierName
+      route: RouteRef | undefined
       session: string | undefined
       retry: boolean
       state: TaskState | undefined
@@ -216,7 +222,7 @@ export function virtualModels(
   return VIRTUAL_IDS.map((id) => ({
     provider: "adaptive",
     id,
-    name: `Adaptive ${id === "auto" ? "Auto" : id}`,
+    name: "Adaptive Auto",
     async route(request: ModelRouteRequest, ctx: RouteContext) {
       const report = feedback?.(ctx)
       const prepared = await prepareAdmission(
@@ -242,7 +248,7 @@ export function virtualModels(
           : await prepared.choose()
       if (admission.decision.kind === "park" && admission.decision.reason === "no-candidates") {
         report?.show({ kind: "setup" })
-        throw new Error("Adaptive unavailable: no-candidates. Check your tier settings.")
+        throw new Error("Adaptive unavailable: no-candidates. Check your model sets in /adaptive.")
       }
       for (
         let attempt = 0;
@@ -264,29 +270,37 @@ export function virtualModels(
       }
       const { decision } = admission
       let selectedRef: ModelRef
+      let selectedRoute = plan.route
       if (decision.kind === "defer") {
         const fallback = prepared.deferFallback()
         if (fallback === undefined) {
           report?.show({ kind: "setup" })
           throw new Error(
-            `Adaptive is not set up: ${decision.reason}. Run /adaptive to set up tiers.`,
+            `Adaptive is not set up: ${decision.detail ?? decision.reason}. Run /adaptive to configure model sets.`,
           )
         }
-        selectedRef = fallback
-      } else {
-        if (decision.kind !== "apply") {
-          // Pi's catalog does not declare tool support, so a tool turn can fail
-          // the gate on every configured model: point at the declaration flow.
-          const undeclared =
-            decision.reason === "no-compatible-resource" &&
-            decision.detail?.includes("tool-use-unsupported") === true
-          throw new Error(
-            undeclared
-              ? `Adaptive unavailable: ${decision.reason}. Run /adaptive tools to declare which of your models call tools.`
-              : `Adaptive unavailable: ${decision.reason}. Check your tier settings.`,
-          )
+        selectedRef = fallback.ref
+        selectedRoute = fallback.route
+        if (plan.state !== undefined) {
+          plan = { ...plan, route: selectedRoute, state: { ...plan.state, route: selectedRoute } }
         }
+      } else if (decision.kind === "apply") {
         selectedRef = decision.model
+      } else {
+        // Pi's catalog does not declare tool support, so a tool turn can fail
+        // the gate on every configured model: point at the declaration flow.
+        const undeclared =
+          decision.reason === "no-compatible-resource" &&
+          decision.detail?.includes("tool-use-unsupported") === true
+        const broken = decision.reason === "broken-pin"
+        if (decision.reason === "no-candidates" || broken) report?.show({ kind: "setup" })
+        let message = `Adaptive unavailable: ${decision.reason}. Check your model sets in /adaptive.`
+        if (undeclared) {
+          message = `Adaptive unavailable: ${decision.reason}. Run /adaptive tools to declare which of your models call tools.`
+        } else if (broken) {
+          message = `Adaptive unavailable: broken-pin. ${decision.detail ?? "Pinned set unavailable"}. Fix the pin or model set in /adaptive.`
+        }
+        throw new Error(message)
       }
       const selected = prepared.models.find(
         (model) => model.provider === selectedRef.providerID && model.id === selectedRef.id,
@@ -296,14 +310,14 @@ export function virtualModels(
         throw new Error("Adaptive inventory changed. Try again.")
       }
       report?.dispatched(selected, {
-        tier: plan.tier,
+        set: selectedRoute?.id ?? "pinned",
         retry: request.reason === "retry",
         state: plan.state,
       })
       dispatched?.(selected, {
         decision,
         unit: plan.state?.unit,
-        tier: plan.tier,
+        route: selectedRoute,
         session: ctx.sessionManager.getSessionId?.(),
         retry: request.reason === "retry",
         state: plan.state,

@@ -13,6 +13,7 @@ import type { Model } from "@opencode/plugin"
 import type { ModelDomain } from "@opencode/plugin/promise/model"
 import type { CandidateModel } from "@coool/adaptive-core/routing/compatibility/types"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
+import type { ModelSummary } from "@coool/adaptive-core/flow/tiers"
 
 /** The model surface the inventory actually uses (structural — fixture-friendly). */
 export type ModelSource = Pick<ModelDomain, "transform">
@@ -31,6 +32,22 @@ export function mapModelInfo(info: Model.Info): CandidateModel {
     },
     limit: { context: info.limit.context },
   }
+}
+
+/** Control-surface model catalog: configured models with their offered variants. */
+export async function listModelSummaries(model: ModelSource): Promise<ModelSummary[]> {
+  const out: ModelSummary[] = []
+  await model.transform((editor) => {
+    for (const info of editor.list()) {
+      out.push({
+        providerID: info.providerID,
+        modelID: info.id,
+        name: info.name,
+        variants: info.variants.map((variant) => variant.id),
+      })
+    }
+  })
+  return out
 }
 
 /** All inventory candidates, in host order. Each offered variant is an

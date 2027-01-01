@@ -12,10 +12,10 @@ const TIERS = ["quick", "standard", "advanced"] as const
 const MODEL_NAMES = ["alpha", "beta", "gamma"] as const
 
 /**
- * A representative admission input: three configured tiers with three
- * resources each, mixed health states (blocked, half-open probe, ready) and
- * capacity signals, a tools+context demand, and default standard routing —
- * the shape every real admission decision evaluates.
+ * A representative admission input: three model sets with three resources
+ * each, mixed health states (blocked, half-open probe, ready) and capacity
+ * signals, a tools+context demand, and default standard routing — the shape
+ * every real admission decision evaluates.
  */
 function representativeInput(): SchedulerInput {
   const inventory: CandidateModel[] = []
@@ -58,7 +58,7 @@ function representativeInput(): SchedulerInput {
   }
   const standard = tierLists.get("standard") ?? []
   return inputOf({
-    routing: { kind: "tier", tier: "standard", source: "default" },
+    routing: { kind: "set", id: "standard", source: "default" },
     demand: { tools: true, contextTokens: 12_000 },
     inventory,
     candidates: standard,

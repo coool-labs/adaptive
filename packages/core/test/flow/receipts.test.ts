@@ -1,4 +1,4 @@
-// covers: ["ADP-030", "ADP-033"]
+// covers: ["ADP-030", "ADP-033", "ADP-069", "ADP-070", "ADP-073"]
 import { describe, expect, it } from "vitest"
 import {
   outcomeLine,
@@ -12,45 +12,20 @@ import {
 } from "../../src/flow/receipts.js"
 import type { Decision } from "../../src/routing/scheduler/types.js"
 import type { Receipt, ReceiptOutcome } from "../../src/state/receipts/types.js"
-import { TIERS } from "../../src/routing/tier-policy/types.js"
 import { OPENCODE_COPY } from "../host-copy.js"
 
 const receiptDetail = (value: Receipt, now?: number): string =>
   formatReceiptDetail(value, OPENCODE_COPY, now)
 const whatHappened = (value: Receipt): string => explainReceipt(value, OPENCODE_COPY)
 
-it("lets durable-parking hosts explain waits without changing legacy host copy", () => {
-  const value = receipt({ decision: { kind: "park", reason: "all-blocked" } })
-  expect(
-    explainReceipt(value, { ...OPENCODE_COPY, parkExplanation: (reason) => `Waiting: ${reason}` }),
-  ).toBe("Waiting: all-blocked")
-  expect(explainReceipt(value, OPENCODE_COPY)).toContain("ran without Adaptive routing")
-})
-
-it("uses host-specific defer semantics rather than substituting a product name", () => {
-  const copy = {
-    ...OPENCODE_COPY,
-    receiptExplanation: () => "The same-tier baseline was retained.",
-  }
-  for (const reason of [
-    "routing-defer",
-    "adaptive-off",
-    "pin-unverifiable",
-    "pin-incompatible",
-  ] as const) {
-    const value = receipt({ decision: { kind: "defer", reason } })
-    expect(explainReceipt(value, copy)).toBe("The same-tier baseline was retained.")
-    expect(formatReceiptDetail(value, copy, 0)).toContain("The same-tier baseline was retained.")
-  }
-})
-
-function applyDecision(): Decision {
+function applyDecision(overrides: Partial<Extract<Decision, { kind: "apply" }>> = {}): Decision {
   return {
     kind: "apply",
     model: { providerID: "prov", id: "m1", variant: "high" },
-    route: { kind: "tier", tier: "standard" },
+    route: { kind: "set", id: "standard" },
     reason: "preferred",
     evidence: { skipped: [] },
+    ...overrides,
   }
 }
 
@@ -65,31 +40,20 @@ function receipt(overrides: Partial<Receipt> = {}): Receipt {
 }
 
 describe("summarizeDecision", () => {
-  it("renders each decision kind", () => {
-    expect(summarizeDecision(applyDecision())).toBe("apply prov/m1@high [standard] (preferred)")
+  it("renders each decision kind and optional details", () => {
+    expect(summarizeDecision(applyDecision())).toBe("apply prov/m1@high [set:standard] (preferred)")
+    expect(summarizeDecision(applyDecision({ route: undefined }))).toBe(
+      "apply prov/m1@high (preferred)",
+    )
     expect(
-      summarizeDecision({
-        kind: "apply",
-        model: { providerID: "p", id: "m" },
-        reason: "fallback",
-        evidence: { skipped: [] },
-      }),
-    ).toBe("apply p/m (fallback)")
-    expect(
-      summarizeDecision({
-        kind: "apply",
-        model: { providerID: "p", id: "m" },
-        route: { kind: "set", id: "opus" },
-        reason: "fallback",
-        evidence: { skipped: [] },
-      }),
-    ).toBe("apply p/m [set:opus] (fallback)")
+      summarizeDecision(applyDecision({ route: { kind: "set", id: "opus" }, reason: "fallback" })),
+    ).toBe("apply prov/m1@high [set:opus] (fallback)")
     expect(summarizeDecision({ kind: "defer", reason: "routing-defer" })).toBe(
       "defer: routing-defer",
     )
     expect(
-      summarizeDecision({ kind: "defer", reason: "routing-defer", detail: "tier-not-configured" }),
-    ).toBe("defer: routing-defer — tier-not-configured")
+      summarizeDecision({ kind: "defer", reason: "routing-defer", detail: "no-default" }),
+    ).toBe("defer: routing-defer — no-default")
     expect(summarizeDecision({ kind: "park", reason: "all-blocked" })).toBe("park: all-blocked")
     expect(summarizeDecision({ kind: "park", reason: "all-blocked", detail: "" })).toBe(
       "park: all-blocked — ",
@@ -113,7 +77,7 @@ describe("summarizeDecision", () => {
   })
 })
 
-describe("outcomeLine", () => {
+describe("outcomeLine and receiptLine", () => {
   const outcomes: (ReceiptOutcome | undefined)[] = [
     undefined,
     { status: "succeeded" },
@@ -121,18 +85,19 @@ describe("outcomeLine", () => {
     { status: "interrupted", reason: "user" },
   ]
   const expected = ["pending", "succeeded", "failed (rate_limited)", "interrupted (user)"]
+
   it("renders pending, succeeded, failed, and interrupted outcomes", () => {
     outcomes.forEach((outcome, i) => {
       expect(outcomeLine(outcome)).toBe(expected[i])
     })
   })
-})
 
-describe("receiptLine", () => {
   it("joins id, decision, and outcome", () => {
-    expect(receiptLine(receipt())).toBe("#3 apply prov/m1@high [standard] (preferred) — pending")
+    expect(receiptLine(receipt())).toBe(
+      "#3 apply prov/m1@high [set:standard] (preferred) — pending",
+    )
     expect(receiptLine(receipt({ id: 12, outcome: { status: "succeeded" } }))).toBe(
-      "#12 apply prov/m1@high [standard] (preferred) — succeeded",
+      "#12 apply prov/m1@high [set:standard] (preferred) — succeeded",
     )
   })
 })
@@ -151,54 +116,104 @@ describe("receiptDetail", () => {
       "session: s1",
       "unit: -",
       "route: -",
-      "decision: apply prov/m1@high [standard] (preferred)",
+      "decision: apply prov/m1@high [set:standard] (preferred)",
       "outcome: failed (outage)",
       "",
-      expect.stringContaining("What happened: Adaptive chose this resource"),
+      expect.stringContaining("What happened: Adaptive chose the first available model"),
     ])
   })
 
-  it("renders unit and route when present", () => {
-    const text = receiptDetail(receipt({ unitID: "s1#1", route: { kind: "tier", tier: TIERS[1] } }))
+  it("renders unit and set route when present", () => {
+    const text = receiptDetail(receipt({ unitID: "s1#1", route: { kind: "set", id: "opus" } }))
     expect(text).toContain("unit: s1#1")
-    expect(text).toContain("route: standard")
+    expect(text).toContain("route: set:opus")
   })
 
-  it("renders a manual-set route by its short key", () => {
-    const text = receiptDetail(receipt({ route: { kind: "set", id: "opus" } }))
-    expect(text).toContain("route: set:opus")
+  it("renders a legacy tier route verbatim", () => {
+    const text = receiptDetail(receipt({ route: { kind: "tier", tier: "standard" } }))
+    expect(text).toContain("route: standard")
   })
 })
 
 describe("whatHappened", () => {
-  it.each([
-    ["escalation-ceiling", "no stronger tier is configured"],
-    ["escalation-budget-exhausted", "escalation budget"],
-    ["escalation-not-justified", "structured capability evidence"],
-    ["pin-incompatible", "requirements"],
-  ] as const)("explains %s distinctly", (reason, explanation) => {
-    expect(whatHappened(receipt({ decision: { kind: "defer", reason } }))).toContain(explanation)
+  it("uses host-specific defer semantics for host defer reasons", () => {
+    const copy = {
+      ...OPENCODE_COPY,
+      receiptExplanation: () => "The same-tier baseline was retained.",
+    }
+    for (const reason of [
+      "routing-defer",
+      "adaptive-off",
+      "pin-unverifiable",
+      "pin-incompatible",
+    ] as const) {
+      const value = receipt({ decision: { kind: "defer", reason } })
+      expect(explainReceipt(value, copy)).toBe("The same-tier baseline was retained.")
+      expect(formatReceiptDetail(value, copy, 0)).toContain("The same-tier baseline was retained.")
+    }
   })
 
-  // A receipt parsed from a newer host may carry a reason this build does not
-  // know; the drifted casts simulate that vocabulary extension at the type
-  // level so the runtime fallback branches stay pinned.
-  it("explains every decision kind in plain language", () => {
-    expect(
-      whatHappened(
-        receipt({
-          decision: {
-            kind: "apply",
-            model: { providerID: "p", id: "m" },
-            reason: "fallback",
-            evidence: { skipped: [] },
-          },
-        }),
-      ),
-    ).toMatch(/moved the turn/)
-    expect(whatHappened(receipt({ decision: { kind: "park", reason: "all-blocked" } }))).toMatch(
-      /Every resource in the route/,
+  it("explains every new defer reason distinctly", () => {
+    expect(whatHappened(receipt({ decision: { kind: "defer", reason: "no-default" } }))).toContain(
+      "No default set",
     )
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "default-missing" } })),
+    ).toContain("no longer exists")
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "default-empty" } })),
+    ).toContain("has no models")
+  })
+
+  it("explains every legacy escalation defer reason", () => {
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "escalation-ceiling" } })),
+    ).toContain("highest capability tier")
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "escalation-budget-exhausted" } })),
+    ).toContain("escalation budget")
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "escalation-not-justified" } })),
+    ).toContain("structured capability evidence")
+    expect(
+      whatHappened(receipt({ decision: { kind: "defer", reason: "escalation-no-candidate" } })),
+    ).toContain("No stronger resource")
+  })
+
+  it("lets durable-parking hosts explain waits without changing legacy host copy", () => {
+    const value = receipt({ decision: { kind: "park", reason: "all-blocked" } })
+    expect(
+      explainReceipt(value, {
+        ...OPENCODE_COPY,
+        parkExplanation: (reason) => `Waiting: ${reason}`,
+      }),
+    ).toBe("Waiting: all-blocked")
+    expect(explainReceipt(value, OPENCODE_COPY)).toContain("unavailable")
+  })
+
+  it("explains legacy pin-blocked and every new park reason", () => {
+    expect(whatHappened(receipt({ decision: { kind: "park", reason: "pin-blocked" } }))).toContain(
+      "no fallback is allowed while pinned",
+    )
+    for (const [reason, expected] of [
+      ["broken-pin", "missing or has no models"],
+      ["no-candidates", "no models configured for this route"],
+      ["no-compatible-resource", "fits this turn's requirements"],
+    ] as const) {
+      expect(whatHappened(receipt({ decision: { kind: "park", reason } }))).toContain(expected)
+    }
+  })
+
+  it("explains apply, legacy escalate, and observe-only decisions", () => {
+    for (const [reason, expected] of [
+      ["pin", "exact model you pinned"],
+      ["preferred", "first available model"],
+      ["fallback", "moved to the next model"],
+      ["probe", "recovery probe"],
+      ["draining", "draining capacity"],
+    ] as const) {
+      expect(whatHappened(receipt({ decision: applyDecision({ reason }) }))).toContain(expected)
+    }
     expect(
       whatHappened(
         receipt({
@@ -212,23 +227,20 @@ describe("whatHappened", () => {
           },
         }),
       ),
-    ).toMatch(/stronger capability/)
+    ).toContain("stronger capability")
     expect(
       whatHappened(receipt({ decision: { kind: "observe-only", would: applyDecision() } })),
-    ).toMatch(/observing/)
+    ).toContain("observing")
   })
 })
 
 describe("relativeTime", () => {
   const now = Date.parse("2026-11-01T12:00:00.000Z")
-  it("renders each bucket", () => {
+  it("renders each bucket and clamps clock skew", () => {
     expect(relativeTime(now - 5_000, now)).toBe("just now")
     expect(relativeTime(now - 90_000, now)).toBe("1m ago")
     expect(relativeTime(now - 90 * 60_000, now)).toBe("1h ago")
     expect(relativeTime(now - 26 * 3_600_000, now)).toBe("1d ago")
-  })
-
-  it("clamps clock skew into the just-now bucket", () => {
     expect(relativeTime(now + 10_000, now)).toBe("just now")
   })
 })

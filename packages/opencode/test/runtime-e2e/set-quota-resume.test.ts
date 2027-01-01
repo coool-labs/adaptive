@@ -1,9 +1,8 @@
-// covers: ["ADP-024", "ADP-066", "ADP-067"]
+// covers: ["ADP-024", "ADP-066", "ADP-067", "ADP-069", "ADP-074"]
 /**
- * Runtime E2E on a real OpenCode host: a session explicitly routed to a manual
- * model set whose only resource is out of quota parks ON THAT SET (the
- * standard tier's model is never borrowed) and wakes on the set once the
- * quota window ends.
+ * Runtime E2E on a real OpenCode host: a session pinned to a model set whose
+ * only model is out of quota parks ON THAT SET (the default set's model is
+ * never borrowed) and wakes on the set once the quota window ends.
  */
 import { afterAll, describe, expect, it } from "vitest"
 
@@ -23,7 +22,7 @@ import {
   poll,
   receipts,
   recovered,
-  routeSession,
+  pinSession,
   setOf,
   status,
   succeededFor,
@@ -47,15 +46,17 @@ const modelOf = (call: { body: string }): string | undefined => {
   }
 }
 
-/** Install the set, route a fresh session to it, run both models out of quota, and wait for the park. */
+/** Install the sets, pin a fresh session to the manual set, exhaust it, and wait for the park. */
 const parkOnSet = async (
   host: StartedHost,
 ): Promise<{ sessionID: string; snap: StatusSnapshot }> => {
-  await configureSets(host, [setOf("opus-only", "Opus only", [MODEL_A])], {
-    tiers: { standard: [MODEL_B] },
-  })
+  await configureSets(
+    host,
+    [setOf("standard", "Standard", [MODEL_B]), setOf("opus-only", "Opus only", [MODEL_A])],
+    { defaultSetId: "standard" },
+  )
   const session = await host.client.session.create()
-  await routeSession(host, session.id, { kind: "set", id: "opus-only" })
+  await pinSession(host, session.id, { kind: "set", setId: "opus-only" })
   host.provider.setModelScripts({ "fake-model": exhausted, "fake-model-2": exhausted })
   await host.client.session.prompt({ sessionID: session.id, text: "set-check: finish this" })
   const snap = await poll(
@@ -68,7 +69,7 @@ const parkOnSet = async (
 
 describe("runtime e2e: a parked set resumes on its own resources", () => {
   it(
-    "parks on the set and resumes on the set's model without borrowing the tier",
+    "parks on the set and resumes on the set's model without borrowing the default set",
     { timeout: 180_000 },
     async () => {
       const host = await startHost({ models: MODELS })
@@ -91,7 +92,7 @@ describe("runtime e2e: a parked set resumes on its own resources", () => {
       expect(park, JSON.stringify(parkedReceipts)).toBeDefined()
       expect(park?.route).toEqual({ kind: "set", id: "opus-only" })
 
-      // Parking never borrows the standard tier's model: its resource was
+      // Parking never borrows the default set's model: its resource was
       // never asked to run the unit.
       expect(host.provider.calls.filter((call) => modelOf(call) === MODEL_B.id)).toHaveLength(0)
 

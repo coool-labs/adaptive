@@ -22,13 +22,7 @@ import type {
   SkipReason,
 } from "../../../src/routing/scheduler/types.js"
 import { MAX_EVIDENCE_SKIPPED, schedulerHealthKey } from "../../../src/routing/scheduler/types.js"
-import type {
-  RouteRef,
-  RoutingDecision,
-  RoutingInput,
-  RoutingSource,
-  TierName,
-} from "../../../src/routing/tier-policy/types.js"
+import type { RouteRef } from "../../../src/routing/set-policy/types.js"
 
 export function ref(providerID: string, id: string, variant?: string): ModelRef {
   return variant === undefined ? { providerID, id } : { providerID, id, variant }
@@ -51,7 +45,7 @@ export function candidateOf(r: ModelRef, overrides: Partial<CandidateModel> = {}
 
 export function inputOf(overrides: Partial<SchedulerInput> = {}): SchedulerInput {
   return {
-    routing: { kind: "tier", tier: "standard", source: "default" },
+    routing: { kind: "set", id: "standard", source: "default" },
     demand: {},
     inventory: [],
     candidates: [],
@@ -61,12 +55,7 @@ export function inputOf(overrides: Partial<SchedulerInput> = {}): SchedulerInput
   }
 }
 
-/** A tier route, the vocabulary every routed consumer shares. */
-export function tierRoute(tier: TierName): RouteRef {
-  return { kind: "tier", tier }
-}
-
-/** A manual-set route (ADP-066). */
+/** A model-set route (ADP-069). */
 export function setRoute(id: string): RouteRef {
   return { kind: "set", id }
 }
@@ -227,77 +216,6 @@ export function refIdentity(r: ModelRef): string {
 }
 
 // ---------------------------------------------------------------------------
-// Independent routing oracle (ADP-002/003, ADP-066/067)
-// ---------------------------------------------------------------------------
-
-/** The three tiers as the oracle spells them, not imported from the implementation. */
-const ORACLE_TIERS: readonly TierName[] = ["quick", "standard", "advanced"]
-
-/**
- * Routing-ladder oracle for inputs WITHOUT a set request: the pre-ADP-066
- * three-tier ladder (pin → explicit tier request → agent role hint /
- * auxiliary evidence → default), restated from the ADP-002/003 requirements.
- * The property suite asserts `resolveRouting` is byte-identical to this for
- * every input where no manual set was requested, which is how the
- * generalization proves it did not disturb tier routing.
- */
-export function oracleTierLadder(input: RoutingInput): RoutingDecision {
-  if (input.pin !== undefined) {
-    return { kind: "pin", model: input.pin }
-  }
-  const request = input.routeRequest
-  if (request !== undefined) {
-    if (request.route.kind === "set") {
-      throw new Error("oracleTierLadder models the tier ladder only")
-    }
-    return oracleTierOutcome(request.route.tier, "tier-request", input.configuredTiers)
-  }
-  const roleTier =
-    input.agent !== undefined &&
-    input.agent.length > 0 &&
-    input.agentTiers !== undefined &&
-    Object.hasOwn(input.agentTiers, input.agent)
-      ? input.agentTiers[input.agent]
-      : undefined
-  const auxiliaryTier =
-    input.requestKind !== undefined && input.requestKind !== "primary" ? "quick" : undefined
-  if (roleTier !== undefined && auxiliaryTier !== undefined && roleTier !== auxiliaryTier) {
-    return oracleTierOutcome("standard", "ambiguity", input.configuredTiers)
-  }
-  if (roleTier !== undefined) {
-    return oracleTierOutcome(roleTier, "agent-role", input.configuredTiers)
-  }
-  if (auxiliaryTier !== undefined) {
-    return oracleTierOutcome(auxiliaryTier, "auxiliary-request", input.configuredTiers)
-  }
-  return oracleTierOutcome("standard", "default", input.configuredTiers)
-}
-
-function oracleTierOutcome(
-  tier: TierName,
-  source: RoutingSource,
-  configuredTiers: readonly TierName[],
-): RoutingDecision {
-  const route: RouteRef = { kind: "tier", tier }
-  return configuredTiers.includes(tier)
-    ? { kind: "tier", tier, source }
-    : { kind: "defer", route, reason: "tier-not-configured" }
-}
-
-/**
- * Escalation-rung oracle: a unit's route has a next rung only when it is a
- * tier. A manual set is a flat, explicitly selected list — it is never an
- * escalation source and never an escalation target (ADP-066).
- */
-export function oracleEscalationRung(route: RouteRef): TierName | undefined {
-  if (route.kind === "set") {
-    return undefined
-  }
-  const index = ORACLE_TIERS.indexOf(route.tier)
-  return index < 0 ? undefined : ORACLE_TIERS[index + 1]
-}
-
-// ---------------------------------------------------------------------------
 // Independent routed-admission oracle (ADP-013/016/022)
 // ---------------------------------------------------------------------------
 
@@ -315,16 +233,11 @@ function oracleProbeId(assessment: Assessment | undefined): string | undefined {
  * half-open probe) wins; the first draining candidate is the last resort;
  * otherwise the unit parks, and the park reason separates "nothing was
  * compatible" from "everything compatible was health-blocked".
- *
- * No route kind is privileged here: tier and set routing scan the same
- * ordered `candidates` list, which is what the property suite pins.
  */
 export function oracleRoutedAdmission(input: SchedulerInput): AdmissionDecision {
   const routing = input.routing
-  let route: RouteRef
-  if (routing.kind === "tier") route = { kind: "tier", tier: routing.tier }
-  else if (routing.kind === "set") route = { kind: "set", id: routing.id }
-  else throw new Error("the routed oracle models tier and set routing only")
+  if (routing.kind !== "set") throw new Error("the routed oracle models set routing only")
+  const route: RouteRef = { kind: "set", id: routing.id }
   const candidates = input.candidates
   if (candidates.length === 0) {
     return { kind: "park", reason: "no-candidates" }

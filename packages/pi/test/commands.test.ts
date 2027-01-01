@@ -19,7 +19,6 @@ function setup() {
     api: state.api,
     view: view.view,
     models: () => [],
-    modelSets: false,
     sessionID: "s",
     actions: {
       resume: () => {
@@ -56,7 +55,7 @@ it("hands every subcommand to the shared runner with this session's environment"
   })
   await runCommand("cancel", state.ctx, state.options)
   expect(state.toasts.at(-1)?.message).toBe(
-    "Unknown adaptive command. Use: status, why, tiers, resume, observe on, observe off, doctor.",
+    "Unknown adaptive command. Use: status, why, sets, resume, observe on, observe off, doctor.",
   )
 })
 

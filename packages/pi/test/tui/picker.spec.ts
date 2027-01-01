@@ -1,4 +1,4 @@
-// covers: ["ADP-054", "ADP-057", "ADP-064"]
+// covers: ["ADP-054", "ADP-057", "ADP-064", "ADP-074"]
 import assert from "node:assert/strict"
 import { readFileSync, writeFileSync } from "node:fs"
 import { launchTerminal } from "@termwright/driver"
@@ -26,7 +26,7 @@ export async function exercisePicker(options: {
       "-e",
       options.fixture,
       "--models",
-      "adaptive/quick,adaptive/standard,adaptive/advanced,adaptive/auto,adaptive-faux/manual-physical",
+      "adaptive/auto,adaptive-faux/manual-physical",
     ],
     cwd: options.cwd,
     env: options.env,
@@ -38,19 +38,9 @@ export async function exercisePicker(options: {
     await terminal.waitForText("Trust project folder?", { timeout: 20_000 })
     await terminal.press("Enter")
     await terminal.waitForText("(adaptive) auto", { timeout: 20_000 })
-    for (const id of ["quick", "standard", "advanced", "auto"]) {
-      await terminal.press("Control+l")
-      await terminal.waitForText("Enter to select", { timeout: 10_000 })
-      await terminal.type(`adaptive/${id}`)
-      await terminal.waitForText("[adaptive]", { timeout: 10_000 })
-      await terminal.press("Enter")
-      await terminal.waitForText(`(adaptive) ${id}`, { timeout: 10_000 })
-    }
+    await terminal.waitForQuiet({ quietMs: 200, timeout: 10_000 })
     for (const [provider, id] of [
       ["adaptive-faux", "manual-physical"],
-      ["adaptive", "quick"],
-      ["adaptive", "standard"],
-      ["adaptive", "advanced"],
       ["adaptive", "auto"],
     ] as const) {
       await terminal.press("Control+p")
@@ -88,7 +78,7 @@ export async function exercisePicker(options: {
     console.log(
       JSON.stringify({
         surface: "tui",
-        picker: ["quick", "standard", "advanced", "auto"],
+        picker: ["auto"],
         dispatches,
         result: "PASS",
       }),

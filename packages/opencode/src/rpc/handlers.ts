@@ -9,11 +9,10 @@
  */
 import { OPERATING_MODES } from "@coool/adaptive-core/routing/scheduler/types"
 import type { OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/types"
-import { isModelSetId } from "@coool/adaptive-core/routing/tier-policy/types"
-import type { RouteRef } from "@coool/adaptive-core/routing/tier-policy/types"
+import { isPin } from "@coool/adaptive-core/routing/set-policy/types"
+import type { Pin } from "@coool/adaptive-core/routing/set-policy/types"
 import { LOG_ERROR_LENGTH, logFailOpen } from "@coool/adaptive-core/log"
-import { isValidSessionID } from "@coool/adaptive-core/state/session-modes/index"
+import { isValidSessionID } from "@coool/adaptive-core/state/session-pins/index"
 import type { PatchResult } from "@coool/adaptive-core/state/settings/types"
 import type { SettingsPatch, Settings } from "@coool/adaptive-core/state/settings/index"
 import type { Rpc } from "@opencode/schema/rpc"
@@ -23,6 +22,7 @@ import type { AdaptiveRpc } from "./definition.js"
 import type { ModelRef } from "@coool/adaptive-core/routing/work-unit/types"
 import type { ResumeOutcome, CancelOutcome } from "@coool/adaptive-core/flow/actions"
 import type { DoctorCheck } from "@coool/adaptive-core/flow/doctor"
+import type { ModelSummary } from "@coool/adaptive-core/flow/tiers"
 
 export interface AdaptiveRpcSource {
   resetHealth(model: ModelRef): Promise<void>
@@ -33,10 +33,11 @@ export interface AdaptiveRpcSource {
   updateSettings(patch: SettingsPatch): Promise<PatchResult>
   status(): Promise<StatusSnapshot>
   receipts(): Promise<Receipt[]>
+  models(): Promise<readonly ModelSummary[]>
   getSessionMode(sessionID: string): Promise<OperatingMode | null>
   setSessionMode(sessionID: string, mode: OperatingMode | null): Promise<void>
-  getRouteRequest(sessionID: string): Promise<RouteRef | null>
-  setRouteRequest(sessionID: string, route: RouteRef | null): Promise<void>
+  getSessionPin(sessionID: string): Promise<Pin>
+  setSessionPin(sessionID: string, pin: Pin): Promise<void>
 }
 
 export type SettingsChangedEmit = (name: "settings-changed", data: { version: number }) => unknown
@@ -50,10 +51,10 @@ export type AdaptiveRpcEmit = (
   ...args:
     | ["settings-changed", { version: number }]
     | ["session-mode-changed", { sessionID: string }]
-    | ["route-request-changed", { sessionID: string }]
+    | ["session-pin-changed", { sessionID: string }]
 ) => unknown
 
-export type { RouteRequestSetResult } from "@coool/adaptive-core/state/route-requests/types"
+export type { SessionPinSetResult } from "@coool/adaptive-core/state/session-pins/types"
 
 /** Per-field errors for a session-mode patch, mirroring the settings contract. */
 function sessionModeSetError(input: {
@@ -69,30 +70,22 @@ function sessionModeSetError(input: {
   return undefined
 }
 
-/**
- * Parse a route-request patch (ADP-055/067): a tier route is gated by the tier
- * vocabulary, a set route by its id shape, and `null` clears the request.
- */
-function readRouteRequestSet(input: {
+/** Parse a session-pin patch into its typed tri-state pin or a per-field error. */
+function readSessionPinSet(input: {
   sessionID: string
-  route: RouteRef | null
-}): { ok: true; route: RouteRef | null } | { ok: false; error: string } {
+  pin: Pin
+}): { ok: true; pin: Pin } | { ok: false; error: string } {
   if (!isValidSessionID(input.sessionID)) {
     return { ok: false, error: "sessionID must be a non-empty string of at most 128 characters" }
   }
-  const route = input.route
-  if (route === null) return { ok: true, route: null }
-  if (route.kind === "tier") {
-    const tier = TIERS.find((candidate) => candidate === route.tier)
-    if (tier === undefined) {
-      return { ok: false, error: `route.tier must be one of ${TIERS.join(", ")}` }
-    }
-    return { ok: true, route: { kind: "tier", tier } }
+  if (!isPin(input.pin)) {
+    return { ok: false, error: "pin must be off, a model pin, or a set pin" }
   }
-  if (!isModelSetId(route.id)) {
-    return { ok: false, error: "route.id must be a lowercase slug of at most 64 characters" }
+  if (input.pin.kind === "model") {
+    return { ok: true, pin: { kind: "model", model: input.pin.model } }
   }
-  return { ok: true, route: { kind: "set", id: route.id } }
+  if (input.pin.kind === "set") return { ok: true, pin: { kind: "set", setId: input.pin.setId } }
+  return { ok: true, pin: { kind: "off" } }
 }
 
 type Methods = AdaptiveRpc["methods"]
@@ -183,6 +176,13 @@ export function adaptiveRpcHandlers(
         .catch((error: unknown) =>
           context.error("internal", String(error).slice(0, LOG_ERROR_LENGTH)),
         ),
+    "models.list": (_input, context) =>
+      source
+        .models()
+        .then((models) => [...models])
+        .catch((error: unknown) =>
+          context.error("internal", String(error).slice(0, LOG_ERROR_LENGTH)),
+        ),
     "session-mode.get": (input, context) =>
       source
         .getSessionMode(input.sessionID)
@@ -208,22 +208,18 @@ export function adaptiveRpcHandlers(
       }
       return { ok: true }
     },
-    "route-request.get": (input, context) =>
+    "session-pin.get": (input, context) =>
       source
-        .getRouteRequest(input.sessionID)
-        .then((route) => ({ route }))
+        .getSessionPin(input.sessionID)
+        .then((pin) => ({ pin }))
         .catch((error: unknown) =>
           context.error("internal", String(error).slice(0, LOG_ERROR_LENGTH)),
         ),
-    "route-request.set": async (input) => {
-      const gate = readRouteRequestSet(input)
+    "session-pin.set": async (input) => {
+      const gate = readSessionPinSet(input)
       if (!gate.ok) return { ok: false, errors: [gate.error] }
-      const route = gate.route
-      if (route !== null && route.kind === "set") {
-        // A live set id is a per-field error on write (ADP-067): shape alone
-        // would accept a typo or a deleted set and defer every later admission.
-        // Persisted requests may still name a set deleted afterwards; they keep
-        // parsing by shape and defer, which is why the wire schema stays loose.
+      const pin = gate.pin
+      if (pin.kind === "set") {
         let sets: Settings["sets"]
         try {
           sets = (await source.settings()).sets
@@ -231,21 +227,29 @@ export function adaptiveRpcHandlers(
           logFailOpen("rpc-settings", error)
           return { ok: false, errors: ["internal error"] }
         }
-        if (!sets.some((set) => set.id === route.id)) {
-          return { ok: false, errors: [`route.id: no model set ${JSON.stringify(route.id)}`] }
+        const set = sets.find((candidate) => candidate.id === pin.setId)
+        if (set === undefined) {
+          return {
+            ok: false,
+            errors: [`pin.setId: no model set ${JSON.stringify(pin.setId)}`],
+          }
+        }
+        if (set.models.length === 0) {
+          return {
+            ok: false,
+            errors: [`pin.setId: model set "${set.label}" has no models — add a model first`],
+          }
         }
       }
-      // This is the user's control surface: a non-null route is a sticky
-      // session request, unlike the agent's one-shot adaptive_tier tool.
       try {
-        await source.setRouteRequest(input.sessionID, route)
+        await source.setSessionPin(input.sessionID, pin)
       } catch (error) {
         logFailOpen("rpc-set", error)
         return { ok: false, errors: ["internal error"] }
       }
       if (emit !== undefined) {
         try {
-          await emit("route-request-changed", { sessionID: input.sessionID })
+          await emit("session-pin-changed", { sessionID: input.sessionID })
         } catch (error) {
           logFailOpen("rpc-emit", error)
         }

@@ -1,11 +1,10 @@
 import { OPERATING_MODES, type OperatingMode } from "@coool/adaptive-core/routing/scheduler/types"
-import { TIERS } from "@coool/adaptive-core/routing/tier-policy/index"
 import type { StatusSnapshot } from "../../rpc.js"
-import { healthTag, resourceLabel } from "@coool/adaptive-core/flow/tiers"
+import { healthTag, pinLabel, resourceLabel } from "@coool/adaptive-core/flow/tiers"
 import { receiptLine } from "@coool/adaptive-core/flow/receipts"
 import { waitingLabel } from "@coool/adaptive-core/flow/waiting"
 import type { Receipt } from "@coool/adaptive-core/state/receipts/index"
-import type { ResourceStatus } from "@coool/adaptive-core/status"
+import type { ResourceStatus, SetStatus } from "@coool/adaptive-core/status"
 
 /** One display row of the GUI settings page. `tone` marks rows that need attention. */
 export interface GuiRow {
@@ -17,9 +16,8 @@ export interface GuiRow {
 
 export const DISCONNECTED_ROW_ID = "connection"
 
-/** One route's models as a comma-separated list; `empty` when the route has none. */
+/** One set's models as a comma-separated list (callers handle the empty case). */
 function statusValue(resources: readonly ResourceStatus[]): string {
-  if (resources.length === 0) return "empty"
   return resources
     .map((resource) => `${resourceLabel(resource.ref)}${healthTag(resource)}`)
     .join(", ")
@@ -29,35 +27,50 @@ function statusValue(resources: readonly ResourceStatus[]): string {
  * Pure view model for the status section. An undefined snapshot means the server is unreachable; the page then
  * shows a single disconnected row (ADP-034 disconnect handling) and no stale data.
  */
+function defaultSetValue(snapshot: StatusSnapshot, defaultSet: SetStatus | undefined): string {
+  if (snapshot.defaultSetId === null) return "none — agent may choose or OpenCode handles routing"
+  if (defaultSet === undefined)
+    return `${snapshot.defaultSetId} (missing) — OpenCode handles routing`
+  if (defaultSet.resources.length === 0) return `${defaultSet.label} (no models) — setup needed`
+  return defaultSet.label
+}
+
 export function statusRows(snapshot: StatusSnapshot | undefined): readonly GuiRow[] {
   if (snapshot === undefined) {
     return [{ id: DISCONNECTED_ROW_ID, label: "Server", value: "disconnected", tone: "warning" }]
   }
+  const defaultSet =
+    snapshot.defaultSetId === null
+      ? undefined
+      : snapshot.sets.find((set) => set.id === snapshot.defaultSetId)
   const rows: GuiRow[] = [
     { id: "mode", label: "Mode", value: snapshot.mode },
     {
       id: "pin",
-      label: "Pin",
-      value: snapshot.pin === null ? "none" : resourceLabel(snapshot.pin),
+      label: "Global pin",
+      value: pinLabel(snapshot.pin, snapshot.sets),
+    },
+    {
+      id: "default",
+      label: "Default set",
+      value: defaultSetValue(snapshot, defaultSet),
     },
   ]
-  for (const tier of TIERS) {
-    rows.push({
-      id: `tier-${tier}`,
-      label: `Tier ${tier}`,
-      value: statusValue(snapshot.tiers[tier]),
-    })
-  }
-  // Manual sets are part of the same status surface as the tiers (ADP-066):
-  // omitting them would hide the only place a Desktop user can see set health
-  // without opening the flow.
   for (const set of snapshot.sets) {
+    const badges = [
+      ...(set.isDefault ? ["default"] : []),
+      ...(set.agentSelectable ? ["agent can choose"] : ["pin only"]),
+    ]
     rows.push({
       id: `set-${set.id}`,
-      label: `Set ${set.label}`,
+      label: set.exists ? `Set ${set.label}` : `Missing set ${set.label}`,
       value: set.exists
-        ? statusValue(set.resources)
-        : "missing — parked work or a session route references it",
+        ? `${badges.join(" · ")} · ${
+            set.resources.length === 0
+              ? "no models — add models to use this set"
+              : statusValue(set.resources)
+          }`
+        : "missing — a pin or parked work references it",
     })
   }
   rows.push({ id: "parked", label: "Parked", value: String(snapshot.parked) })

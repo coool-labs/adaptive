@@ -330,5 +330,12 @@ describe("createFlowDialog", () => {
 
     flow.reset()
     expect(flow.render()).toBeNull()
+    flow.begin()
+    flow.begin()
+    expect(flow.render()).not.toBeNull()
+    const aborted = flow.select({ title: "Pin", options: [{ title: "No pin", value: "none" }] })
+    flow.reset()
+    await expect(aborted).rejects.toThrow("flow cancelled")
+    expect(flow.render()).toBeNull()
   })
 })

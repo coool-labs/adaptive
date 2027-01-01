@@ -28,25 +28,30 @@ previous claim. Evidence includes the packed archive integrity; it is not a clai
 about a later rebuild. Runtime gates never edit source files or shipped version
 metadata. Do not edit package sources while a full verify is reading them.
 
-Current journeys cover virtual selection and defaults (`defaultProvider:
-"adaptive"`, `defaultModel: "auto"`), global extension discovery in a child with
-`--model adaptive/quick`, sticky tool continuation, compaction's real `direct`
-request with active context and quick-tier dispatch, 503/429 redirect, quota
-restart, auth rejection without retry, real picker selection, Ctrl+P cycling and
-physical takeover. A fresh child avoids the preferred standard model after another
-process records its 429, proving shared health across real processes. Host-only
-fixture probes exercise widget/status rendering at
+Current journeys cover the single virtual model `adaptive/auto` and its default
+set (`defaultProvider: "adaptive"`, `defaultModel: "auto"`), legacy v2 settings
+migration in a fresh JSON child, sticky tool continuation, compaction's real
+`direct` request using the configured set (no separate tier), 503/429 redirect
+within the set, quota restart through a hidden continuation, auth rejection
+without retry, agent catalog/selection with one-shot consumption, session and
+global pin precedence, exact model pins, a broken set pin held visibly, real
+picker cycling and physical takeover. A fresh child avoids the limited model
+after another process records its 429, proving shared health across real
+processes. Host-only fixture probes exercise widget/status rendering at
 40/80 columns and the available Ctrl+Alt+A binding; these probe the host,
 not Adaptive's own surfaces.
 
 The production PTY journeys (`test/tui/journeys.spec.ts`, `parking.spec.ts`) run against the
-packed extension and Pi's faux provider: first-run proposal and consent, routed turn and
-dim note, 429 retry within the tier, manual model pick (paused note), tier reorder persisting
-across a restart, doctor with a missing credential, two live processes sharing one 429, the
-all-down parked card, reset, Esc during a short wait, and durable mid-run park/wake. The
-first-run, parked card, picker, status, doctor and note screens are checked at 60×24, 80×24
-and 120×40 with the action footer whole; every checked frame is kept under `screens/` in the
-run directory. Initial-prompt restart journeys let Pi persist the user message
+packed extension and Pi's faux provider: first-run defaults invitation with empty
+starter sets and setup attention, adding a model through Model sets, routed turn
+and dim note, 429 retry within the set, manual model pick (paused note), model-set
+reorder persisting across a restart, doctor with a missing credential, two live
+processes sharing one 429, pin screen global/session precedence and broken-pin
+attention/held card, the all-down parked card, reset, Esc during a short wait,
+and durable mid-run park/wake. The first-run, parked card, picker, status,
+doctor, broken-pin and note screens are checked at 60×24, 80×24 and 120×40 with
+the action footer whole; every checked frame is kept under `screens/` in the run
+directory. Initial-prompt restart journeys let Pi persist the user message
 normally, then park at the routing boundary before provider dispatch. They check
 reopen before/after reset, cancellation, and a single continuation without
 replaying the prompt. Mid-run journeys also preserve completed tool effects.
