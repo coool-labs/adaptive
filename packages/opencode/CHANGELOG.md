@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.0] — 2027-01-01
+
+# opencode-adaptive 2.0.0
+
+Adaptive 2.0 replaces capability tiers with user-owned **model sets** and explicit **pins**. A model set is a named, described, ordered list of models (provider/model/variant) marked either `Agent can choose` or `Pin only`. Global and session pins are tri-state: `off`, an exact model, or a model set. Default set, global pin and nearest session pin resolve in that order; otherwise Adaptive defers to OpenCode. There is no automatic capability escalation, tier ladder or cross-set borrowing; infrastructure failures recover horizontally inside the selected set, and a missing or empty pinned set waits visibly as a broken pin.
+
+### Added
+
+- **Model-set domain and settings v3.** Each set has an editable label and description, ordered failover models, and an `Agent can choose` / `Pin only` policy. Empty sets are valid but not routable or pinnable; ids are stable, never reused, and deleting a set keeps dangling pins and parked work visible without remapping.
+- **Explicit default set lifecycle.** One optional default set must be `Agent can choose`. Making a set default is atomic; demoting the default requires choosing a replacement or explicitly no default; deleting it promotes the first usable selectable set, else the first selectable set, else none. Adding models never silently changes the default.
+- **Tri-state global and session pins.** Global pin outranks the nearest session pin (parent-inherited), which outranks pending agent selection. Session pins are stored under the historical route-request key and migrated on read. Model pins target an exact variant with no failover or parking; set pins fail over inside that set.
+- **Agent catalog and one-shot selection tools.** The read-only `adaptive_model_sets` catalog lists usable `Agent can choose` sets with descriptions and model lists; `adaptive_select_set` selects a set for `self` or, on OpenCode, `nextChild`. Selection is Active-only, one-shot, revalidated at the safe boundary and never sticky. Standing session instructions explain the catalog, pin precedence, horizontal recovery and no capability escalation.
+- **Shared menu redesign across surfaces.** Desktop GUI, Web GUI/commands, TUI and Pi expose intent-first menus: attention rows for broken pins/parked work/setup, Pin screen with global and this-session scopes, Model sets list/editor with descriptions/default/agent policy, mode-aware status, receipts and diagnostics. Desktop adds a hydrated synchronous cache so Psychoscript dialogs commit reliably, with optimistic validated writes flushed over typed RPC.
+- **Pi model sets.** Pi now uses the same model sets, default, pins, menu flow, settings v3 and `adaptive/auto` virtual model as OpenCode; legacy tier/route state migrates on read. Agent selection supports `self` (no `nextChild` on Pi).
+
+### Changed
+
+- `/web-adaptive` supports `global|session mode` and `global|session pin` commands with validation, plus status/help. `status.get` reports unified sets and the scheduler has no escalation path.
+- Settings, receipts, parked work and session pins migrate deterministically from v0–v2 data. Historical receipts keep legacy tier/escalation wording verbatim; new receipts use set/pin/default/recovery vocabulary.
+- Agent tooling replaces `adaptive_tier` and `adaptive_escalate`; role hints and legacy `agentTiers` are retired without implicit mapping.
+
+### Tests
+
+- 100% statement/branch/function/line coverage for core, OpenCode and Pi, plus property/state-machine invariants for pins, defaults, broken pins, no cross-set borrowing and bounded loops.
+- Real-surface E2E: Desktop app, GUI stand-in, Web (desktop + narrow + WebKit), TUI at multiple sizes, runtime server with fake provider, packed plugin targets, cross-surface sync, migration/restart and Pi SDK/PTY/packed matrix.
+- Surface-aware traceability requires every declared requirement surface to be exercised by real E2E files.
+
+### Shared core
+
+- feat: unify model sets and explicit pins across hosts (b0a81d9)
+
 ## [1.9.0] — 2026-12-27
 
 # opencode-adaptive 1.9.0
@@ -780,6 +811,7 @@ Initial release.
 - Capacity awareness from provider response headers (best-effort, never load-bearing).
 - Fail-open on internal plugin failure; privacy and configured-provider restrictions fail closed.
 
+[2.0.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v2.0.0
 [1.9.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.9.0
 [1.8.1]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.8.1
 [1.8.0]: https://github.com/coool-labs/adaptive/releases/tag/opencode-v1.8.0

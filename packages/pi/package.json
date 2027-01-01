@@ -1,6 +1,6 @@
 {
   "name": "@coool/pi-adaptive",
-  "version": "1.8.1",
+  "version": "2.0.0",
   "type": "module",
   "description": "Model-set routing and bounded recovery for Pi",
   "license": "MIT",

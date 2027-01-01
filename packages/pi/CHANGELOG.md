@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [2.0.0] — 2027-01-01
+
+# pi-adaptive 2.0.0
+
+Pi 2.0 adopts Adaptive's unified model sets and explicit pins, replacing tiers and the escalation ladder. Pi shares the settings v3 schema, default-set lifecycle and collapse/retention rules with the OpenCode plugin.
+
+### Added
+
+- **Model sets on Pi.** Sets have a label, bounded description, ordered failover models and an `Agent can choose` / `Pin only` policy. The shared `/adaptive` flow supports setup, model-set CRUD, descriptions, default selection, pins, modes, doctor, parked work and receipts with the Pi keyboard/TUI dialogs.
+- **Pins and agent selection.** Global/session tri-state pins (`off`, exact model, model set) and one-shot `self` selection via the dynamic model-set catalog tool. Pins outrank agent selection and default; missing/empty pinned sets surface as broken pins.
+- **Settings v3 and migration.** Legacy tier lists become `quick`/`standard`/`advanced` agent-selectable sets, old manual sets become `Pin only`, old pins become model pins, and historical receipts remain legacy-labelled. Session state moves to the v2 shape (`mode` + `pin`) while migrating old tier selections.
+- **Single `adaptive/auto` virtual model.** Pi no longer exposes per-tier virtual models; physical models still pause immediately as before.
+
+### Changed
+
+- Removed the capability-tier ladder, escalation tool/budget and tier-only split from Pi. Infrastructure failures recover horizontally within the selected set, parking/resuming as needed; quality issues surface to the user or orchestrator.
+- Shared `/adaptive` menu copy, attention rows, status and diagnostics match OpenCode and the web/Desktop surfaces.
+
+### Tests
+
+- 100% coverage across Pi source and tests, including settings/session migration, model-set routing, pins, parked-work retention, dialog flow and tools.
+- Real Pi SDK/JSON/PTY E2E, packed host matrix against the minimum supported Pi 1.5.0 and latest, restart/migration durability, and two-process shared-file sync.
+
+### Shared core
+
+- feat: unify model sets and explicit pins across hosts (b0a81d9)
+
 ## [1.8.1] — 2026-12-27
 
 # pi-adaptive 1.8.1
@@ -221,6 +248,7 @@ Initial Pi integration; not yet published.
 - Add `/adaptive` (status, why, tiers, health, resume, cancel, observe on|off, doctor), a first-run tier proposal that saves only after confirmation, and Ctrl+Alt+A.
 - Add deterministic tests, real-Pi SDK faux-provider scenarios, a versioned provider-error corpus, a packed minimum/latest host matrix over SDK, JSON, and real-terminal surfaces, and requirement traceability. See the [test strategy](docs/TEST_STRATEGY.md).
 
+[2.0.0]: https://github.com/coool-labs/adaptive/releases/tag/pi-v2.0.0
 [1.8.1]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.8.1
 [1.0.5]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.5
 [1.0.4]: https://github.com/coool-labs/adaptive/releases/tag/pi-v1.0.4
